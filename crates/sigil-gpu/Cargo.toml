@@ -1,0 +1,19 @@
+[package]
+name = "sigil-gpu"
+description = "wgpu compute backend for the Sigil router (Metal / Vulkan / DX12 / WebGPU)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sigil-router.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+futures-channel.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+sigil-core.workspace = true
+pollster.workspace = true

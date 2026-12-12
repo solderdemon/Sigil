@@ -1,0 +1,6 @@
+/target
+**/pkg/
+node_modules/
+apps/desktop/src-tauri/gen/
+*.sigil.out.json
+.DS_Store

@@ -1,0 +1,26 @@
+[package]
+name = "sigil-cli"
+description = "Command-line interface for the Sigil PCB autorouter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sigil"
+path = "src/main.rs"
+
+[features]
+default = ["gpu"]
+gpu = ["dep:sigil-gpu"]
+
+[dependencies]
+sigil-core.workspace = true
+sigil-io.workspace = true
+sigil-router.workspace = true
+sigil-gpu = { workspace = true, optional = true }
+anyhow.workspace = true
+clap.workspace = true
+pollster.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

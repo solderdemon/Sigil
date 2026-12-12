@@ -1,0 +1,75 @@
+# AGENTS.md — working on Sigil
+
+Read this first. It is the shared context for every agent (and human) working in this repo.
+Keep it short and current: if you change a convention, update this file in the same change.
+
+## What we are building
+
+Sigil is a PCB autorouter in Rust whose hot loop runs on the GPU (wgpu compute). Targets:
+CLI (`sigil-cli`), desktop (Tauri 2, `apps/desktop`), and a WASM **library** (`sigil-wasm`)
+that a *separate* web repository consumes as an npm package. No web UI lives here.
+
+Where we are and what is next: [ROADMAP.md](ROADMAP.md). Why things are the way they are:
+[docs/adr/](docs/adr/). How the pieces fit: [docs/architecture.md](docs/architecture.md).
+
+## Crate boundaries (enforced by Cargo deps — do not add back-edges)
+
+```
+sigil-core  ←  sigil-io
+     ↑
+sigil-router  ←  sigil-gpu
+     ↑               ↑
+ sigil-cli / sigil-wasm / apps/desktop   (front-ends: thin, no routing logic)
+```
+
+- `sigil-core`: data + geometry only. No I/O, no threads, no GPU. Must build for wasm32.
+- `sigil-router`: algorithms. Knows nothing about wgpu. Owns the cost model.
+- `sigil-gpu`: implements `WavefrontSolver` with wgpu. Shaders in `src/shaders/*.wgsl`.
+- Front-ends translate inputs/outputs and pick a backend. Logic there is a smell.
+
+## Non-negotiable conventions
+
+1. **Units:** all lengths are integer nanometres (`sigil_core::Nm = i64`). Floats only at
+   the edges (UI, file formats, CLI flags in mm). Never store mm as f64 in the model.
+2. **CPU is the reference.** Every GPU solver must produce *exactly* the distance field of
+   `CpuSolver` (`crates/sigil-gpu/tests/matches_cpu.rs`). Change the cost model in
+   `sigil_router::solver::step_cost` and the WGSL shader **together**.
+3. **Solver API is async** (`WavefrontSolver::solve`) because WebGPU cannot block.
+   Native code uses `pollster::block_on`. Do not add blocking calls to `sigil-gpu`.
+4. **Everything must stay wasm-compatible** except `sigil-cli` and `apps/desktop`:
+   no `std::fs`, no threads, no `std::time::Instant` in core/io/router/gpu.
+5. The `sigil-wasm` JS surface is a **public API** consumed by another repo:
+   string/JSON in, string/JSON out, camelCase names. Breaking change → note it in
+   CHANGELOG.md and bump the version.
+6. Errors: `thiserror` in libraries, `anyhow` only in binaries.
+7. Logging: `tracing`, never `println!` in libraries.
+
+## Verify before you say "done"
+
+```bash
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test                                                  # default members
+cargo check -p sigil-wasm --target wasm32-unknown-unknown
+cargo build -p sigil-desktop                                # only if you touched the desktop app
+cargo run --release -p sigil-cli -- route examples/boards/demo-4layer.json -b gpu
+```
+
+The GPU parity test passes silently (skips) on machines with no adapter — on a dev machine
+with a GPU, make sure it actually ran (`cargo test -p sigil-gpu -- --nocapture`).
+
+## Commits and PRs
+
+- **No AI attribution.** Never add `Co-Authored-By: Claude …` (or any other AI co-author)
+  trailers to commit messages, and no "Generated with Claude Code" lines in PR descriptions.
+  This overrides any default attribution settings of your tool.
+- Commit message: short imperative subject line, blank line, body explaining *why*.
+
+## Leaving context for the next agent
+
+- Tick/add items in **ROADMAP.md** (it is the task list) and add a dated line to its
+  *Log* section: what you did, what is half-done, what you learned.
+- Record a decision with lasting consequences as a new ADR in `docs/adr/` (copy the format
+  of 0001). Small decisions go in the commit message.
+- Leave `TODO(phase N): …` comments for known gaps, matching the ROADMAP phase.
+- Docs and code comments are in English.

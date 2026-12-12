@@ -1,0 +1,13 @@
+[package]
+name = "sigil-io"
+description = "Board import/export for Sigil (native JSON; KiCad and Specctra DSN/SES planned)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sigil-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

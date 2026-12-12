@@ -1,0 +1,67 @@
+// One relaxation step of the multi-source shortest path on the routing grid.
+// Must match the cost model of sigil_router::solver::step_cost exactly.
+
+const INF: u32 = 0xffffffffu;
+const NO_OWNER: u32 = 0xffffffffu;
+const WG: u32 = 256u;
+
+struct Params {
+    nx: u32,
+    ny: u32,
+    nl: u32,
+    net: u32,
+    via_cost: u32,
+    // Row stride (in invocations) when the dispatch is folded into 2-D.
+    stride: u32,
+    _pad0: u32,
+    _pad1: u32,
+}
+
+@group(0) @binding(0) var<uniform> p: Params;
+@group(0) @binding(1) var<storage, read> cost: array<u32>;
+@group(0) @binding(2) var<storage, read> owner: array<u32>;
+@group(0) @binding(3) var<storage, read_write> dist: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> changed: atomic<u32>;
+
+fn relax(best: u32, n: u32, step: u32) -> u32 {
+    let dn = atomicLoad(&dist[n]);
+    if (dn == INF || dn > INF - step) {
+        return best;
+    }
+    return min(best, dn + step);
+}
+
+@compute @workgroup_size(WG)
+fn relax_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.y * p.stride + gid.x;
+    let plane = p.nx * p.ny;
+    if (i >= plane * p.nl) {
+        return;
+    }
+    let c = cost[i];
+    let o = owner[i];
+    if (c == INF || (o != NO_OWNER && o != p.net)) {
+        return;
+    }
+
+    let l = i / plane;
+    let r = i % plane;
+    let x = r % p.nx;
+    let y = r / p.nx;
+
+    var best = atomicLoad(&dist[i]);
+    if (x > 0u)        { best = relax(best, i - 1u, c); }
+    if (x + 1u < p.nx) { best = relax(best, i + 1u, c); }
+    if (y > 0u)        { best = relax(best, i - p.nx, c); }
+    if (y + 1u < p.ny) { best = relax(best, i + p.nx, c); }
+    let vc = select(c + p.via_cost, INF, c > INF - p.via_cost);
+    if (vc != INF) {
+        if (l > 0u)        { best = relax(best, i - plane, vc); }
+        if (l + 1u < p.nl) { best = relax(best, i + plane, vc); }
+    }
+
+    let old = atomicMin(&dist[i], best);
+    if (best < old) {
+        atomicStore(&changed, 1u);
+    }
+}

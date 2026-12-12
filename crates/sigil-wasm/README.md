@@ -1,0 +1,18 @@
+# @sigil/sigil-wasm
+
+WebAssembly build of the [Sigil](../../README.md) PCB autorouter. Uses WebGPU when the
+browser has it, otherwise falls back to the CPU solver.
+
+```js
+import init, { version, gpuAvailable, routeJson } from "@sigil/sigil-wasm";
+
+await init();
+console.log(version(), await gpuAvailable());
+const routedBoardJson = await routeJson(boardJson, JSON.stringify({ backend: "auto" }));
+```
+
+`routeJson(board, options?)` — `board` is Sigil JSON (see `examples/boards`), options:
+`{ backend: "auto" | "cpu" | "gpu", pitchMm?: number, viaCost?: number }`.
+Returns the board with `tracks` and `vias` filled in. Rejects with an `Error` on bad input.
+
+Build: `scripts/build-wasm.sh` from the repo root.

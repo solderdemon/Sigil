@@ -1,0 +1,23 @@
+[package]
+name = "sigil-desktop"
+description = "Sigil desktop app (Tauri 2 shell around the router)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+sigil-core.workspace = true
+sigil-io.workspace = true
+sigil-router.workspace = true
+sigil-gpu.workspace = true
+tauri.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+pollster.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Sigil</title>
+  <link rel="icon" href="sigil.svg" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header>
+    <img src="sigil.svg" alt="" class="logo" />
+    <strong>Sigil</strong>
+    <label class="btn">Open board…<input id="file" type="file" accept=".json" hidden /></label>
+    <select id="backend">
+      <option value="auto">Auto</option>
+      <option value="gpu">GPU</option>
+      <option value="cpu">CPU</option>
+    </select>
+    <button id="route" disabled>Route</button>
+    <span id="status">No board loaded</span>
+    <span id="gpu" class="muted"></span>
+  </header>
+  <main><canvas id="view"></canvas></main>
+  <script src="main.js"></script>
+</body>
+</html>

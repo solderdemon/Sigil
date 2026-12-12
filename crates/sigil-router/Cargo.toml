@@ -1,0 +1,15 @@
+[package]
+name = "sigil-router"
+description = "Routing engine for Sigil: grid model, wavefront solver trait, CPU reference solver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+sigil-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pollster.workspace = true
