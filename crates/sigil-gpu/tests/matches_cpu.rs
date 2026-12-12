@@ -47,6 +47,7 @@ fn gpu_distance_field_equals_cpu() {
         sources: vec![grid.cell_of(Point::new(mm(1.0), mm(1.0)), LayerId(0))],
         via_cost: 10,
         targets: vec![],
+        min_step: 0,
     };
 
     let cpu = CpuSolver.solve_sync(&grid, &req);

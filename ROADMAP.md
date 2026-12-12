@@ -69,8 +69,9 @@ Order matters: each step unblocks the next.
 5. **GPU fast path** (`sigil-gpu`)
    - [ ] Persistent device buffers; upload only changed cost/owner ranges
    - [ ] Per-connection bounding-box windows (expand a sub-grid, not the whole board)
-   - [ ] Goal-directed expansion (A* potential); CPU already exits early at the nearest target
-         (`WaveRequest::targets`), GPU still computes the whole field
+   - [x] Goal-directed expansion on CPU: A* (`WaveRequest::min_step`, Manhattan to the
+         nearest target position), output identical to the full field — z80 32 s → 3.5 s
+   - [ ] Goal-directed expansion on GPU (it still computes the whole field: z80 ≈ 195 s)
    - [ ] Frontier/worklist or delta-stepping instead of full-grid Bellman-Ford sweeps
    - [ ] **Batch many connections per dispatch** (disjoint windows → one dispatch): the main multiplier
    - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
@@ -136,3 +137,12 @@ Order matters: each step unblocks the next.
   documented part of the cost model; GPU parity covers it). Now z80 95/95, DRC 0/0, 370 vias,
   9 736 mm, CPU 32.4 s / GPU 194.7 s; m68k 139/139, DRC 0/0, 405 vias, CPU 287.7 s.
   Next: speed (windows + A* + GPU batching), then via count (~1.9× Freerouting).
+- 2026-12-12 — CPU A*: 94% of the time was Dijkstra. Heuristic = `min_step` × Manhattan to
+  the nearest target position (≤ 256 distinct, else their bbox); consistent because every
+  passable cost is ≥ `SCALE` (now enforced by the clamp). The search continues while
+  f ≤ g* of the first target, so every equal-distance target and every cell on a shortest
+  path is exact — the chosen target and backtrace match the full field (a randomized test
+  shows that stopping at the first target breaks this). Output unchanged, pops 201 M → 44 M:
+  z80 32.4 s → **3.5 s** (Freerouting 210.8 s), m68k 287.7 s → **13.8 s**, both DRC 0/0.
+  The speed target is met on CPU; the north star now hinges on via count (370 vs 194).
+  GPU is untouched and ~55× slower than CPU — it needs A*/windows/batching to be worth it.

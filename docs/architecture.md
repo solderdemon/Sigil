@@ -15,7 +15,7 @@
         │      WaveRequest { sources, net, via_cost }
         │            │
         │            ▼
-        │      WavefrontSolver::solve  ──►  CpuSolver (Dijkstra)      [reference]
+        │      WavefrontSolver::solve  ──►  CpuSolver (Dijkstra / A*) [reference]
         │                              └─►  GpuSolver (wgpu, WGSL)    [fast path]
         │            │
         │            ▼
@@ -38,6 +38,16 @@ Stepping into cell `c` costs `cost[c]`; changing layer additionally costs
 Cells with `cost = BLOCKED` or owned by another net (pads and their clearance rings) are
 walls. Neighbourhood: 4 in-plane + up/down.
 Source: `sigil_router::solver::step_cost`, mirrored in `sigil-gpu/src/shaders/wavefront.wgsl`.
+
+## Goal-directed search (CPU A*)
+
+With `targets` and `min_step` (a lower bound on every in-plane step; the router clamps
+costs to ≥ `SCALE`), `CpuSolver` runs A* with `h = min_step × Manhattan distance to the
+nearest target position` (exact for ≤ 256 distinct positions, else to their bounding
+box). It does not stop at the first target popped (distance g*): it continues while
+f ≤ g*. That finalises every target at distance g* and every cell on any shortest path to
+them, so the router's choice of target (`(dist, index)`) and its backtrace see exactly the
+values of the full field — CPU (A*) and GPU (full field) output stay identical.
 
 ## Negotiated congestion (PathFinder)
 

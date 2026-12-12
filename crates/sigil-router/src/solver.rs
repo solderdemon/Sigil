@@ -20,6 +20,11 @@ pub struct WaveRequest {
     /// is final; distances of cells farther than it are then unspecified (≥ true value).
     /// Empty = compute the full field.
     pub targets: Vec<CellIdx>,
+    /// Lower bound on the cost of any in-plane step (every passable `cost` is at least
+    /// this). With `targets`, a solver *may* use it for goal-directed search (A*);
+    /// `0` = no bound known. The rules for `targets` above still hold: the nearest
+    /// target and every cell on a shortest path to it must come out exact.
+    pub min_step: u32,
 }
 
 /// Distance from the nearest source to every cell ([`INF`] = unreachable).

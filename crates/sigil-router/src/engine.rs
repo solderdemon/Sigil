@@ -231,7 +231,8 @@ impl Congestion {
         }
         let h = 1.0 + self.history[c];
         let v = SCALE * self.base[c] as f32 * h * (1.0 + self.present * self.occ[c] as f32);
-        grid.cost[c] = v.clamp(1.0, MAX_CELL_COST) as u32;
+        // Never below SCALE: `WaveRequest::min_step` (A*) relies on it.
+        grid.cost[c] = v.clamp(SCALE, MAX_CELL_COST) as u32;
         let vp = SCALE * h * self.present * self.vocc[c] as f32;
         grid.via_penalty[c] = if self.banned(&self.bans.via, c) {
             INF
@@ -454,6 +455,8 @@ impl<S: WavefrontSolver> Router<S> {
                 sources: tree.clone(),
                 via_cost: self.options.via_cost * SCALE as u32,
                 targets: remaining.iter().flat_map(|t| t.iter().copied()).collect(),
+                // `Congestion::update`: every passable cost is >= SCALE.
+                min_step: SCALE as u32,
             };
             let field = self.solver.solve(grid, &req).await?;
             out.expansions += 1;

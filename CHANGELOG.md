@@ -9,6 +9,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   unconnected connections. CLI `sigil drc <board> [--ses]`, `sigil bench <dsn>
   [--reference <ses>]` (JSON metrics), `sigil route` prints a DRC summary.
 - WASM API: `drcJson(boardJson)`.
+- CPU solver runs A* when `WaveRequest::min_step` > 0 (new field; Rust API), with output
+  identical to the full field. z80 routes in 3.5 s (was 32 s), m68k in 13.8 s (was 288 s).
 - Board JSON: pad shape `{ "round_rect": { "w", "h", "r" } }` (ovals, rounded rectangles
   from DSN). **Consumers that switch on pad shape must handle the new variant.**
 - Negotiated-congestion (PathFinder) router: rip-up and reroute until no clearance conflicts
