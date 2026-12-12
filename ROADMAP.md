@@ -86,8 +86,8 @@ Order matters: each step unblocks the next.
            directional-sweep solver with windows (`--backend sweep`)
      - [x] Window in `WaveRequest` (all solvers honour it; parity test covers it);
            grow the window of a net that stays in conflict (`--window-margin`)
-     - [ ] Smaller windows for big nets: per-connection window (nearest terminal,
-           nearby tree), not the whole tree + every unconnected terminal
+     - [x] Smaller windows for big nets: per-connection window (`--connection-window`),
+           growth cap (`--window-max-margin`), via clean-up on the whole grid
      - [ ] WGSL: sweeps as min-plus scans, many windows per dispatch, backtrace on GPU
      - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
    - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
@@ -202,3 +202,14 @@ Order matters: each step unblocks the next.
   notices windows on z80 (203 vias at margins 10–40); m68k sequential margin 20: 230 vias
   vs 191, batched 213 as before. No fallback was needed on either board.
   Next: per-connection windows to shrink them, then the WGSL sweep kernel.
+- 2026-12-12 — Per-connection windows: the box around the unconnected terminal nearest
+  to the tree and its nearest tree cell, not the whole tree + every terminal. New bench
+  field `pf_window_share` (mean PathFinder window / grid; the via clean-up now always
+  searches the whole grid and is not counted). Margin 20, batches of 32, conflict pairs
+  apart, all DRC 0/0 — z80: whole-net window 80 % / 219 vias, per-connection 37 % / 216,
+  + cap 100 **19 % / 221**, + cap 60 12 % / 223 (24 iterations); m68k: 82 % / 213,
+  19 % / 219, **12 % / 212**, 7 % / 221. Learned: a windowed via clean-up cannot find
+  via-free detours (m68k 301 vias with cap 60 → 221 once the clean-up uses the whole
+  grid). Recommended preset for the GPU path: `--window-margin 20 --connection-window
+  --window-max-margin 100 --batch 32 --batch-overlap`. Defaults unchanged.
+  Next: the WGSL sweep kernel over many windows (ADR-0002).

@@ -17,6 +17,10 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   backends) grows a net's window while it stays in conflict and falls back to the whole
   grid when no terminal is inside; `RouteResult::window_fallbacks`. `SweepSolver` takes
   its window from the request (`SweepSolver::new` and `SweepStats::fallbacks` removed).
+- `RouteOptions::connection_window` and `window_max_margin` (CLI `--connection-window`,
+  `--window-max-margin`): per-connection search windows and a cap on their growth.
+  `RouteResult::pf_searches`, `pf_window_cells`, `grid_cells`; `bench` prints
+  `pf_window_share`. The via clean-up always searches the whole grid.
 - Quality metrics (`sigil_core::quality`): `measure` (vias, length, diagonal length, bends,
   mergeable splits, DRC), `compare` against a reference (via/length/bend ratios, `score` =
   mean of via and length ratios, only for clean results) with `Thresholds`. `sigil bench`

@@ -61,6 +61,12 @@ enum Cmd {
         /// same amount while the net stays in conflict (default: whole grid; ADR-0002).
         #[arg(long)]
         window_margin: Option<u32>,
+        /// With --window-margin: window around one connection, not the whole net.
+        #[arg(long)]
+        connection_window: bool,
+        /// Upper bound (cells) for a window margin grown by conflicts.
+        #[arg(long)]
+        window_max_margin: Option<u32>,
     },
     /// Print a summary of a board file.
     Info {
@@ -120,6 +126,12 @@ enum Cmd {
         /// same amount while the net stays in conflict (default: whole grid; ADR-0002).
         #[arg(long)]
         window_margin: Option<u32>,
+        /// With --window-margin: window around one connection, not the whole net.
+        #[arg(long)]
+        connection_window: bool,
+        /// Upper bound (cells) for a window margin grown by conflicts.
+        #[arg(long)]
+        window_max_margin: Option<u32>,
     },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
@@ -157,6 +169,8 @@ fn main() -> Result<()> {
             batch,
             batch_overlap,
             window_margin,
+            connection_window,
+            window_max_margin,
         } => {
             let mut board = load(&input)?;
             let options = RouteOptions {
@@ -169,6 +183,8 @@ fn main() -> Result<()> {
                 batch,
                 batch_overlap,
                 window_margin,
+                connection_window,
+                window_max_margin,
                 ..Default::default()
             };
             let t = Instant::now();
@@ -295,6 +311,8 @@ fn main() -> Result<()> {
             batch,
             batch_overlap,
             window_margin,
+            connection_window,
+            window_max_margin,
         } => {
             let total = Instant::now();
             let t = Instant::now();
@@ -311,6 +329,8 @@ fn main() -> Result<()> {
                 batch,
                 batch_overlap,
                 window_margin,
+                connection_window,
+                window_max_margin,
                 ..Default::default()
             };
             let t = Instant::now();
@@ -337,6 +357,9 @@ fn main() -> Result<()> {
                     "expansions": res.expansions,
                     "batches": res.batches,
                     "window_fallbacks": res.window_fallbacks,
+                    // Mean PathFinder search window as a share of the grid (ADR-0002).
+                    "pf_window_share": res.pf_window_cells as f64
+                        / (res.pf_searches.max(1) as f64 * res.grid_cells.max(1) as f64),
                     "sweep": res.sweep.as_ref().map(|s| json!({
                         "solves": s.solves,
                         "mean_rounds": s.mean_rounds(),

@@ -92,6 +92,15 @@ pub struct RouteOptions {
     /// windows cover ~90 % of z80). A search that reaches no terminal is repeated on the whole grid.
     /// `None` = always the whole grid.
     pub window_margin: Option<u32>,
+    /// With `window_margin`: window around *one connection* — the unconnected terminal
+    /// nearest to the tree (Manhattan, ignoring layers) and the nearest tree cell — not
+    /// around the whole tree and every unconnected terminal. Big nets otherwise get
+    /// windows as large as the board.
+    pub connection_window: bool,
+    /// Upper bound for a grown window margin (cells); `None` = unbounded. Smaller windows
+    /// mean less work per GPU dispatch but more vias. The via clean-up always searches
+    /// the whole grid.
+    pub window_max_margin: Option<u32>,
 }
 
 impl Default for RouteOptions {
@@ -109,6 +118,8 @@ impl Default for RouteOptions {
             batch: 1,
             batch_overlap: false,
             window_margin: None,
+            connection_window: false,
+            window_max_margin: None,
         }
     }
 }
@@ -127,6 +138,12 @@ pub struct RouteResult {
     pub batches: u32,
     /// Searches repeated on the whole grid because no terminal was inside the window.
     pub window_fallbacks: u32,
+    /// PathFinder searches (not the via clean-up) and the sum of their window sizes in
+    /// cells (whole grid when unwindowed) — the work a batched GPU would do.
+    pub pf_searches: u32,
+    pub pf_window_cells: u64,
+    /// Cells of the routing grid.
+    pub grid_cells: u64,
     /// PathFinder iterations run.
     pub iterations: u32,
     /// Nets in conflict after the last iteration (subset of `failed`).
@@ -366,7 +383,10 @@ impl<S: WavefrontSolver> Router<S> {
         };
         cong.refresh_all(&mut grid);
 
-        let mut out = RouteResult::default();
+        let mut out = RouteResult {
+            grid_cells: grid.len() as u64,
+            ..Default::default()
+        };
         let mut conflicted: Vec<bool> = vec![true; nets.len()];
         // Pairs `(a, b)`, `a < b`, that conflicted with each other in the last iteration.
         let mut pairs: HashSet<(usize, usize)> = HashSet::new();
@@ -397,8 +417,11 @@ impl<S: WavefrontSolver> Router<S> {
                             &grid,
                             id,
                             &nets[k].terminals,
-                            self.options.via_cost,
-                            nets[k].margin,
+                            Search {
+                                via_cost: self.options.via_cost,
+                                margin: nets[k].margin,
+                                pathfinder: true,
+                            },
                             &mut out,
                         )
                         .await;
@@ -472,7 +495,8 @@ impl<S: WavefrontSolver> Router<S> {
             }
             if let Some(step) = self.options.window_margin {
                 for (net, _) in nets.iter_mut().zip(&conflicted).filter(|(_, c)| **c) {
-                    net.margin = net.margin.map(|m| m.saturating_add(step.max(1)));
+                    let cap = self.options.window_max_margin.unwrap_or(u32::MAX);
+                    net.margin = net.margin.map(|m| m.saturating_add(step.max(1)).min(cap));
                 }
             }
             let n_conf = conflicted.iter().filter(|&&c| c).count();
@@ -572,7 +596,17 @@ impl<S: WavefrontSolver> Router<S> {
                 let wide = board.track_width_of(id) > board.rules.track_width;
                 cong.begin(grid, id, wide);
                 let found = self
-                    .route_net(grid, id, &nets[k].terminals, via_cost, nets[k].margin, out)
+                    .route_net(
+                        grid,
+                        id,
+                        &nets[k].terminals,
+                        Search {
+                            via_cost,
+                            margin: None,
+                            pathfinder: false,
+                        },
+                        out,
+                    )
                     .await;
                 cong.end(grid);
                 if let Some(paths) = found? {
@@ -605,10 +639,14 @@ impl<S: WavefrontSolver> Router<S> {
         grid: &RoutingGrid,
         net: NetId,
         terminals: &[Vec<CellIdx>],
-        via_cost: u32,
-        margin: Option<u32>,
+        search: Search,
         out: &mut RouteResult,
     ) -> Result<Option<Vec<Vec<CellIdx>>>, RouteError> {
+        let Search {
+            via_cost,
+            margin,
+            pathfinder,
+        } = search;
         let mut tree: Vec<CellIdx> = terminals[0].clone();
         let mut remaining: Vec<&Vec<CellIdx>> = terminals[1..].iter().collect();
         let mut paths = Vec::new();
@@ -617,20 +655,40 @@ impl<S: WavefrontSolver> Router<S> {
             let targets: Vec<CellIdx> = remaining.iter().flat_map(|t| t.iter().copied()).collect();
             let mut req = WaveRequest {
                 net: net.0,
-                window: margin.map(|m| window(grid, tree.iter().chain(&targets), m)),
+                window: margin.map(|m| {
+                    if self.options.connection_window {
+                        connection_window(grid, &tree, &remaining, m)
+                    } else {
+                        window(grid, tree.iter().chain(&targets), m)
+                    }
+                }),
                 sources: tree.clone(),
                 via_cost: via_cost * SCALE as u32,
                 targets,
                 // `Congestion::update`: every passable cost is >= SCALE.
                 min_step: SCALE as u32,
             };
+            let cells = |w: Option<Win>| match w {
+                Some((x0, y0, x1, y1)) => {
+                    (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 * grid.nl as u64
+                }
+                None => grid.len() as u64,
+            };
             let mut field = self.solver.solve(grid, &req).await?;
             out.expansions += 1;
+            if pathfinder {
+                out.pf_searches += 1;
+                out.pf_window_cells += cells(req.window);
+            }
             if req.window.is_some() && req.targets.iter().all(|&t| field.dist[t as usize] == INF) {
                 req.window = None;
                 field = self.solver.solve(grid, &req).await?;
                 out.expansions += 1;
                 out.window_fallbacks += 1;
+                if pathfinder {
+                    out.pf_searches += 1;
+                    out.pf_window_cells += cells(None);
+                }
             }
 
             // Nearest unconnected terminal; ties by cell index (matches the CPU early exit).
@@ -663,6 +721,50 @@ fn max_track_width(board: &Board) -> Nm {
 
 /// Inclusive cell box `(x0, y0, x1, y1)`.
 type Win = crate::solver::CellBox;
+
+/// How [`Router::route_net`] searches.
+struct Search {
+    /// Layer-change cost in free cells.
+    via_cost: u32,
+    /// Search-window margin; `None` = whole grid.
+    margin: Option<u32>,
+    /// Counted in the PathFinder window statistics (not the via clean-up).
+    pathfinder: bool,
+}
+
+/// Window of the next connection (see [`RouteOptions::connection_window`]): the box
+/// around the remaining terminal nearest to the tree and its nearest tree cell, grown by
+/// `margin`. Ties go to the earlier terminal / tree cell.
+fn connection_window(
+    grid: &RoutingGrid,
+    tree: &[CellIdx],
+    remaining: &[&Vec<CellIdx>],
+    margin: u32,
+) -> Win {
+    let xy = |c: CellIdx| {
+        let (x, y, _) = grid.coords(c);
+        (x, y)
+    };
+    let mut pts: Vec<(u32, u32)> = tree.iter().map(|&c| xy(c)).collect();
+    pts.sort_unstable();
+    pts.dedup();
+    let mut best: Option<(u32, usize, CellIdx)> = None;
+    for (k, cells) in remaining.iter().enumerate() {
+        for &c in cells.iter() {
+            let (x, y) = xy(c);
+            for &(tx, ty) in &pts {
+                let d = x.abs_diff(tx) + y.abs_diff(ty);
+                if best.is_none_or(|(bd, _, _)| d < bd) {
+                    best = Some((d, k, grid.idx(tx, ty, 0)));
+                }
+            }
+        }
+    }
+    match best {
+        Some((_, k, t)) => window(grid, remaining[k].iter().chain([&t]), margin),
+        None => window(grid, tree.iter(), margin),
+    }
+}
 
 /// Bounding box of `cells`, grown by `margin` cells and clamped to the grid.
 fn window<'a>(grid: &RoutingGrid, cells: impl Iterator<Item = &'a CellIdx>, margin: u32) -> Win {
@@ -1002,10 +1104,11 @@ mod tests {
         ];
         // B can go around A's left pad; both nets must end up routed and conflict-free:
         // sequentially, in batches (ADR-0002), and on the sweep solver.
-        let run = |batch, sweep: bool, window_margin| {
+        let run = |batch, sweep: bool, window_margin, connection_window| {
             let options = RouteOptions {
                 batch,
                 window_margin,
+                connection_window,
                 ..Default::default()
             };
             if sweep {
@@ -1015,20 +1118,22 @@ mod tests {
             }
             .unwrap()
         };
-        let reference = run(1, false, None);
+        let reference = run(1, false, None, false);
         // The detour leaves a 10-cell window: it must grow while B stays in conflict.
-        for (batch, sweep, window) in [
-            (1, false, None),
-            (2, false, None),
-            (2, true, None),
-            (1, false, Some(10)),
-            (2, true, Some(10)),
+        for (batch, sweep, window, conn) in [
+            (1, false, None, false),
+            (2, false, None, false),
+            (2, true, None, false),
+            (1, false, Some(10), false),
+            (2, true, Some(10), false),
+            (1, false, Some(10), true),
+            (2, true, Some(10), true),
         ] {
-            let res = run(batch, sweep, window);
+            let res = run(batch, sweep, window, conn);
             assert_eq!(
                 res.failed,
                 vec![],
-                "batch {batch}, sweep {sweep}, window {window:?}, iterations: {}",
+                "batch {batch}, sweep {sweep}, window {window:?} ({conn}), iterations: {}",
                 res.iterations
             );
             assert_eq!(res.routed.len(), 2);

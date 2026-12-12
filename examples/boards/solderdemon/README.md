@@ -36,6 +36,7 @@ against (via count, total length, DRC).
 | 2026-12-12 | 0.1 via clean-up | **95/95** | **0 / 0** | **203** | 9 934 mm | 6.0 s | 248.9 s | preferred direction (0.5), via cost 30, 4 clean-up passes at 200; identical CPU/GPU output |
 | 2026-12-12 | 0.1 batch prototype | **95/95** | **0 / 0** | 219 | 9 962 mm | 8.4 s | — | `--batch 32 --batch-overlap` (ADR-0002): 85 batches instead of 881 sequential reroutes, 16 iterations; default `batch 1` unchanged (203 vias) |
 | 2026-12-12 | 0.1 windows | **95/95** | **0 / 0** | 219 | 9 962 mm | 6.1 s | 225.5 s | `--window-margin 20 --batch 32 --batch-overlap`; CPU and GPU identical; mean window 82 % of the grid |
+| 2026-12-12 | 0.1 connection windows | **95/95** | **0 / 0** | 221 | 10 140 mm | 6.5 s | 149.6 s | `--window-margin 20 --connection-window --window-max-margin 100 --batch 32 --batch-overlap`: 94 batches, mean PathFinder window 19 % of the grid; CPU and GPU identical |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

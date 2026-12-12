@@ -121,6 +121,28 @@ exactly the A* result at the same settings.
   Sweep rounds stay ~21 per search (max 65). The window must get smaller at the source:
   one connection (nearest terminal and the part of the tree near it), not the whole
   tree plus every unconnected terminal.
+
+### Follow-up: per-connection windows (2026-12-12)
+`RouteOptions::connection_window`: the window covers the unconnected terminal nearest to
+the tree (Manhattan, ignoring layers) and its nearest tree cell; `window_max_margin` caps
+the growth. Mean PathFinder window as a share of the grid (`pf_window_share`), margin 20,
+batches of 32 with conflict pairs apart, all DRC 0 / 0:
+
+| Window | z80 share | z80 vias | z80 iter. | m68k share | m68k vias |
+|---|---|---|---|---|---|
+| whole net | 80 % | 219 | 16 | 82 % | 213 |
+| per connection | 37 % | 216 | 20 | 19 % | 219 |
+| per connection, margin ≤ 100 | **19 %** | 221 | 18 | **12 %** | 212 |
+| per connection, margin ≤ 60 | 12 % | 223 | 24 | 7 % | 221 |
+
+- The via clean-up must search the whole grid: windowed, it cannot find via-free
+  detours (m68k: 301 vias with margin ≤ 60, 221 once the clean-up is unwindowed). It is
+  sequential and runs once, so it stays on the CPU path for now.
+- Smaller windows cost iterations (z80: 16 → 24 at margin ≤ 60) and a few vias; margin
+  ≤ 100 is the sweet spot on both boards. The batched GPU does 4–7× less work per
+  dispatch than with whole-net windows.
+- z80 on the current GPU solver with margin ≤ 100: the identical result to CPU (94
+  batches, 221 vias, 10 139.6 mm) in 149.6 s instead of 225.5 s with whole-net windows.
 - With A*, windows barely change z80 (margin 10–40, sequential: identical, 203 vias) —
   A* rarely leaves them. m68k sequential with margin 20: 230 vias vs 191, so windows do
   cost quality on 4 layers; batched (margin 20, 32, conflict pairs apart): 213 vias, as
