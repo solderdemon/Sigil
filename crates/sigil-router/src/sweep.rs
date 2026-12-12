@@ -12,13 +12,8 @@
 //! This CPU version runs the sweeps sequentially: it is the reference for a future WGSL
 //! kernel and a measuring stick ([`SweepStats`]), not a fast CPU solver (A* is).
 //!
-//! **Window** (optional): the search is restricted to the bounding box of sources and
-//! targets plus a margin, on every layer. Outside it the field is [`INF`]. If no target is
-//! reachable inside the window, the solve is repeated on the whole grid. A windowed field
-//! can differ from the full one (a shortest path may leave the window), so a router using
-//! it is not output-identical to [`CpuSolver`](crate::CpuSolver).
-//! TODO(phase 1): make the window part of [`WaveRequest`] so every solver (and the GPU
-//! parity test) honours the same one.
+//! The sweeps only visit [`WaveRequest::window`] (the whole grid without one), so the
+//! work per round is the window's size.
 
 use crate::{
     CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
@@ -30,8 +25,6 @@ use crate::{
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SweepStats {
     pub solves: u64,
-    /// Solves that found no target inside the window and were repeated on the full grid.
-    pub fallbacks: u64,
     /// Sum and maximum of rounds per solve (the last, change-free round included).
     pub rounds: u64,
     pub max_rounds: u32,
@@ -53,38 +46,13 @@ impl SweepStats {
 
 #[derive(Debug, Clone, Default)]
 pub struct SweepSolver {
-    /// Window margin in cells around sources + targets; `None` = whole grid.
-    pub window_margin: Option<u32>,
     pub stats: SweepStats,
 }
 
-/// Inclusive cell range `(x0, y0, x1, y1)`.
-type Window = (u32, u32, u32, u32);
-
 impl SweepSolver {
-    pub fn new(window_margin: Option<u32>) -> Self {
-        Self {
-            window_margin,
-            stats: SweepStats::default(),
-        }
-    }
-
     pub fn solve_sync(&mut self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
-        let full = (0, 0, grid.nx - 1, grid.ny - 1);
-        let win = match self.window_margin {
-            Some(m) if !req.targets.is_empty() => window(grid, req, m),
-            _ => full,
-        };
-        let field = self.solve_in(grid, req, win);
-        if win != full && req.targets.iter().all(|&t| field.dist[t as usize] == INF) {
-            self.stats.fallbacks += 1;
-            return self.solve_in(grid, req, full);
-        }
-        field
-    }
-
-    fn solve_in(&mut self, grid: &RoutingGrid, req: &WaveRequest, win: Window) -> DistanceField {
-        let (x0, y0, x1, y1) = win;
+        let (x0, y0, x1, y1) = req.window.unwrap_or((0, 0, grid.nx - 1, grid.ny - 1));
+        let (x1, y1) = (x1.min(grid.nx - 1), y1.min(grid.ny - 1));
         let (w, h, nl) = (
             (x1 - x0 + 1) as usize,
             (y1 - y0 + 1) as usize,
@@ -181,21 +149,6 @@ impl SweepSolver {
     }
 }
 
-/// Bounding box of sources and targets, grown by `margin` cells, clamped to the grid.
-fn window(grid: &RoutingGrid, req: &WaveRequest, margin: u32) -> Window {
-    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
-    for &c in req.sources.iter().chain(&req.targets) {
-        let (x, y, _) = grid.coords(c);
-        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-    }
-    (
-        x0.saturating_sub(margin),
-        y0.saturating_sub(margin),
-        (x1 + margin).min(grid.nx - 1),
-        (y1 + margin).min(grid.ny - 1),
-    )
-}
-
 impl WavefrontSolver for SweepSolver {
     fn name(&self) -> &str {
         "cpu-sweep"
@@ -266,9 +219,10 @@ mod tests {
                 via_cost: 30 + rnd() % 300,
                 targets: vec![],
                 min_step: 0,
+                window: None,
             };
             let want = CpuSolver.solve_sync(&grid, &req);
-            let got = SweepSolver::new(None).solve_sync(&grid, &req);
+            let got = SweepSolver::default().solve_sync(&grid, &req);
             assert_eq!(got, want, "case {case}");
         }
     }
@@ -285,47 +239,42 @@ mod tests {
             via_cost: 0,
             targets: vec![grid.idx(grid.nx - 1, 0, 0)],
             min_step: 10,
+            window: None,
         };
-        let mut s = SweepSolver::new(None);
+        let mut s = SweepSolver::default();
         s.solve_sync(&grid, &req);
         // One round that fills everything (the row, then every column), one to confirm.
         assert_eq!(s.stats.max_rounds, 2);
     }
 
-    /// With a window, targets keep their exact distance when the shortest path fits inside,
-    /// and a blocked window falls back to the full grid.
+    /// A windowed field equals the CPU reference with the same window, cell for cell.
     #[test]
-    fn window_and_fallback() {
-        let area = Rect::new(Point::new(0, 0), Point::new(mm(6.0), mm(6.0)));
-        let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
-        grid.cost.iter_mut().for_each(|c| *c = 10);
-        let (s, t) = (grid.idx(10, 30, 0), grid.idx(50, 30, 0));
-        let req = WaveRequest {
-            net: 0,
-            sources: vec![s],
-            via_cost: 100,
-            targets: vec![t],
-            min_step: 10,
-        };
-        let full = CpuSolver.solve_sync(&grid, &req);
-        let mut sw = SweepSolver::new(Some(3));
-        assert_eq!(
-            sw.solve_sync(&grid, &req).dist[t as usize],
-            full.dist[t as usize]
-        );
-        assert_eq!(sw.stats.fallbacks, 0);
-        assert!(sw.stats.window_fraction() < 0.1);
-
-        // Wall across both layers between s and t, open only at the far top edge.
-        for y in 2..grid.ny {
-            for l in 0..2 {
-                let c = grid.idx(30, y, l) as usize;
-                grid.cost[c] = BLOCKED;
+    fn window_matches_cpu_window() {
+        let mut rnd = rng(0x0bad_cafe);
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(4.0), mm(3.0)));
+        for case in 0..100 {
+            let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
+            for c in grid.cost.iter_mut() {
+                *c = if rnd().is_multiple_of(9) {
+                    BLOCKED
+                } else {
+                    10 + rnd() % 3 * 10
+                };
             }
+            let (a, b) = (rnd() % grid.nx, rnd() % grid.nx);
+            let (c, d) = (rnd() % grid.ny, rnd() % grid.ny);
+            let req = WaveRequest {
+                net: 0,
+                sources: (0..3).map(|_| rnd() % grid.len() as u32).collect(),
+                via_cost: 50,
+                targets: vec![],
+                min_step: 0,
+                window: Some((a.min(b), c.min(d), a.max(b), c.max(d))),
+            };
+            let want = CpuSolver.solve_sync(&grid, &req);
+            let mut sw = SweepSolver::default();
+            assert_eq!(sw.solve_sync(&grid, &req), want, "case {case}");
+            assert!(sw.stats.window_fraction() <= 1.0);
         }
-        let full = CpuSolver.solve_sync(&grid, &req);
-        let got = sw.solve_sync(&grid, &req);
-        assert_eq!(sw.stats.fallbacks, 1);
-        assert_eq!(got.dist[t as usize], full.dist[t as usize]);
     }
 }

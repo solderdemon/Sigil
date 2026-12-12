@@ -84,8 +84,10 @@ Order matters: each step unblocks the next.
          [ADR-0002](docs/adr/0002-batched-sweep-gpu-routing.md)
      - [x] CPU prototype: Jacobi PathFinder batches (`--batch`, `--batch-overlap`),
            directional-sweep solver with windows (`--backend sweep`)
-     - [ ] Window in `WaveRequest` (all solvers honour it; parity test covers it);
-           grow the window of a net that stays in conflict
+     - [x] Window in `WaveRequest` (all solvers honour it; parity test covers it);
+           grow the window of a net that stays in conflict (`--window-margin`)
+     - [ ] Smaller windows for big nets: per-connection window (nearest terminal,
+           nearby tree), not the whole tree + every unconnected terminal
      - [ ] WGSL: sweeps as min-plus scans, many windows per dispatch, backtrace on GPU
      - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
    - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
@@ -191,3 +193,12 @@ Order matters: each step unblocks the next.
   or letting conflicting nets share a batch, never converges; disjoint bounding boxes are
   safe but give ~1.5 nets per batch on z80. Default stays `batch 1` (output unchanged).
   Next: window in `WaveRequest`, then a WGSL sweep kernel over many windows.
+- 2026-12-12 — Search window in `WaveRequest` (cost model: CPU, sweep, WGSL; GPU parity
+  test has a windowed case). The router owns margin, growth and full-grid fallback
+  (`--window-margin`), so backends agree: z80 GPU with `--window-margin 20 --batch 32
+  --batch-overlap` = CPU exactly (85 batches, 219 vias, 9 962.2 mm, DRC 0/0, GPU 225 s).
+  Windows need to grow for nets stuck in conflict (the detour test fails otherwise), but
+  growth inflates them: mean window 56 % → 82 % of z80 (88 % when doubling). A* barely
+  notices windows on z80 (203 vias at margins 10–40); m68k sequential margin 20: 230 vias
+  vs 191, batched 213 as before. No fallback was needed on either board.
+  Next: per-connection windows to shrink them, then the WGSL sweep kernel.

@@ -11,6 +11,12 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   `RouteResult::batches` and `sweep`, `WavefrontSolver::sweep_stats`. CLI: `--backend
   sweep`, `--window-margin`, `--batch`, `--batch-overlap`; `bench` reports `batches` and
   `sweep`.
+- `WaveRequest::window` (Rust API; **every `WaveRequest` literal needs the field**): cells
+  outside are impassable, in `step_cost`, `CpuSolver` and the WGSL shader (uniform
+  `Params` gained the window). `RouteOptions::window_margin` (CLI `--window-margin`, all
+  backends) grows a net's window while it stays in conflict and falls back to the whole
+  grid when no terminal is inside; `RouteResult::window_fallbacks`. `SweepSolver` takes
+  its window from the request (`SweepSolver::new` and `SweepStats::fallbacks` removed).
 - Quality metrics (`sigil_core::quality`): `measure` (vias, length, diagonal length, bends,
   mergeable splits, DRC), `compare` against a reference (via/length/bend ratios, `score` =
   mean of via and length ratios, only for clean results) with `Thresholds`. `sigil bench`

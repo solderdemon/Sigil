@@ -7,6 +7,9 @@ use crate::{CellIdx, RouteError, RoutingGrid};
 /// "Unreached" distance.
 pub const INF: u32 = u32::MAX;
 
+/// Inclusive cell box `(x0, y0, x1, y1)`, on every layer.
+pub type CellBox = (u32, u32, u32, u32);
+
 /// One wavefront expansion.
 #[derive(Debug, Clone)]
 pub struct WaveRequest {
@@ -25,6 +28,22 @@ pub struct WaveRequest {
     /// `0` = no bound known. The rules for `targets` above still hold: the nearest
     /// target and every cell on a shortest path to it must come out exact.
     pub min_step: u32,
+    /// Optional search window: cells outside it are impassable (distance [`INF`]) and
+    /// sources outside it are ignored. Part of the cost model (`step_cost`), so every
+    /// solver honours the same window (ADR-0002). `None` = the whole grid.
+    pub window: Option<CellBox>,
+}
+
+impl WaveRequest {
+    /// Whether cell `i` is inside the window (always true without one).
+    #[inline]
+    pub fn in_window(&self, grid: &RoutingGrid, i: CellIdx) -> bool {
+        let Some((x0, y0, x1, y1)) = self.window else {
+            return true;
+        };
+        let (x, y, _) = grid.coords(i);
+        (x0..=x1).contains(&x) && (y0..=y1).contains(&y)
+    }
 }
 
 /// Distance from the nearest source to every cell ([`INF`] = unreachable).
@@ -38,7 +57,8 @@ pub struct DistanceField {
 /// `grid.dir_extra[2l]` for a horizontal step or `grid.dir_extra[2l + 1]` for a vertical
 /// one (preferred routing direction per layer); a layer change instead adds
 /// `via_cost + grid.via_penalty[c]`. All saturating, so `via_penalty == INF` bans layer
-/// changes into `c`. Neighbourhood: 4 in-plane + up/down layer.
+/// changes into `c`. Neighbourhood: 4 in-plane + up/down layer. Cells outside
+/// `WaveRequest::window` are impassable.
 pub trait WavefrontSolver {
     fn name(&self) -> &str;
 
@@ -99,7 +119,7 @@ pub fn neighbours(grid: &RoutingGrid, i: CellIdx) -> impl Iterator<Item = (CellI
 /// Cost of stepping into `to` by `step`. `None` if impassable.
 #[inline]
 pub fn step_cost(grid: &RoutingGrid, req: &WaveRequest, to: CellIdx, step: Step) -> Option<u32> {
-    if !grid.passable(to, req.net) {
+    if !grid.passable(to, req.net) || !req.in_window(grid, to) {
         return None;
     }
     let c = grid.cost[to as usize];

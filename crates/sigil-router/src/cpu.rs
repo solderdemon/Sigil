@@ -85,7 +85,7 @@ impl CpuSolver {
         // Heap key: (f = g + h, cell); g lives in `dist`.
         let mut heap = BinaryHeap::new();
         for &s in &req.sources {
-            if grid.passable(s, req.net) {
+            if grid.passable(s, req.net) && req.in_window(grid, s) {
                 dist[s as usize] = 0;
                 heap.push(Reverse((heur.h(s), s)));
             }
@@ -247,6 +247,7 @@ mod tests {
                 via_cost: 100,
                 targets: vec![],
                 min_step: 0,
+                window: None,
             };
             let astar = WaveRequest {
                 targets: targets.clone(),

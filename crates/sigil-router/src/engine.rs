@@ -86,6 +86,12 @@ pub struct RouteOptions {
     /// Batching rule, ADR-0002 experiment: let windows of a batch overlap and keep apart
     /// only nets that conflicted *with each other* in the previous iteration.
     pub batch_overlap: bool,
+    /// Search window (ADR-0002): bounding box of the net's tree and unconnected
+    /// terminals, grown by this many cells. Grows by the same amount for a net after
+    /// every iteration it ends in conflict (as VPR grows bounding boxes; doubling made
+    /// windows cover ~90 % of z80). A search that reaches no terminal is repeated on the whole grid.
+    /// `None` = always the whole grid.
+    pub window_margin: Option<u32>,
 }
 
 impl Default for RouteOptions {
@@ -102,6 +108,7 @@ impl Default for RouteOptions {
             cleanup_via_cost: 200,
             batch: 1,
             batch_overlap: false,
+            window_margin: None,
         }
     }
 }
@@ -118,6 +125,8 @@ pub struct RouteResult {
     /// Batches routed in PathFinder iterations (see [`RouteOptions::batch`]); with
     /// `batch == 1` equal to the number of net reroutes.
     pub batches: u32,
+    /// Searches repeated on the whole grid because no terminal was inside the window.
+    pub window_fallbacks: u32,
     /// PathFinder iterations run.
     pub iterations: u32,
     /// Nets in conflict after the last iteration (subset of `failed`).
@@ -145,6 +154,8 @@ struct NetState {
     /// Cells (on every layer) where this net has a via.
     vias: Vec<CellIdx>,
     routed: bool,
+    /// Current search-window margin (see [`RouteOptions::window_margin`]).
+    margin: Option<u32>,
 }
 
 /// Congestion state + the effective costs written into `grid.cost` / `grid.via_penalty`.
@@ -338,6 +349,7 @@ impl<S: WavefrontSolver> Router<S> {
                 vfp: Vec::new(),
                 vias: Vec::new(),
                 routed: false,
+                margin: self.options.window_margin,
             })
             .filter(|n| n.terminals.len() >= 2)
             .collect();
@@ -386,6 +398,7 @@ impl<S: WavefrontSolver> Router<S> {
                             id,
                             &nets[k].terminals,
                             self.options.via_cost,
+                            nets[k].margin,
                             &mut out,
                         )
                         .await;
@@ -455,6 +468,11 @@ impl<S: WavefrontSolver> Router<S> {
                             pairs.insert((a.min(b), a.max(b)));
                         }
                     }
+                }
+            }
+            if let Some(step) = self.options.window_margin {
+                for (net, _) in nets.iter_mut().zip(&conflicted).filter(|(_, c)| **c) {
+                    net.margin = net.margin.map(|m| m.saturating_add(step.max(1)));
                 }
             }
             let n_conf = conflicted.iter().filter(|&&c| c).count();
@@ -554,7 +572,7 @@ impl<S: WavefrontSolver> Router<S> {
                 let wide = board.track_width_of(id) > board.rules.track_width;
                 cong.begin(grid, id, wide);
                 let found = self
-                    .route_net(grid, id, &nets[k].terminals, via_cost, out)
+                    .route_net(grid, id, &nets[k].terminals, via_cost, nets[k].margin, out)
                     .await;
                 cong.end(grid);
                 if let Some(paths) = found? {
@@ -588,6 +606,7 @@ impl<S: WavefrontSolver> Router<S> {
         net: NetId,
         terminals: &[Vec<CellIdx>],
         via_cost: u32,
+        margin: Option<u32>,
         out: &mut RouteResult,
     ) -> Result<Option<Vec<Vec<CellIdx>>>, RouteError> {
         let mut tree: Vec<CellIdx> = terminals[0].clone();
@@ -595,16 +614,24 @@ impl<S: WavefrontSolver> Router<S> {
         let mut paths = Vec::new();
 
         while !remaining.is_empty() {
-            let req = WaveRequest {
+            let targets: Vec<CellIdx> = remaining.iter().flat_map(|t| t.iter().copied()).collect();
+            let mut req = WaveRequest {
                 net: net.0,
+                window: margin.map(|m| window(grid, tree.iter().chain(&targets), m)),
                 sources: tree.clone(),
                 via_cost: via_cost * SCALE as u32,
-                targets: remaining.iter().flat_map(|t| t.iter().copied()).collect(),
+                targets,
                 // `Congestion::update`: every passable cost is >= SCALE.
                 min_step: SCALE as u32,
             };
-            let field = self.solver.solve(grid, &req).await?;
+            let mut field = self.solver.solve(grid, &req).await?;
             out.expansions += 1;
+            if req.window.is_some() && req.targets.iter().all(|&t| field.dist[t as usize] == INF) {
+                req.window = None;
+                field = self.solver.solve(grid, &req).await?;
+                out.expansions += 1;
+                out.window_fallbacks += 1;
+            }
 
             // Nearest unconnected terminal; ties by cell index (matches the CPU early exit).
             let best = remaining
@@ -635,7 +662,22 @@ fn max_track_width(board: &Board) -> Nm {
 }
 
 /// Inclusive cell box `(x0, y0, x1, y1)`.
-type Win = (u32, u32, u32, u32);
+type Win = crate::solver::CellBox;
+
+/// Bounding box of `cells`, grown by `margin` cells and clamped to the grid.
+fn window<'a>(grid: &RoutingGrid, cells: impl Iterator<Item = &'a CellIdx>, margin: u32) -> Win {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for &c in cells {
+        let (x, y, _) = grid.coords(c);
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    (
+        x0.saturating_sub(margin),
+        y0.saturating_sub(margin),
+        x1.saturating_add(margin).min(grid.nx - 1),
+        y1.saturating_add(margin).min(grid.ny - 1),
+    )
+}
 
 /// Split `todo` (in order) into batches of at most `max` nets; greedy, first fit. Two nets
 /// share a batch if their windows (terminal bounding box + [`BATCH_MARGIN`]) are
@@ -960,31 +1002,39 @@ mod tests {
         ];
         // B can go around A's left pad; both nets must end up routed and conflict-free:
         // sequentially, in batches (ADR-0002), and on the sweep solver.
-        let run = |batch, sweep: bool| {
+        let run = |batch, sweep: bool, window_margin| {
             let options = RouteOptions {
                 batch,
+                window_margin,
                 ..Default::default()
             };
             if sweep {
-                pollster::block_on(Router::new(crate::SweepSolver::new(None), options).route(&b))
+                pollster::block_on(Router::new(crate::SweepSolver::default(), options).route(&b))
             } else {
                 pollster::block_on(Router::new(CpuSolver, options).route(&b))
             }
             .unwrap()
         };
-        let reference = run(1, false);
-        for (batch, sweep) in [(1, false), (2, false), (2, true)] {
-            let res = run(batch, sweep);
+        let reference = run(1, false, None);
+        // The detour leaves a 10-cell window: it must grow while B stays in conflict.
+        for (batch, sweep, window) in [
+            (1, false, None),
+            (2, false, None),
+            (2, true, None),
+            (1, false, Some(10)),
+            (2, true, Some(10)),
+        ] {
+            let res = run(batch, sweep, window);
             assert_eq!(
                 res.failed,
                 vec![],
-                "batch {batch}, iterations: {}",
+                "batch {batch}, sweep {sweep}, window {window:?}, iterations: {}",
                 res.iterations
             );
             assert_eq!(res.routed.len(), 2);
             assert_drc_clean(&b, &res);
             // Exact full-field sweeps reproduce the reference routing.
-            if sweep {
+            if sweep && window.is_none() {
                 assert_eq!(res.tracks, reference.tracks);
             }
         }

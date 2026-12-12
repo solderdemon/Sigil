@@ -57,7 +57,8 @@ enum Cmd {
         /// Batches may overlap; only nets that conflicted with each other stay apart.
         #[arg(long)]
         batch_overlap: bool,
-        /// `--backend sweep` only: search window margin in cells (default: whole grid).
+        /// Search window: margin in cells around a net's tree and terminals, grown by the
+        /// same amount while the net stays in conflict (default: whole grid; ADR-0002).
         #[arg(long)]
         window_margin: Option<u32>,
     },
@@ -115,7 +116,8 @@ enum Cmd {
         /// Batches may overlap; only nets that conflicted with each other stay apart.
         #[arg(long)]
         batch_overlap: bool,
-        /// `--backend sweep` only: search window margin in cells (default: whole grid).
+        /// Search window: margin in cells around a net's tree and terminals, grown by the
+        /// same amount while the net stays in conflict (default: whole grid; ADR-0002).
         #[arg(long)]
         window_margin: Option<u32>,
     },
@@ -166,10 +168,11 @@ fn main() -> Result<()> {
                 cleanup_via_cost,
                 batch,
                 batch_overlap,
+                window_margin,
                 ..Default::default()
             };
             let t = Instant::now();
-            let res = pollster::block_on(route(&board, backend, options, window_margin))?;
+            let res = pollster::block_on(route(&board, backend, options))?;
             let length = sigil_core::board::tracks_length(&res.tracks);
             eprintln!(
                 "routed {}/{} nets ({} in conflict), {} tracks, {} vias, {:.1} mm, {} iterations, {} expansions in {:.2?}",
@@ -307,10 +310,11 @@ fn main() -> Result<()> {
                 cleanup_via_cost,
                 batch,
                 batch_overlap,
+                window_margin,
                 ..Default::default()
             };
             let t = Instant::now();
-            let res = pollster::block_on(route(&board, backend, options, window_margin))?;
+            let res = pollster::block_on(route(&board, backend, options))?;
             let route_s = t.elapsed().as_secs_f64();
             res.apply(&mut board);
             let t = Instant::now();
@@ -332,9 +336,9 @@ fn main() -> Result<()> {
                     "iterations": res.iterations,
                     "expansions": res.expansions,
                     "batches": res.batches,
+                    "window_fallbacks": res.window_fallbacks,
                     "sweep": res.sweep.as_ref().map(|s| json!({
                         "solves": s.solves,
-                        "fallbacks": s.fallbacks,
                         "mean_rounds": s.mean_rounds(),
                         "max_rounds": s.max_rounds,
                         "window_fraction": s.window_fraction(),
@@ -445,15 +449,11 @@ fn metrics(board: &Board, r: &DrcReport) -> Value {
     })
 }
 
-async fn route(
-    board: &Board,
-    backend: Backend,
-    options: RouteOptions,
-    window_margin: Option<u32>,
-) -> Result<RouteResult> {
+async fn route(board: &Board, backend: Backend, options: RouteOptions) -> Result<RouteResult> {
     if matches!(backend, Backend::Sweep) {
-        let solver = SweepSolver::new(window_margin);
-        return Ok(Router::new(solver, options).route(board).await?);
+        return Ok(Router::new(SweepSolver::default(), options)
+            .route(board)
+            .await?);
     }
     #[cfg(feature = "gpu")]
     if !matches!(backend, Backend::Cpu) {

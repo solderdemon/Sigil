@@ -32,6 +32,8 @@ struct Params {
     net: u32,
     via_cost: u32,
     stride: u32,
+    /// Search window (inclusive cell box; the whole grid when the request has none).
+    win: [u32; 4],
     _pad: [u32; 2],
 }
 
@@ -115,7 +117,7 @@ impl GpuSolver {
 
         let mut init = vec![INF; grid.len()];
         for &s in &req.sources {
-            if grid.passable(s, req.net) {
+            if grid.passable(s, req.net) && req.in_window(grid, s) {
                 init[s as usize] = 0;
             }
         }
@@ -131,6 +133,10 @@ impl GpuSolver {
             net: req.net,
             via_cost: req.via_cost,
             stride: wx * WORKGROUP,
+            win: {
+                let (x0, y0, x1, y1) = req.window.unwrap_or((0, 0, grid.nx - 1, grid.ny - 1));
+                [x0, y0, x1, y1]
+            },
             _pad: [0; 2],
         };
 

@@ -106,3 +106,22 @@ Reading:
   1 s for z80, versus 6 s for CPU A*. Windows of 56 % mean each dispatch still touches
   ~half the board per net, so the batch is memory-bound: next to measure on hardware.
 - Windows change routing (252/231 vias vs 219 with A* at the same batching).
+
+### Follow-up: the window is part of the request (2026-12-12)
+`WaveRequest::window` is in the shared cost model (`step_cost`), honoured by `CpuSolver`,
+`SweepSolver` and the WGSL shader; the GPU parity test has a windowed case. The router
+(`RouteOptions::window_margin`) owns the fallback and the growth, so every backend routes
+the same way: on z80 the GPU with `--window-margin 20 --batch 32 --batch-overlap` gives
+exactly the CPU result (85 batches, 219 vias, 9 962.2 mm), and the sweep solver gives
+exactly the A* result at the same settings.
+- Growth: needed — without it `negotiation_resolves_a_crossing_with_a_detour` never
+  converges (its detour leaves a 10-cell window). But it inflates windows: on z80
+  (margin 20, batches of 32) the mean window is 56 % of the grid without growth, 82 %
+  growing by the margin per conflicted iteration (VPR-style, kept), 88 % doubling.
+  Sweep rounds stay ~21 per search (max 65). The window must get smaller at the source:
+  one connection (nearest terminal and the part of the tree near it), not the whole
+  tree plus every unconnected terminal.
+- With A*, windows barely change z80 (margin 10–40, sequential: identical, 203 vias) —
+  A* rarely leaves them. m68k sequential with margin 20: 230 vias vs 191, so windows do
+  cost quality on 4 layers; batched (margin 20, 32, conflict pairs apart): 213 vias, as
+  without windows. No search needed the full-grid fallback on either board.

@@ -44,14 +44,31 @@ fn gpu_distance_field_equals_cpu() {
     for i in (0..grid.len()).step_by(13) {
         grid.via_penalty[i] = u32::MAX;
     }
-    let req = WaveRequest {
+    let full = WaveRequest {
         net: 0,
         sources: vec![grid.cell_of(Point::new(mm(1.0), mm(1.0)), LayerId(0))],
         via_cost: 10,
         targets: vec![],
         min_step: 0,
+        window: None,
     };
+    // A window (ADR-0002) cutting through the wall's gap, with one source outside it.
+    let windowed = WaveRequest {
+        sources: vec![
+            grid.cell_of(Point::new(mm(1.0), mm(1.0)), LayerId(0)),
+            grid.cell_of(Point::new(mm(8.0), mm(12.0)), LayerId(1)),
+        ],
+        window: Some((40, 30, 220, 195)),
+        ..full.clone()
+    };
+    for req in [full, windowed] {
+        check(&mut gpu, &grid, &req);
+    }
+}
 
+fn check(gpu: &mut GpuSolver, grid: &RoutingGrid, req: &WaveRequest) {
+    let grid = grid.clone();
+    let req = req.clone();
     let cpu = CpuSolver.solve_sync(&grid, &req);
     let got = pollster::block_on(gpu.solve(&grid, &req)).unwrap();
     let diffs: Vec<usize> = (0..grid.len())
@@ -61,7 +78,9 @@ fn gpu_distance_field_equals_cpu() {
         // Which side is wrong? A correct field satisfies the Bellman equation everywhere.
         for (name, f) in [("gpu", &got), ("cpu", &cpu)] {
             let bad: Vec<_> = (0..grid.len() as u32)
-                .filter(|&c| grid.passable(c, 0) && f.dist[c as usize] != 0)
+                .filter(|&c| {
+                    grid.passable(c, 0) && req.in_window(&grid, c) && f.dist[c as usize] != 0
+                })
                 .filter(|&c| {
                     let best = neighbours(&grid, c)
                         .filter(|&(n, _)| f.dist[n as usize] != u32::MAX)

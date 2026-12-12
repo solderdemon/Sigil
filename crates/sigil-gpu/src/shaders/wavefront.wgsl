@@ -13,6 +13,11 @@ struct Params {
     via_cost: u32,
     // Row stride (in invocations) when the dispatch is folded into 2-D.
     stride: u32,
+    // Search window, inclusive cell box (WaveRequest::window).
+    win_x0: u32,
+    win_y0: u32,
+    win_x1: u32,
+    win_y1: u32,
     _pad0: u32,
     _pad1: u32,
 }
@@ -55,6 +60,10 @@ fn relax_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let r = i % plane;
     let x = r % p.nx;
     let y = r / p.nx;
+    // Outside the window: impassable, stays INF (sources there are not seeded).
+    if (x < p.win_x0 || x > p.win_x1 || y < p.win_y0 || y > p.win_y1) {
+        return;
+    }
 
     var best = atomicLoad(&dist[i]);
     let ch = sat_add(c, dir_extra[2u * l]);
