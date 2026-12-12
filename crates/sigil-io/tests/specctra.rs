@@ -87,3 +87,21 @@ fn ses_roundtrip() {
     }
     let _ = PadShape::Circle { d: 0 };
 }
+
+/// Freerouting's z80 result is DRC-clean in KiCad; our independent DRC must agree.
+/// This pins both the pad model (ovals/round rects) and the DRC itself.
+#[test]
+fn freerouting_result_is_drc_clean() {
+    let mut b = z80();
+    specctra::apply_ses(&mut b, &example("z80.freerouting.ses")).unwrap();
+    let r = sigil_core::drc::check(&b);
+    assert!(
+        r.violations.is_empty(),
+        "{:#?}",
+        &r.violations[..r.violations.len().min(5)]
+    );
+    assert_eq!(r.unconnected, 0);
+    // Without the routes every multi-pad net is open.
+    let open = sigil_core::drc::check(&z80());
+    assert!(open.unconnected > 95, "{}", open.unconnected);
+}

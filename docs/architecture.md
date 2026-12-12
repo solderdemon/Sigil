@@ -34,8 +34,9 @@ else (net ordering, rip-up, geometry) is control-heavy and stays on the CPU.
 ## Cost model (shared by all solvers)
 
 Stepping into cell `c` costs `cost[c]`; changing layer additionally costs
-`via_cost + via_penalty[c]` (saturating). Cells with `cost = BLOCKED` or owned by another
-net (pads and their clearance rings) are walls. Neighbourhood: 4 in-plane + up/down.
+`via_cost + via_penalty[c]` (saturating, so `via_penalty = INF` means "no via here").
+Cells with `cost = BLOCKED` or owned by another net (pads and their clearance rings) are
+walls. Neighbourhood: 4 in-plane + up/down.
 Source: `sigil_router::solver::step_cost`, mirrored in `sigil-gpu/src/shaders/wavefront.wgsl`.
 
 ## Negotiated congestion (PathFinder)
@@ -55,8 +56,24 @@ After each iteration, conflicted cells gain history, `present` grows ×1.5, and 
 nets involved in a conflict (both sides) are ripped up and rerouted. Converged = no net's
 centre line in someone else's track footprint and no via in someone else's via footprint.
 
-Grid-level clearance is not a full DRC: pads are bounding boxes, the board edge margin is
-approximate, and wide tracks are checked against others' keep-outs with the default width.
+Pad keep-outs that depend on who is routing are hard and lifted only for the pad's own
+net while it is being routed: `via_penalty = INF` within `clearance + via radius` of a pad
+(every layer — vias are through), and for nets wider than the default track `cost =
+BLOCKED` within `clearance + max width / 2`. The grid's own pad rings are sized for the
+default width and use the exact pad shape plus a small margin so that the straight
+segments *between* cell centres keep clearance too (`RoutingGrid::track_keepout`).
+
+## DRC (`sigil_core::drc`)
+
+Independent of the grid: real copper shapes (track = capsule, via = disc, pad = rounded
+rectangle / disc), spatial hash, pairwise exact distances; plus connectivity by
+union-find (items of a net touching on a shared layer, vias and THT pads join layers).
+The router's "0 conflicts" is a claim about its grid model; the DRC is the judge.
+It was validated on Freerouting's z80 result, which KiCad reports clean: 0 / 0.
+`sigil drc`, `sigil bench` and `sigil route` print it.
+
+Not checked yet: board-edge clearance, hole-to-hole, typed clearances (`smd_smd`),
+pad-to-pad (placement, not routing).
 
 ## GPU solver (v0)
 

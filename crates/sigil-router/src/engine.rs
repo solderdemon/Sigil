@@ -21,6 +21,15 @@
 //!   or failed nets.
 //! * Nets still in conflict when the iteration budget runs out are reported as failed
 //!   and left out of the output, so the result is clearance-clean on the grid.
+//! * Pad keep-outs that depend on who is routing are hard and lifted only for the pad's
+//!   own net: no via closer than `clearance + via_radius` to another net's pad (grid
+//!   `via_penalty = INF`, on every layer: vias are through), and for nets wider than the
+//!   default track no centre line closer than `clearance + max_width / 2` to another
+//!   net's pad (the grid's pad rings are sized for the default width).
+//!
+//! TODO(phase 1): track–track footprints test cell centres only; a track end next to
+//! another net's segment can be up to ~16 µm short (see `RoutingGrid::track_keepout`).
+//! Not seen on the reference boards; the DRC in `sigil bench` would report it.
 //!
 //! Per net, a Steiner-ish tree grows from the first pad: each wavefront starts from the
 //! whole tree and connects the nearest unconnected pad.
@@ -32,7 +41,7 @@ use tracing::{debug, info};
 
 use crate::{
     CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
-    grid::BLOCKED,
+    grid::{BLOCKED, NO_OWNER},
     solver::{INF, neighbours, step_cost},
 };
 
@@ -40,6 +49,8 @@ use crate::{
 const SCALE: f32 = 10.0;
 /// Per-cell cost cap: keeps path sums far from `u32::MAX` (paths of up to ~4000 cells).
 const MAX_CELL_COST: f32 = 1_000_000.0;
+/// Pad keep-out shared by pads of several nets (or a net-less pad): banned for everyone.
+const MULTI: u32 = u32::MAX - 1;
 
 #[derive(Debug, Clone)]
 pub struct RouteOptions {
@@ -113,12 +124,108 @@ struct Congestion {
     occ: Vec<u16>,
     vocc: Vec<u16>,
     present: f32,
+    bans: PadBans,
+    /// Net being routed (its own pad bans are lifted), or `NO_OWNER`.
+    cur: u32,
+    /// Whether the net being routed is wide (wide bans apply).
+    cur_wide: bool,
+}
+
+/// Per-cell pad keep-outs for vias and wide tracks: the net whose pad it is (only that
+/// net may use the cell), [`MULTI`], or `NO_OWNER`.
+struct PadBans {
+    via: Vec<u32>,
+    /// Empty when no net is wider than the default track.
+    wide: Vec<u32>,
+    /// Cells where `via == net`, per net.
+    own_via: HashMap<u32, Vec<CellIdx>>,
+    /// Every cell with a wide ban.
+    wide_cells: Vec<CellIdx>,
+}
+
+impl PadBans {
+    fn new(grid: &RoutingGrid, board: &Board) -> Self {
+        let r = &board.rules;
+        let max_w = max_track_width(board);
+        let mut via = vec![NO_OWNER; grid.len()];
+        let mut wide = vec![NO_OWNER; if max_w > r.track_width { grid.len() } else { 0 }];
+        let mark = |ban: &mut [u32], c: CellIdx, v: u32| {
+            let b = &mut ban[c as usize];
+            *b = if *b == NO_OWNER || *b == v { v } else { MULTI };
+        };
+        let plane = grid.nx * grid.ny;
+        for pad in &board.pads {
+            let v = pad.net.map_or(MULTI, |n| n.0);
+            // TODO(phase 1): use max(pad, routing net) clearance, not only the pad's.
+            let clr = pad.net.map_or(r.clearance, |n| board.clearance_of(n));
+            // Through vias span every layer: a pad on any layer bans them on all.
+            for c in grid.cells_near_pad(pad, clr + r.via_diameter / 2, 0) {
+                for l in 0..grid.nl {
+                    mark(&mut via, c + l * plane, v);
+                }
+            }
+            if !wide.is_empty() {
+                for &l in &pad.layers {
+                    let keepout = grid.track_keepout(clr + max_w / 2);
+                    for c in grid.cells_near_pad(pad, keepout, l.0 as u32) {
+                        mark(&mut wide, c, v);
+                    }
+                }
+            }
+        }
+        let mut own_via: HashMap<u32, Vec<CellIdx>> = HashMap::new();
+        for (c, &v) in via.iter().enumerate() {
+            if v != NO_OWNER && v != MULTI {
+                own_via.entry(v).or_default().push(c as CellIdx);
+            }
+        }
+        let wide_cells = (0..wide.len() as CellIdx)
+            .filter(|&c| wide[c as usize] != NO_OWNER)
+            .collect();
+        Self {
+            via,
+            wide,
+            own_via,
+            wide_cells,
+        }
+    }
 }
 
 impl Congestion {
+    /// Lift `net`'s own pad bans (and apply wide bans if `wide`) for the next search.
+    fn begin(&mut self, grid: &mut RoutingGrid, net: NetId, wide: bool) {
+        (self.cur, self.cur_wide) = (net.0, wide && !self.bans.wide.is_empty());
+        self.refresh_bans(grid, net.0, self.cur_wide);
+    }
+
+    fn end(&mut self, grid: &mut RoutingGrid) {
+        let net = self.cur;
+        let was_wide = self.cur_wide;
+        (self.cur, self.cur_wide) = (NO_OWNER, false);
+        self.refresh_bans(grid, net, was_wide);
+    }
+
+    /// Recompute the cells whose cost depends on `net`'s bans (and the wide bans).
+    fn refresh_bans(&self, grid: &mut RoutingGrid, net: u32, wide: bool) {
+        for &c in self.bans.own_via.get(&net).into_iter().flatten() {
+            self.update(grid, c as usize);
+        }
+        if wide {
+            for &c in &self.bans.wide_cells {
+                self.update(grid, c as usize);
+            }
+        }
+    }
+
+    #[inline]
+    fn banned(&self, ban: &[u32], c: usize) -> bool {
+        let b = ban[c];
+        b != NO_OWNER && b != self.cur
+    }
+
     #[inline]
     fn update(&self, grid: &mut RoutingGrid, c: usize) {
-        if self.base[c] == BLOCKED {
+        if self.base[c] == BLOCKED || (self.cur_wide && self.banned(&self.bans.wide, c)) {
             grid.cost[c] = BLOCKED;
             return;
         }
@@ -126,7 +233,11 @@ impl Congestion {
         let v = SCALE * self.base[c] as f32 * h * (1.0 + self.present * self.occ[c] as f32);
         grid.cost[c] = v.clamp(1.0, MAX_CELL_COST) as u32;
         let vp = SCALE * h * self.present * self.vocc[c] as f32;
-        grid.via_penalty[c] = vp.min(MAX_CELL_COST) as u32;
+        grid.via_penalty[c] = if self.banned(&self.bans.via, c) {
+            INF
+        } else {
+            vp.min(MAX_CELL_COST) as u32
+        };
     }
 
     fn refresh_all(&self, grid: &mut RoutingGrid) {
@@ -200,6 +311,9 @@ impl<S: WavefrontSolver> Router<S> {
             occ: vec![0; grid.len()],
             vocc: vec![0; grid.len()],
             present: self.options.present_factor,
+            bans: PadBans::new(&grid, board),
+            cur: NO_OWNER,
+            cur_wide: false,
         };
         cong.refresh_all(&mut grid);
 
@@ -221,10 +335,13 @@ impl<S: WavefrontSolver> Router<S> {
                 net.vias.clear();
                 net.paths.clear();
                 net.routed = false;
-                if let Some(paths) = self
+                let wide = board.track_width_of(net.id) > board.rules.track_width;
+                cong.begin(&mut grid, net.id, wide);
+                let found = self
                     .route_net(&grid, net.id, &net.terminals, &mut out)
-                    .await?
-                {
+                    .await;
+                cong.end(&mut grid);
+                if let Some(paths) = found? {
                     let (fp, vfp, vias) = footprints(&grid, board, net.id, &paths);
                     (net.fp, net.vfp, net.vias, net.paths, net.routed) =
                         (fp, vfp, vias, paths, true);
@@ -361,6 +478,14 @@ impl<S: WavefrontSolver> Router<S> {
     }
 }
 
+fn max_track_width(board: &Board) -> Nm {
+    board
+        .nets
+        .iter()
+        .map(|n| board.track_width_of(n.id))
+        .fold(board.rules.track_width, Nm::max)
+}
+
 fn half_perimeter(board: &Board, net: NetId) -> Nm {
     let (mut x0, mut y0, mut x1, mut y1) = (Nm::MAX, Nm::MAX, Nm::MIN, Nm::MIN);
     for p in board.pads_of(net) {
@@ -424,7 +549,13 @@ fn footprints(
 ) -> (Vec<CellIdx>, Vec<CellIdx>, Vec<CellIdx>) {
     let r = &board.rules;
     let (w, clr) = (board.track_width_of(net), board.clearance_of(net));
-    let other_w = r.track_width;
+    // A thin net next to a wide one is caught by the wide net's footprint; two wide nets
+    // only if the wide footprint assumes the widest neighbour.
+    let other_w = if w > r.track_width {
+        max_track_width(board)
+    } else {
+        r.track_width
+    };
     // Centre-to-centre distances that must be kept.
     let track_track = w / 2 + clr + other_w / 2;
     let via_track = r.via_diameter / 2 + clr + other_w / 2; // our via ↔ their track
@@ -532,7 +663,7 @@ fn direction(a: Point, b: Point) -> (i64, i64) {
 mod tests {
     use super::*;
     use crate::CpuSolver;
-    use sigil_core::{Net, Pad, PadShape, Rect, mm};
+    use sigil_core::{Net, Pad, PadShape, Rect, drc, mm};
 
     fn pad(x: f64, y: f64, net: u32, layer: u8) -> Pad {
         Pad {
@@ -571,6 +702,50 @@ mod tests {
         assert_eq!(res.routed.len(), 2);
         assert!(!res.tracks.is_empty());
         assert!(!res.vias.is_empty(), "net B must change layers");
+        assert_drc_clean(&b, &res);
+    }
+
+    fn assert_drc_clean(board: &Board, res: &RouteResult) {
+        let mut b = board.clone();
+        res.apply(&mut b);
+        let r = drc::check(&b);
+        assert!(r.is_clean(), "{r:#?}");
+    }
+
+    /// The grid's pad rings are sized for default-width tracks and say nothing about vias.
+    /// A wide net squeezed past round pads of another net, and a net that has to drop a
+    /// via between pads, must still come out clean under the real-geometry DRC.
+    #[test]
+    fn wide_tracks_and_vias_keep_clear_of_pads() {
+        let mut b = board(2);
+        let mut wide = Net::new(NetId(1), "PWR");
+        wide.track_width = Some(mm(0.6));
+        b.nets = vec![wide, Net::new(NetId(2), "SIG"), Net::new(NetId(3), "X")];
+        let round = |x: f64, y: f64, net: u32, layers: Vec<LayerId>| Pad {
+            name: None,
+            at: Point::new(mm(x), mm(y)),
+            shape: PadShape::Circle { d: mm(1.6) },
+            layers,
+            net: Some(NetId(net)),
+        };
+        let both = || vec![LayerId(0), LayerId(1)];
+        b.pads = vec![
+            pad(2.0, 10.0, 1, 0),
+            pad(18.0, 10.0, 1, 0),
+            // A row of through-hole pads of net X across the wide net's straight line,
+            // with gaps a 0.6 mm track fits through only with exact keep-outs.
+            round(10.0, 6.0, 3, both()),
+            round(10.0, 8.54, 3, both()),
+            round(10.0, 11.08, 3, both()),
+            round(10.0, 13.62, 3, both()),
+            // SIG: from a top-layer pad to a bottom-layer pad on the other side of the row.
+            pad(8.0, 2.0, 2, 0),
+            pad(12.0, 2.0, 2, 1),
+        ];
+        let mut router = Router::new(CpuSolver, RouteOptions::default());
+        let res = pollster::block_on(router.route(&b)).unwrap();
+        assert_eq!(res.failed, vec![], "iterations: {}", res.iterations);
+        assert_drc_clean(&b, &res);
     }
 
     /// Single layer, two nets whose straight lines cross, but there is room to detour:
@@ -592,5 +767,6 @@ mod tests {
         // B can go around A's left pad; both nets must end up routed and conflict-free.
         assert_eq!(res.failed, vec![], "iterations: {}", res.iterations);
         assert_eq!(res.routed.len(), 2);
+        assert_drc_clean(&b, &res);
     }
 }

@@ -5,8 +5,10 @@
 //! Coordinates: DSN is y-up in `unit`s (usually µm); Sigil is y-down in nm. Conversion:
 //! `x_nm = x * unit_nm`, `y_nm = -y * unit_nm`.
 //!
-//! Pad shapes are reduced to a symmetric bounding box (or circle) — conservative for
-//! obstacles. TODO(phase 1): exact polygons once the grid rasteriser supports them.
+//! Pad shapes are reduced to a centred circle, or a symmetric bounding box with a corner
+//! radius when the shape is (within 2% of area) an axis-aligned rounded rectangle or oval;
+//! anything else becomes the plain bounding box — conservative for obstacles.
+//! TODO(phase 1): exact polygons once the grid rasteriser supports them.
 
 use std::collections::HashMap;
 
@@ -407,6 +409,8 @@ fn make_pad(
     let (mut ext_x, mut ext_y) = (0.0f64, 0.0f64);
     let mut circle_d: Option<f64> = None;
     let mut all_circles = true;
+    // World-space outlines of the non-circle shapes, for the corner-radius check.
+    let mut outlines: Vec<(Vec<(f64, f64)>, f64)> = Vec::new();
     for (layer, g) in &stack.shapes {
         match ctx.layer(layer) {
             Some(l) => {
@@ -429,6 +433,8 @@ fn make_pad(
                     circle_d = Some(circle_d.unwrap_or(0.0).max(*d));
                 } else {
                     all_circles = false;
+                    // An off-centre disc: give up on round corners.
+                    outlines.push((Vec::new(), 0.0));
                 }
                 let c = to_world_offset((*cx, *cy));
                 ext_x = ext_x.max(c.0.abs() + r);
@@ -436,11 +442,12 @@ fn make_pad(
             }
             Geom::Points { pts, grow } => {
                 all_circles = false;
-                for &p in pts {
-                    let q = to_world_offset(p);
+                let world: Vec<(f64, f64)> = pts.iter().map(|&p| to_world_offset(p)).collect();
+                for q in &world {
                     ext_x = ext_x.max(q.0.abs() + grow);
                     ext_y = ext_y.max(q.1.abs() + grow);
                 }
+                outlines.push((world, *grow));
             }
         }
     }
@@ -449,10 +456,23 @@ fn make_pad(
         Some(d) if all_circles => PadShape::Circle {
             d: ctx.frame.len(d),
         },
-        _ => PadShape::Rect {
-            w: ctx.frame.len(2.0 * ext_x),
-            h: ctx.frame.len(2.0 * ext_y),
-        },
+        _ => {
+            let (w, h) = (ctx.frame.len(2.0 * ext_x), ctx.frame.len(2.0 * ext_y));
+            let r = outlines
+                .iter()
+                .map(|(pts, grow)| corner_radius(pts, *grow, ext_x, ext_y))
+                .fold(f64::INFINITY, f64::min);
+            let r = if r.is_finite() { ctx.frame.len(r) } else { 0 };
+            if r > 0 {
+                PadShape::RoundRect {
+                    w,
+                    h,
+                    r: r.min(w.min(h) / 2),
+                }
+            } else {
+                PadShape::Rect { w, h }
+            }
+        }
     };
     Pad {
         name: Some(format!("{refdes}-{}", pin.id)),
@@ -460,6 +480,43 @@ fn make_pad(
         shape,
         layers,
         net: None,
+    }
+}
+
+/// Corner radius of the rounded rectangle centred at the origin with half-extents
+/// (`ex`, `ey`) that `pts` (grown by `grow`) matches within 2% of area; `0` if it does not
+/// match (rotated, off-centre or irregular shapes keep their plain bounding box).
+fn corner_radius(pts: &[(f64, f64)], grow: f64, ex: f64, ey: f64) -> f64 {
+    let (r, area) = match pts.len() {
+        // Path: a segment swept by a disc (KiCad ovals).
+        1 | 2 if grow > 0.0 => {
+            let (a, b) = (pts[0], pts[pts.len() - 1]);
+            let len = (b.0 - a.0).hypot(b.1 - a.1);
+            (grow, 2.0 * grow * len + std::f64::consts::PI * grow * grow)
+        }
+        // Polygon: the straight top edge ends where the corner arcs start.
+        n if n >= 3 && grow == 0.0 => {
+            let tol = ey * 0.01;
+            let top = pts
+                .iter()
+                .filter(|p| p.1.abs() >= ey - tol)
+                .map(|p| p.0.abs())
+                .fold(0.0, f64::max);
+            let shoelace: f64 = (0..n)
+                .map(|i| {
+                    let (p, q) = (pts[i], pts[(i + 1) % n]);
+                    p.0 * q.1 - q.0 * p.1
+                })
+                .sum();
+            ((ex - top).clamp(0.0, ex.min(ey)), shoelace.abs() / 2.0)
+        }
+        _ => return 0.0,
+    };
+    let ideal = 4.0 * ex * ey - (4.0 - std::f64::consts::PI) * r * r;
+    if (area - ideal).abs() <= 0.02 * ideal {
+        r
+    } else {
+        0.0
     }
 }
 

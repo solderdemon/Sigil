@@ -4,7 +4,7 @@
 //! ([`NO_OWNER`] = free). A cell owned by another net is impassable for the net being
 //! routed. Both arrays are flat `Vec<u32>` so they upload to the GPU as-is.
 
-use sigil_core::{Board, LayerId, NetId, Nm, Point, Rect, point_in_polygon};
+use sigil_core::{Board, LayerId, NetId, Nm, Pad, Point, Rect, point_in_polygon};
 
 use crate::RouteError;
 
@@ -67,7 +67,12 @@ impl RoutingGrid {
     /// Rasterise a board:
     /// 1. cells outside the board edge polygon are blocked;
     /// 2. pad copper is owned by its net (net-less pads block);
-    /// 3. a clearance ring around each pad is owned by its net where still free.
+    /// 3. a clearance ring around each pad (exact distance to the pad shape, sized for a
+    ///    track of the default width) is owned by its net where still free; around a
+    ///    net-less pad it is blocked.
+    ///
+    /// Vias and wider tracks need more room from pads; the router handles that per net
+    /// (see `engine`), because the room depends on who is routing.
     pub fn from_board(board: &Board, pitch: Nm) -> Result<Self, RouteError> {
         let mut g = Self::new(board.outline, pitch, board.copper_layer_count() as u32)?;
         if board.boundary.len() >= 3 {
@@ -95,20 +100,48 @@ impl RoutingGrid {
             }
         }
         // Clearance ring: a centre line closer than clearance + half width to the pad edge.
+        // Owned cells are pad copper so far; net-less rings block everything else.
+        let copper: Vec<bool> = g.owner.iter().map(|&o| o != NO_OWNER).collect();
         for pad in &board.pads {
-            let Some(net) = pad.net else { continue };
-            let keepout = board.clearance_of(net) + board.rules.track_width / 2;
-            let r = pad.shape.bbox(pad.at).inflate(keepout);
+            let clearance = pad
+                .net
+                .map_or(board.rules.clearance, |n| board.clearance_of(n));
+            let keepout = g.track_keepout(clearance + board.rules.track_width / 2);
             for &layer in &pad.layers {
-                let cells: Vec<CellIdx> = g.cells_centered_in(r, layer.0 as u32).collect();
+                let cells: Vec<CellIdx> = g.cells_near_pad(pad, keepout, layer.0 as u32).collect();
                 for c in cells {
-                    if g.owner[c as usize] == NO_OWNER {
-                        g.owner[c as usize] = net.0;
+                    let c = c as usize;
+                    match pad.net {
+                        Some(net) if g.owner[c] == NO_OWNER => g.owner[c] = net.0,
+                        None if !copper[c] => g.cost[c] = BLOCKED,
+                        _ => {}
                     }
                 }
             }
         }
         Ok(g)
+    }
+
+    /// Centre-to-obstacle distance a track's cells must keep so that the **whole** track
+    /// (straight segments between adjacent cell centres) stays `dist` away from a convex
+    /// obstacle. Testing only centres is not enough: a segment can pass closer to a round
+    /// pad than both its ends. Median formula: if both ends of a segment of length `p` are
+    /// at least `sqrt(dist² + (p/2)²)` from a point `q`, its midpoint is at least `dist`
+    /// from `q` — for the obstacle's point nearest to the midpoint, too.
+    pub fn track_keepout(&self, dist: Nm) -> Nm {
+        let (d, h) = (dist as f64, self.pitch as f64 / 2.0);
+        (d * d + h * h).sqrt().ceil() as Nm
+    }
+
+    /// Cells of `layer` whose centre is strictly closer than `dist` to the copper of `pad`.
+    pub fn cells_near_pad<'a>(
+        &'a self,
+        pad: &'a Pad,
+        dist: Nm,
+        layer: u32,
+    ) -> impl Iterator<Item = CellIdx> + 'a {
+        self.cells_in_rect(pad.shape.bbox(pad.at).inflate(dist), layer)
+            .filter(move |&c| pad.shape.distance(pad.at, self.center_of(c).0) < dist as f64)
     }
 
     /// Block every cell whose centre is outside `poly` or closer than `margin` to its bbox edge.

@@ -38,6 +38,10 @@ fn gpu_distance_field_equals_cpu() {
     for i in (0..grid.len()).step_by(11) {
         grid.via_penalty[i] = u32::MAX - 2;
     }
+    // Exactly INF is the router's "via banned here" (pad keep-outs).
+    for i in (0..grid.len()).step_by(13) {
+        grid.via_penalty[i] = u32::MAX;
+    }
     let req = WaveRequest {
         net: 0,
         sources: vec![grid.cell_of(Point::new(mm(1.0), mm(1.0)), LayerId(0))],

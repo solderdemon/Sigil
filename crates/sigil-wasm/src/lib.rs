@@ -94,3 +94,13 @@ pub fn board_to_ses(board_json: &str) -> Result<String, JsError> {
     let board = sigil_io::json::from_str(board_json)?;
     Ok(sigil_io::specctra::to_ses(&board))
 }
+
+/// Design-rule check of a board (Sigil JSON) on the real copper shapes, as JSON:
+/// `{ "violations": [{ "kinds": ["track", "pad"], "layer": 0, "nets": [1, null],
+///   "at": { "x", "y" }, "gap": nm, "required": nm }], "unconnected": n,
+///   "incomplete_nets": [netId] }`. Lengths in nm; `gap <= 0` is a short.
+#[wasm_bindgen(js_name = drcJson)]
+pub fn drc_json(board_json: &str) -> Result<String, JsError> {
+    let board = sigil_io::json::from_str(board_json)?;
+    Ok(serde_json::to_string(&sigil_core::drc::check(&board))?)
+}

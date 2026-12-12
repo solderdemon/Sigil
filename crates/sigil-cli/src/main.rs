@@ -1,10 +1,15 @@
 //! `sigil` — scriptable entry point. Everything the desktop app can do should be doable here.
 
-use std::{path::PathBuf, time::Instant};
+use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
-use sigil_core::{Board, mm};
+use serde_json::{Value, json};
+use sigil_core::{
+    Board,
+    drc::{self, DrcReport, ItemKind},
+    mm, to_mm,
+};
 use sigil_io::Format;
 use sigil_router::{CpuSolver, RouteOptions, RouteResult, Router};
 
@@ -43,11 +48,36 @@ enum Cmd {
         #[arg(long)]
         ses: Option<PathBuf>,
     },
+    /// Check clearances (on the real copper shapes) and connectivity.
+    Drc {
+        input: PathBuf,
+        /// Load routes from a Specctra session first (e.g. a Freerouting or Sigil result).
+        #[arg(long)]
+        ses: Option<PathBuf>,
+        /// How many violations to list.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Route a board and print stage timings and quality metrics as JSON (stdout).
+    Bench {
+        input: PathBuf,
+        #[arg(short, long, value_enum, default_value_t = Backend::Auto)]
+        backend: Backend,
+        #[arg(long)]
+        pitch_mm: Option<f64>,
+        #[arg(long, default_value_t = 10)]
+        via_cost: u32,
+        #[arg(long, default_value_t = 40)]
+        max_iterations: u32,
+        /// Reference session (e.g. Freerouting's) measured with the same metrics and DRC.
+        #[arg(long)]
+        reference: Option<PathBuf>,
+    },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, Debug, ValueEnum)]
 enum Backend {
     /// GPU if available, else CPU.
     Auto,
@@ -95,6 +125,9 @@ fn main() -> Result<()> {
                 t.elapsed()
             );
             res.apply(&mut board);
+            let t = Instant::now();
+            let report = drc::check(&board);
+            eprintln!("{} ({:.2?})", drc_summary(&report), t.elapsed());
             if !res.failed.is_empty() {
                 let names: Vec<&str> = res
                     .failed
@@ -119,9 +152,7 @@ fn main() -> Result<()> {
         Cmd::Info { input, ses } => {
             let mut b = load(&input)?;
             if let Some(ses) = ses {
-                let src = std::fs::read_to_string(&ses)
-                    .with_context(|| format!("reading {}", ses.display()))?;
-                sigil_io::specctra::apply_ses(&mut b, &src)?;
+                apply_ses(&mut b, &ses)?;
             }
             let multi_pin = b
                 .nets
@@ -145,6 +176,102 @@ fn main() -> Result<()> {
                 sigil_core::to_mm(b.track_length())
             );
         }
+        Cmd::Drc { input, ses, limit } => {
+            let mut b = load(&input)?;
+            if let Some(ses) = ses {
+                apply_ses(&mut b, &ses)?;
+            }
+            let t = Instant::now();
+            let report = drc::check(&b);
+            println!("{} ({:.2?})", drc_summary(&report), t.elapsed());
+            let net_name = |n: Option<sigil_core::NetId>| {
+                n.and_then(|n| b.net(n))
+                    .map_or("<no net>", |n| n.name.as_str())
+                    .to_string()
+            };
+            for v in report.violations.iter().take(limit) {
+                println!(
+                    "  {:?}-{:?} on {} at ({:.3}, {:.3}) mm: {} / {}, gap {:.4} mm < {:.4} mm",
+                    v.kinds.0,
+                    v.kinds.1,
+                    b.layers
+                        .get(v.layer.0 as usize)
+                        .map_or("?", |l| l.name.as_str()),
+                    to_mm(v.at.x),
+                    to_mm(v.at.y),
+                    net_name(v.nets.0),
+                    net_name(v.nets.1),
+                    to_mm(v.gap),
+                    to_mm(v.required),
+                );
+            }
+            if report.violations.len() > limit {
+                println!("  … {} more", report.violations.len() - limit);
+            }
+            if !report.incomplete_nets.is_empty() {
+                let names: Vec<String> = report
+                    .incomplete_nets
+                    .iter()
+                    .map(|&n| net_name(Some(n)))
+                    .collect();
+                println!("incomplete nets: {}", names.join(" "));
+            }
+        }
+        Cmd::Bench {
+            input,
+            backend,
+            pitch_mm,
+            via_cost,
+            max_iterations,
+            reference,
+        } => {
+            let total = Instant::now();
+            let t = Instant::now();
+            let mut board = load(&input)?;
+            let load_s = t.elapsed().as_secs_f64();
+            let pristine = board.clone();
+            let options = RouteOptions {
+                pitch: pitch_mm.map(mm),
+                via_cost,
+                max_iterations,
+                ..Default::default()
+            };
+            let t = Instant::now();
+            let res = pollster::block_on(route(&board, backend, options))?;
+            let route_s = t.elapsed().as_secs_f64();
+            res.apply(&mut board);
+            let t = Instant::now();
+            let report = drc::check(&board);
+            let drc_s = t.elapsed().as_secs_f64();
+            let mut out = json!({
+                "board": input.display().to_string(),
+                "backend": format!("{backend:?}").to_lowercase(),
+                "seconds": {
+                    "load": load_s,
+                    "route": route_s,
+                    "drc": drc_s,
+                    "total": total.elapsed().as_secs_f64(),
+                },
+                "router": {
+                    "nets_routed": res.routed.len(),
+                    "nets_failed": res.failed.len(),
+                    "grid_conflicts": res.conflicts,
+                    "iterations": res.iterations,
+                    "expansions": res.expansions,
+                },
+                "result": metrics(&board, &report),
+            });
+            if let Some(r) = reference {
+                let mut b = pristine;
+                apply_ses(&mut b, &r)?;
+                let report = drc::check(&b);
+                out["reference"] = json!({
+                    "ses": r.display().to_string(),
+                    "result": metrics(&b, &report),
+                });
+            }
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
         Cmd::GpuInfo => gpu_info()?,
     }
     Ok(())
@@ -161,6 +288,50 @@ fn load(path: &PathBuf) -> Result<Board> {
     let src =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     Ok(sigil_io::load(format, &src)?)
+}
+
+fn apply_ses(board: &mut Board, ses: &PathBuf) -> Result<()> {
+    let src = std::fs::read_to_string(ses).with_context(|| format!("reading {}", ses.display()))?;
+    sigil_io::specctra::apply_ses(board, &src)?;
+    Ok(())
+}
+
+fn drc_summary(r: &DrcReport) -> String {
+    format!(
+        "DRC: {} violations ({} shorts), {} unconnected in {} nets",
+        r.violations.len(),
+        r.shorts(),
+        r.unconnected,
+        r.incomplete_nets.len()
+    )
+}
+
+fn kind_name(k: ItemKind) -> &'static str {
+    match k {
+        ItemKind::Track => "track",
+        ItemKind::Via => "via",
+        ItemKind::Pad => "pad",
+    }
+}
+
+/// Quality metrics of the copper on `board`, comparable between routers.
+fn metrics(board: &Board, r: &DrcReport) -> Value {
+    let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for v in &r.violations {
+        *by_kind
+            .entry(format!("{}-{}", kind_name(v.kinds.0), kind_name(v.kinds.1)))
+            .or_default() += 1;
+    }
+    json!({
+        "tracks": board.tracks.len(),
+        "vias": board.vias.len(),
+        "length_mm": (to_mm(board.track_length()) * 10.0).round() / 10.0,
+        "unconnected": r.unconnected,
+        "incomplete_nets": r.incomplete_nets.len(),
+        "drc_violations": r.violations.len(),
+        "drc_shorts": r.shorts(),
+        "drc_by_kind": by_kind,
+    })
 }
 
 async fn route(board: &Board, backend: Backend, options: RouteOptions) -> Result<RouteResult> {

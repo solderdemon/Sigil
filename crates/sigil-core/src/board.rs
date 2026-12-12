@@ -66,16 +66,44 @@ impl Net {
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum PadShape {
-    Rect { w: Nm, h: Nm },
-    Circle { d: Nm },
+    Rect {
+        w: Nm,
+        h: Nm,
+    },
+    Circle {
+        d: Nm,
+    },
+    /// Axis-aligned rectangle with corner radius `r` (`0 < r <= min(w, h) / 2`).
+    /// Covers KiCad's rounded rectangles and ovals (`r = min(w, h) / 2`).
+    RoundRect {
+        w: Nm,
+        h: Nm,
+        r: Nm,
+    },
 }
 
 impl PadShape {
     pub fn bbox(&self, at: Point) -> Rect {
         match *self {
-            PadShape::Rect { w, h } => Rect::from_center(at, w, h),
+            PadShape::Rect { w, h } | PadShape::RoundRect { w, h, .. } => {
+                Rect::from_center(at, w, h)
+            }
             PadShape::Circle { d } => Rect::from_center(at, d, d),
         }
+    }
+
+    /// Euclidean distance from `p` to the copper of this shape centred at `at`
+    /// (`0` inside).
+    pub fn distance(&self, at: Point, p: Point) -> f64 {
+        let (w, h, r) = match *self {
+            PadShape::Rect { w, h } => (w, h, 0),
+            PadShape::RoundRect { w, h, r } => (w, h, r),
+            PadShape::Circle { d } => (d, d, d / 2),
+        };
+        // Distance to the core rectangle (shrunk by r), minus r.
+        let dx = ((p.x - at.x).abs() - (w / 2 - r)).max(0) as f64;
+        let dy = ((p.y - at.y).abs() - (h / 2 - r)).max(0) as f64;
+        (dx.hypot(dy) - r as f64).max(0.0)
     }
 }
 

@@ -17,5 +17,8 @@ Returns the board with `tracks` and `vias` filled in. Rejects with an `Error` on
 
 `dsnToJson(dsnText)` — Specctra DSN (what KiCad exports for Freerouting) → board JSON.
 `boardToSes(boardJson)` — routed board → Specctra session text (KiCad: File → Import → Specctra Session).
+`drcJson(boardJson)` — clearance + connectivity check on the real copper shapes:
+`{ violations: [{ kinds, layer, nets, at, gap, required }], unconnected, incomplete_nets }`
+(lengths in nm, `gap <= 0` = short).
 
 Build: `scripts/build-wasm.sh` from the repo root.

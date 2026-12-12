@@ -68,7 +68,7 @@ function draw() {
   ctx.globalAlpha = 1;
   ctx.fillStyle = "#c9a227";
   for (const p of board.pads) {
-    const sh = p.shape.rect ?? { w: p.shape.circle.d, h: p.shape.circle.d };
+    const sh = p.shape.rect ?? p.shape.round_rect ?? { w: p.shape.circle.d, h: p.shape.circle.d };
     ctx.fillRect(X(p.at.x - sh.w / 2), Y(p.at.y - sh.h / 2), sh.w * s, sh.h * s);
   }
   for (const v of board.vias || []) {

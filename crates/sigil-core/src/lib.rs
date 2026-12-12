@@ -6,6 +6,7 @@
 //! All lengths are integer **nanometres** ([`Nm`]), same as KiCad internally.
 
 pub mod board;
+pub mod drc;
 pub mod geom;
 pub mod rules;
 pub mod units;

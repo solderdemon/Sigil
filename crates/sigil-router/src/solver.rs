@@ -30,7 +30,8 @@ pub struct DistanceField {
 
 /// Cost model shared by all solvers (CPU and GPU *must* agree):
 /// stepping into cell `c` costs `grid.cost[c]`; a layer change additionally costs
-/// `via_cost + grid.via_penalty[c]` (all saturating).
+/// `via_cost + grid.via_penalty[c]` (all saturating, so `via_penalty == INF` bans
+/// layer changes into `c`).
 /// Neighbourhood: 4 in-plane + up/down layer.
 pub trait WavefrontSolver {
     fn name(&self) -> &str;

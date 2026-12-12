@@ -30,6 +30,8 @@ Order matters: each step unblocks the next.
    - [x] DSN → Board: boundary polygon, layers, padstacks (rect/circle/polygon/path, per layer),
          components with placement + rotation + side, nets, net classes, rules, pre-routed wiring
    - [ ] DSN keep-outs (`keepout`, `via_keepout`, `wire_keepout`), typed clearances (`smd_smd`)
+   - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
+         stay bounding boxes — needed for a DRC that agrees with KiCad
    - [ ] Pads on the back side: implemented (mirror + layer flip) but no test board has any
    - [x] Board → SES (`wires` + `vias` in the session format KiCad imports)
    - [ ] Verify the SES imports cleanly in KiCad 10 (manual check)
@@ -37,15 +39,23 @@ Order matters: each step unblocks the next.
    - Payoff: Sigil becomes a drop-in replacement for the Freerouting jar in the existing
      SolderDemon `route_card.py` / routing-swarm flow — KiCad imports the SES as-is.
 2. **Measurement**
-   - [ ] `sigil bench <dsn>`: wall time per stage, unconnected, vias, length, DRC count; JSON output
-   - [ ] **Built-in geometric DRC** (track/pad/via clearance on real shapes) — "0 conflicts"
-         today means clean *on the grid model*; we need an independent check before trusting it
-   - [ ] Compare against `z80.freerouting-swarm.json`; criterion micro-benches for the solver
+   - [x] `sigil bench <dsn> [--reference <ses>]`: JSON with load/route/drc seconds, router
+         stats, unconnected, vias, length, DRC by kind — for Sigil and the reference SES
+   - [x] **Built-in geometric DRC** (`sigil_core::drc`, `sigil drc`, WASM `drcJson`):
+         track/via/pad clearance on real shapes + connectivity (unconnected *connections*).
+         Validated: Freerouting's z80 SES → 0 violations, 0 unconnected (as in KiCad)
+   - [ ] DRC: board-edge clearance, hole-to-hole, typed (`smd_smd`) clearances
+   - [ ] Per-stage timings inside the router (grid build, search, footprints, emit)
+   - [ ] Criterion micro-benches for the solver
 3. **Model correctness for real boards** (z80 must be *routable*, not just parseable)
    - [x] Polygon outline rasterisation (edge margin is approximate); pads with rotation; THT pads on all layers
    - [x] Net-class track width/clearance in claim + emitted geometry
-   - [ ] Wide (power) tracks: search ignores our own width vs. other nets' keep-outs
-   - [ ] Count unrouted *connections*, not nets; keep partially routed nets
+   - [x] Wide (power) tracks: pad keep-outs per net width (hard), wide-vs-wide footprints
+   - [x] Vias keep `clearance + via radius` from other nets' pads (hard, all layers)
+   - [x] Net-less pads get a clearance ring; pad rings use the exact pad shape and a
+         segment-safe distance (`RoutingGrid::track_keepout`)
+   - [ ] Track–track footprints are tested on cell centres only (≤ ~16 µm short possible)
+   - [ ] Keep partially routed nets (DRC already counts unrouted *connections*)
    - [ ] Through-via footprint checked on *all* layers during search, not only after
    - [ ] SMD-SMD clearance
    - [ ] 8-neighbour moves (45°) + bend penalty; per-layer preferred direction (H on F.Cu, V on B.Cu)
@@ -117,3 +127,12 @@ Order matters: each step unblocks the next.
   (1) area-based footprints over-reserved space → z80 infeasible; fixed with exact centre
   distances; (2) CPU step_cost ignored `via_penalty` — caught by the GPU parity test.
   Next: real DRC to validate, then speed (windows + A* + GPU batching), then via count.
+- 2026-12-12 — Built-in DRC (real shapes + connectivity) and `sigil bench`. Validated on
+  Freerouting's z80 SES: 0 violations / 0 unconnected — after modelling oval and round-rect
+  pads (as bounding boxes they produced 107 false violations). It immediately showed the
+  router's "0 conflicts" was not clean: z80 had 89 violations, 2 shorts (wide tracks and
+  vias vs pads, wide-vs-wide, net-less pads without a ring, segments between cell centres
+  cutting round pads). Fixed with per-net hard pad keep-outs (`via_penalty = INF`, a
+  documented part of the cost model; GPU parity covers it). Now z80 95/95, DRC 0/0, 370 vias,
+  9 736 mm, CPU 32.4 s / GPU 194.7 s; m68k 139/139, DRC 0/0, 405 vias, CPU 287.7 s.
+  Next: speed (windows + A* + GPU batching), then via count (~1.9× Freerouting).

@@ -45,7 +45,9 @@ sigil-router  ←  sigil-gpu
 6. Errors: `thiserror` in libraries, `anyhow` only in binaries.
 7. Logging: `tracing`, never `println!` in libraries.
 8. **Benchmark on the real boards** in `examples/boards/solderdemon/` after any router
-   change and add a row to the progress table in its README.
+   change (`sigil bench <dsn>`) and add a row to the progress table in its README.
+   The built-in DRC (`sigil_core::drc`) is the judge: a router change that leaves DRC
+   violations or unconnected connections on z80 is a regression, whatever the router says.
 
 ## Verify before you say "done"
 

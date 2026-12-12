@@ -27,18 +27,22 @@ against (via count, total length, DRC).
 
 ## Sigil progress
 
-| Date | Version | z80 nets | vias | length | CPU | GPU | Note |
-|---|---|---|---|---|---|---|---|
-| 2026-12-12 | 0.1 greedy | 68/95 | 157 | 5 033 mm | 2.4 s | 8.4 s | no rip-up, full-grid GPU sweeps |
-| 2026-12-12 | 0.1 PathFinder | **95/95** | 367 | 9 922 mm | **31.8 s** | 183.8 s | 21 iterations, 3 881 expansions; identical CPU/GPU output |
+| Date | Version | z80 nets | DRC | vias | length | CPU | GPU | Note |
+|---|---|---|---|---|---|---|---|---|
+| 2026-12-12 | 0.1 greedy | 68/95 | — | 157 | 5 033 mm | 2.4 s | 8.4 s | no rip-up, full-grid GPU sweeps |
+| 2026-12-12 | 0.1 PathFinder | **95/95** | 89 (2 shorts) | 367 | 9 922 mm | **31.8 s** | 183.8 s | 21 iterations, 3 881 expansions; identical CPU/GPU output; DRC measured afterwards |
+| 2026-12-12 | 0.1 DRC-clean | **95/95** | **0 / 0 unconn.** | 370 | 9 736 mm | 32.4 s | 194.7 s | pad keep-outs for vias and wide tracks; 17 iterations, 3 909 expansions |
 
-m68k-030-cpu (4 layers), PathFinder, CPU: **139/139 nets**, 478 vias, 26 567 mm, 16 iterations,
-341 s. No Freerouting baseline yet for this board.
+m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
+measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,
+13 iterations, 287.7 s. No Freerouting baseline yet for this board.
 
-"0 conflicts" is clearance-clean on Sigil's grid model, **not yet verified by a real DRC**
-(KiCad or our own) — see ROADMAP.
+"DRC" is Sigil's built-in check on the real copper shapes (`sigil drc`), validated on
+Freerouting's z80 result (0 / 0, as in KiCad). An import into KiCad is still a manual check.
 
 ```bash
+cargo run --release -p sigil-cli -- bench examples/boards/solderdemon/z80.dsn -b cpu \
+  --reference examples/boards/solderdemon/z80.freerouting.ses
 cargo run --release -p sigil-cli -- route examples/boards/solderdemon/z80.dsn -b cpu
 cargo run --release -p sigil-cli -- info examples/boards/solderdemon/z80.dsn --ses examples/boards/solderdemon/z80.freerouting.ses
 ```

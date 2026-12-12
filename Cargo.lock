@@ -3127,6 +3127,7 @@ dependencies = [
  "anyhow",
  "clap",
  "pollster",
+ "serde_json",
  "sigil-core",
  "sigil-gpu",
  "sigil-io",
