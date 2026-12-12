@@ -9,6 +9,11 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   unconnected connections. CLI `sigil drc <board> [--ses]`, `sigil bench <dsn>
   [--reference <ses>]` (JSON metrics), `sigil route` prints a DRC summary.
 - WASM API: `drcJson(boardJson)`.
+- Preferred routing direction per layer (grid `dir_extra`, WGSL binding 6,
+  `RouteOptions::wrong_way_cost`, CLI `--wrong-way-cost`); `solver::Step` replaces the
+  `via: bool` of `neighbours` / `step_cost`.
+- Via clean-up passes after convergence (`RouteOptions::cleanup_passes`,
+  `cleanup_via_cost`, CLI flags). Defaults retuned: `via_cost` 30, `wrong_way_cost` 0.5.
 - CPU solver runs A* when `WaveRequest::min_step` > 0 (new field; Rust API), with output
   identical to the full field. z80 routes in 3.5 s (was 32 s), m68k in 13.8 s (was 288 s).
 - Board JSON: pad shape `{ "round_rect": { "w", "h", "r" } }` (ovals, rounded rectangles
@@ -30,3 +35,5 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   wide tracks and vias too close to pads, wide-vs-wide tracks, no ring around net-less
   pads, track segments cutting round pad corners between cell centres. z80 is now
   DRC-clean.
+- Cells inside the clearance rings of two different nets' pads were usable by whichever
+  ring was written first; they are now blocked for everyone.

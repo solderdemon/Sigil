@@ -34,10 +34,11 @@ pub struct DistanceField {
 }
 
 /// Cost model shared by all solvers (CPU and GPU *must* agree):
-/// stepping into cell `c` costs `grid.cost[c]`; a layer change additionally costs
-/// `via_cost + grid.via_penalty[c]` (all saturating, so `via_penalty == INF` bans
-/// layer changes into `c`).
-/// Neighbourhood: 4 in-plane + up/down layer.
+/// stepping into cell `c` on layer `l` costs `grid.cost[c]`, plus
+/// `grid.dir_extra[2l]` for a horizontal step or `grid.dir_extra[2l + 1]` for a vertical
+/// one (preferred routing direction per layer); a layer change instead adds
+/// `via_cost + grid.via_penalty[c]`. All saturating, so `via_penalty == INF` bans layer
+/// changes into `c`. Neighbourhood: 4 in-plane + up/down layer.
 pub trait WavefrontSolver {
     fn name(&self) -> &str;
 
@@ -48,48 +49,61 @@ pub trait WavefrontSolver {
     ) -> impl Future<Output = Result<DistanceField, RouteError>>;
 }
 
+/// Kind of move between neighbouring cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Along x, same layer.
+    H,
+    /// Along y, same layer.
+    V,
+    /// Layer change (a via).
+    Via,
+}
+
 /// Neighbours of `i` (no passability check).
-pub fn neighbours(grid: &RoutingGrid, i: CellIdx) -> impl Iterator<Item = (CellIdx, bool)> {
+pub fn neighbours(grid: &RoutingGrid, i: CellIdx) -> impl Iterator<Item = (CellIdx, Step)> {
     let (x, y, l) = grid.coords(i);
     let plane = grid.nx * grid.ny;
-    let mut out: [(CellIdx, bool); 6] = [(0, false); 6];
+    let mut out: [(CellIdx, Step); 6] = [(0, Step::H); 6];
     let mut n = 0;
-    let mut push = |c: CellIdx, via: bool| {
-        out[n] = (c, via);
+    let mut push = |c: CellIdx, s: Step| {
+        out[n] = (c, s);
         n += 1;
     };
     if x > 0 {
-        push(i - 1, false);
+        push(i - 1, Step::H);
     }
     if x + 1 < grid.nx {
-        push(i + 1, false);
+        push(i + 1, Step::H);
     }
     if y > 0 {
-        push(i - grid.nx, false);
+        push(i - grid.nx, Step::V);
     }
     if y + 1 < grid.ny {
-        push(i + grid.nx, false);
+        push(i + grid.nx, Step::V);
     }
     if l > 0 {
-        push(i - plane, true);
+        push(i - plane, Step::Via);
     }
     if l + 1 < grid.nl {
-        push(i + plane, true);
+        push(i + plane, Step::Via);
     }
     out.into_iter().take(n)
 }
 
-/// Cost of stepping into `to` (via flag = layer change). `None` if impassable.
+/// Cost of stepping into `to` by `step`. `None` if impassable.
 #[inline]
-pub fn step_cost(grid: &RoutingGrid, req: &WaveRequest, to: CellIdx, via: bool) -> Option<u32> {
+pub fn step_cost(grid: &RoutingGrid, req: &WaveRequest, to: CellIdx, step: Step) -> Option<u32> {
     if !grid.passable(to, req.net) {
         return None;
     }
     let c = grid.cost[to as usize];
-    Some(if via {
-        c.saturating_add(req.via_cost)
-            .saturating_add(grid.via_penalty[to as usize])
-    } else {
-        c
+    let l = (to / (grid.nx * grid.ny)) as usize;
+    Some(match step {
+        Step::H => c.saturating_add(grid.dir_extra[2 * l]),
+        Step::V => c.saturating_add(grid.dir_extra[2 * l + 1]),
+        Step::Via => c
+            .saturating_add(req.via_cost)
+            .saturating_add(grid.via_penalty[to as usize]),
     })
 }

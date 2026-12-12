@@ -117,8 +117,8 @@ impl CpuSolver {
             if goal.is_none() && !is_target.is_empty() && is_target[i as usize] {
                 goal = Some(d);
             }
-            for (n, via) in neighbours(grid, i) {
-                let Some(c) = step_cost(grid, req, n, via) else {
+            for (n, step) in neighbours(grid, i) {
+                let Some(c) = step_cost(grid, req, n, step) else {
                     continue;
                 };
                 let nd = d.saturating_add(c);

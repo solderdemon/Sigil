@@ -28,6 +28,9 @@ pub struct RoutingGrid {
     /// Extra cost of placing a via *into* this cell (on top of `cost` + `via_cost`).
     /// The router uses it for congestion of via keep-outs, which are larger than track ones.
     pub via_penalty: Vec<u32>,
+    /// Extra cost of an in-plane step, per layer: `[2l]` horizontal, `[2l + 1]` vertical.
+    /// The router uses it for a preferred routing direction per layer.
+    pub dir_extra: Vec<u32>,
 }
 
 impl RoutingGrid {
@@ -61,6 +64,7 @@ impl RoutingGrid {
             cost: vec![1; cells],
             owner: vec![NO_OWNER; cells],
             via_penalty: vec![0; cells],
+            dir_extra: vec![0; 2 * layers as usize],
         })
     }
 
@@ -68,8 +72,8 @@ impl RoutingGrid {
     /// 1. cells outside the board edge polygon are blocked;
     /// 2. pad copper is owned by its net (net-less pads block);
     /// 3. a clearance ring around each pad (exact distance to the pad shape, sized for a
-    ///    track of the default width) is owned by its net where still free; around a
-    ///    net-less pad it is blocked.
+    ///    track of the default width) is owned by its net; where rings of different nets
+    ///    overlap, and around a net-less pad, it is blocked.
     ///
     /// Vias and wider tracks need more room from pads; the router handles that per net
     /// (see `engine`), because the room depends on who is routing.
@@ -111,10 +115,16 @@ impl RoutingGrid {
                 let cells: Vec<CellIdx> = g.cells_near_pad(pad, keepout, layer.0 as u32).collect();
                 for c in cells {
                     let c = c as usize;
+                    if copper[c] {
+                        continue;
+                    }
                     match pad.net {
-                        Some(net) if g.owner[c] == NO_OWNER => g.owner[c] = net.0,
-                        None if !copper[c] => g.cost[c] = BLOCKED,
-                        _ => {}
+                        Some(net) if g.owner[c] == NO_OWNER || g.owner[c] == net.0 => {
+                            g.owner[c] = net.0
+                        }
+                        // In the rings of two nets (tightly spaced pads): too close to
+                        // one of them for either, so for everyone.
+                        _ => g.cost[c] = BLOCKED,
                     }
                 }
             }
@@ -288,5 +298,40 @@ impl RoutingGrid {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sigil_core::{Net, Pad, PadShape, mm};
+
+    /// Two pads of different nets 0.22 mm apart (TO-92 style): the cells between them are
+    /// in both clearance rings and must be usable by neither net.
+    #[test]
+    fn overlapping_rings_block_for_everyone() {
+        let mut b = Board::with_signal_layers(
+            Rect::new(Point::new(0, 0), Point::new(mm(10.0), mm(10.0))),
+            1,
+        );
+        b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+        for (x, net) in [(4.365, 1), (5.635, 2)] {
+            b.pads.push(Pad {
+                name: None,
+                at: Point::new(mm(x), mm(5.0)),
+                shape: PadShape::Rect {
+                    w: mm(1.05),
+                    h: mm(1.5),
+                },
+                layers: vec![LayerId(0)],
+                net: Some(NetId(net)),
+            });
+        }
+        let g = RoutingGrid::from_board(&b, mm(0.1)).unwrap();
+        let mid = g.cell_of(Point::new(mm(5.0), mm(5.0)), LayerId(0));
+        assert!(!g.passable(mid, 1) && !g.passable(mid, 2));
+        // Pad copper itself stays reachable for its own net.
+        let a = g.cell_of(Point::new(mm(4.365), mm(5.0)), LayerId(0));
+        assert!(g.passable(a, 1) && !g.passable(a, 2));
     }
 }

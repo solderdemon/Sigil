@@ -58,12 +58,17 @@ Order matters: each step unblocks the next.
    - [ ] Keep partially routed nets (DRC already counts unrouted *connections*)
    - [ ] Through-via footprint checked on *all* layers during search, not only after
    - [ ] SMD-SMD clearance
-   - [ ] 8-neighbour moves (45°) + bend penalty; per-layer preferred direction (H on F.Cu, V on B.Cu)
+   - [x] Per-layer preferred direction (H on even layers, V on odd): grid `dir_extra`,
+         `RouteOptions::wrong_way_cost` — in the shared cost model (CPU + WGSL)
+   - [x] Overlapping pad clearance rings of different nets are blocked (z80 U8, 0.22 mm gaps)
+   - [ ] 8-neighbour moves (45°) + bend penalty (Freerouting: ~29% of length diagonal)
 4. **Negotiated congestion (PathFinder)** — the algorithm that gets dense boards to 0 unrouted
    - [x] Present-sharing + history costs, iterate until no conflicts (track + via footprints)
    - [x] Rip-up & reroute only the nets in conflict (both sides blamed)
    - [x] Exact centre-distance clearance on the grid (square/area tests made z80 infeasible)
-   - [ ] Quality: via count is ~2× Freerouting — tune via cost, add bend cost, 45° moves
+   - [x] Via clean-up passes after convergence (reroute each net with expensive vias against
+         fixed copper, keep if conflict-free with fewer vias) + retuned defaults
+   - [ ] Quality: bend cost, 45° moves; clean-up that may also move neighbours
    - [ ] Post-pass: merge collinear segments across cells, remove staircases
    - [ ] Every iteration reroutes many nets → this is where the GPU pays off
 5. **GPU fast path** (`sigil-gpu`)
@@ -146,3 +151,17 @@ Order matters: each step unblocks the next.
   z80 32.4 s → **3.5 s** (Freerouting 210.8 s), m68k 287.7 s → **13.8 s**, both DRC 0/0.
   The speed target is met on CPU; the north star now hinges on via count (370 vs 194).
   GPU is untouched and ~55× slower than CPU — it needs A*/windows/batching to be worth it.
+- 2026-12-12 — Via count. Freerouting's z80 is strongly directional (F.Cu 92% horizontal,
+  B.Cu 92% vertical of the axis-aligned length, plus ~29% diagonals); ours was 50/50. Added a
+  preferred direction per layer to the shared cost model (`dir_extra`, CPU + WGSL, parity
+  test covers it) and a via clean-up after convergence. Sweeps (`--wrong-way-cost`,
+  `--via-cost`, `--cleanup-*`): a strong wrong-way cost *adds* vias (every L-turn needs one);
+  0.5 is best. Defaults now via 30 / wrong-way 0.5 / 4 passes at 200. The sweeps also caught
+  2 DRC violations: pads of two nets 0.22 mm apart (z80 U8) — the cell between them went to
+  whichever ring was written first; overlapping rings are now blocked.
+  Result: z80 **203 vias (+4.6%), 9 934 mm (+7.7%)**, DRC 0/0, CPU **6.0 s** (Freerouting:
+  194 vias, 9 220 mm, 210.8 s) — the north star numbers are met on our DRC; the KiCad import
+  is still to be checked by hand. GPU identical output, 248.9 s. m68k 405 → 191 vias, +5%
+  length, 31.6 s (higher via cost makes A* explore more: 13.8 s → 31.6 s).
+  Demo board: 16 → 26 vias (4 layers alternating H/V on a toy board).
+  Next: KiCad import check, then 45° moves / bend cost, GPU A*.

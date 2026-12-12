@@ -153,6 +153,7 @@ impl GpuSolver {
             &grid.via_penalty,
             wgpu::BufferUsages::empty(),
         );
+        let dir_buf = storage("dir_extra", &grid.dir_extra, wgpu::BufferUsages::empty());
         let dist_buf = storage("dist", &init, wgpu::BufferUsages::COPY_SRC);
         let flag_buf = storage(
             "changed",
@@ -197,6 +198,10 @@ impl GpuSolver {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: via_pen_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: dir_buf.as_entire_binding(),
                 },
             ],
         });

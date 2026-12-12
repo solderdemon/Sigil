@@ -35,11 +35,20 @@ enum Cmd {
         #[arg(long)]
         pitch_mm: Option<f64>,
         /// Layer-change cost in grid cells.
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = RouteOptions::default().via_cost)]
         via_cost: u32,
         /// PathFinder iteration budget.
         #[arg(long, default_value_t = 40)]
         max_iterations: u32,
+        /// Extra cost (in grid cells) of a step against a layer's preferred direction.
+        #[arg(long, default_value_t = RouteOptions::default().wrong_way_cost)]
+        wrong_way_cost: f32,
+        /// Via clean-up passes after convergence (0 = off).
+        #[arg(long, default_value_t = RouteOptions::default().cleanup_passes)]
+        cleanup_passes: u32,
+        /// Layer-change cost (in grid cells) during via clean-up.
+        #[arg(long, default_value_t = RouteOptions::default().cleanup_via_cost)]
+        cleanup_via_cost: u32,
     },
     /// Print a summary of a board file.
     Info {
@@ -65,10 +74,18 @@ enum Cmd {
         backend: Backend,
         #[arg(long)]
         pitch_mm: Option<f64>,
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = RouteOptions::default().via_cost)]
         via_cost: u32,
         #[arg(long, default_value_t = 40)]
         max_iterations: u32,
+        #[arg(long, default_value_t = RouteOptions::default().wrong_way_cost)]
+        wrong_way_cost: f32,
+        /// Via clean-up passes after convergence (0 = off).
+        #[arg(long, default_value_t = RouteOptions::default().cleanup_passes)]
+        cleanup_passes: u32,
+        /// Layer-change cost (in grid cells) during via clean-up.
+        #[arg(long, default_value_t = RouteOptions::default().cleanup_via_cost)]
+        cleanup_via_cost: u32,
         /// Reference session (e.g. Freerouting's) measured with the same metrics and DRC.
         #[arg(long)]
         reference: Option<PathBuf>,
@@ -101,12 +118,18 @@ fn main() -> Result<()> {
             pitch_mm,
             via_cost,
             max_iterations,
+            wrong_way_cost,
+            cleanup_passes,
+            cleanup_via_cost,
         } => {
             let mut board = load(&input)?;
             let options = RouteOptions {
                 pitch: pitch_mm.map(mm),
                 via_cost,
                 max_iterations,
+                wrong_way_cost,
+                cleanup_passes,
+                cleanup_via_cost,
                 ..Default::default()
             };
             let t = Instant::now();
@@ -223,6 +246,9 @@ fn main() -> Result<()> {
             pitch_mm,
             via_cost,
             max_iterations,
+            wrong_way_cost,
+            cleanup_passes,
+            cleanup_via_cost,
             reference,
         } => {
             let total = Instant::now();
@@ -234,6 +260,9 @@ fn main() -> Result<()> {
                 pitch: pitch_mm.map(mm),
                 via_cost,
                 max_iterations,
+                wrong_way_cost,
+                cleanup_passes,
+                cleanup_via_cost,
                 ..Default::default()
             };
             let t = Instant::now();

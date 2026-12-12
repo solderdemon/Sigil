@@ -38,6 +38,8 @@ fn gpu_distance_field_equals_cpu() {
     for i in (0..grid.len()).step_by(11) {
         grid.via_penalty[i] = u32::MAX - 2;
     }
+    // Preferred directions: layer 0 horizontal, layer 1 vertical, layer 3 saturating.
+    grid.dir_extra = vec![0, 15, 15, 0, 0, 0, u32::MAX, 7];
     // Exactly INF is the router's "via banned here" (pad keep-outs).
     for i in (0..grid.len()).step_by(13) {
         grid.via_penalty[i] = u32::MAX;
@@ -63,8 +65,8 @@ fn gpu_distance_field_equals_cpu() {
                 .filter(|&c| {
                     let best = neighbours(&grid, c)
                         .filter(|&(n, _)| f.dist[n as usize] != u32::MAX)
-                        .filter_map(|(n, via)| {
-                            step_cost(&grid, &req, c, via)
+                        .filter_map(|(n, step)| {
+                            step_cost(&grid, &req, c, step)
                                 .map(|s| f.dist[n as usize].saturating_add(s))
                         })
                         .min()

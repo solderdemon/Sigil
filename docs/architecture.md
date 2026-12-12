@@ -33,8 +33,10 @@ else (net ordering, rip-up, geometry) is control-heavy and stays on the CPU.
 
 ## Cost model (shared by all solvers)
 
-Stepping into cell `c` costs `cost[c]`; changing layer additionally costs
-`via_cost + via_penalty[c]` (saturating, so `via_penalty = INF` means "no via here").
+Stepping into cell `c` on layer `l` costs `cost[c]`, plus `dir_extra[2l]` for a horizontal
+or `dir_extra[2l + 1]` for a vertical step (preferred direction per layer); changing layer
+instead adds `via_cost + via_penalty[c]` (saturating, so `via_penalty = INF` means "no via
+here").
 Cells with `cost = BLOCKED` or owned by another net (pads and their clearance rings) are
 walls. Neighbourhood: 4 in-plane + up/down.
 Source: `sigil_router::solver::step_cost`, mirrored in `sigil-gpu/src/shaders/wavefront.wgsl`.
@@ -65,6 +67,12 @@ via_penalty[c] = 10 · (1 + history[c]) · present · vocc_others[c]
 After each iteration, conflicted cells gain history, `present` grows ×1.5, and only the
 nets involved in a conflict (both sides) are ripped up and rerouted. Converged = no net's
 centre line in someone else's track footprint and no via in someone else's via footprint.
+
+Via clean-up (after convergence): `present` is raised to the cap so foreign footprints are
+effectively walls; each net with vias (most first) is rerouted with `cleanup_via_cost` and
+kept only if it has fewer vias and is conflict-free in both directions (its line/vias
+outside others' footprints, others' lines/vias outside its new footprints). Repeated
+until a pass removes nothing (at most `cleanup_passes`).
 
 Pad keep-outs that depend on who is routing are hard and lifted only for the pad's own
 net while it is being routed: `via_penalty = INF` within `clearance + via radius` of a pad

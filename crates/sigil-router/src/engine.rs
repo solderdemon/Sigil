@@ -66,17 +66,28 @@ pub struct RouteOptions {
     pub present_growth: f32,
     /// History added to a conflicted cell after every iteration (in free-cell units).
     pub history_factor: f32,
+    /// Extra cost of a step against the layer's preferred direction, in free cells.
+    /// Copper layers alternate horizontal (F.Cu) / vertical / horizontal / …
+    pub wrong_way_cost: f32,
+    /// Via clean-up after convergence: passes over the nets with vias, each rerouted
+    /// with this layer-change cost (in free cells) against everyone else's fixed copper;
+    /// kept only if conflict-free with fewer vias. `0` passes = off.
+    pub cleanup_passes: u32,
+    pub cleanup_via_cost: u32,
 }
 
 impl Default for RouteOptions {
     fn default() -> Self {
         Self {
             pitch: None,
-            via_cost: 10,
+            via_cost: 30,
             max_iterations: 40,
             present_factor: 0.5,
             present_growth: 1.5,
             history_factor: 1.0,
+            wrong_way_cost: 0.5,
+            cleanup_passes: 4,
+            cleanup_via_cost: 200,
         }
     }
 }
@@ -278,6 +289,12 @@ impl<S: WavefrontSolver> Router<S> {
             .pitch
             .unwrap_or((rules.track_width + rules.clearance) / 2);
         let mut grid = RoutingGrid::from_board(board, pitch)?;
+        // Preferred direction: even layers horizontal, odd layers vertical.
+        let wrong = (self.options.wrong_way_cost * SCALE).round() as u32;
+        for l in 0..grid.nl as usize {
+            let (h, v) = if l % 2 == 0 { (0, wrong) } else { (wrong, 0) };
+            (grid.dir_extra[2 * l], grid.dir_extra[2 * l + 1]) = (h, v);
+        }
         info!(
             solver = self.solver.name(),
             nx = grid.nx,
@@ -339,7 +356,13 @@ impl<S: WavefrontSolver> Router<S> {
                 let wide = board.track_width_of(net.id) > board.rules.track_width;
                 cong.begin(&mut grid, net.id, wide);
                 let found = self
-                    .route_net(&grid, net.id, &net.terminals, &mut out)
+                    .route_net(
+                        &grid,
+                        net.id,
+                        &net.terminals,
+                        self.options.via_cost,
+                        &mut out,
+                    )
                     .await;
                 cong.end(&mut grid);
                 if let Some(paths) = found? {
@@ -415,6 +438,11 @@ impl<S: WavefrontSolver> Router<S> {
             cong.refresh_all(&mut grid);
         }
 
+        if conflicted.iter().all(|&c| !c) && nets.iter().all(|n| n.routed) {
+            self.cleanup_vias(&mut grid, board, &mut nets, &mut cong, &mut out)
+                .await?;
+        }
+
         for (k, net) in nets.iter().enumerate() {
             if net.routed && !conflicted[k] {
                 for path in &net.paths {
@@ -438,11 +466,87 @@ impl<S: WavefrontSolver> Router<S> {
         Ok(out)
     }
 
+    /// Via clean-up on a converged, conflict-free routing (see
+    /// [`RouteOptions::cleanup_passes`]). Every other net's copper is effectively fixed:
+    /// `present` is raised so that entering a foreign footprint costs the cell cap.
+    async fn cleanup_vias(
+        &mut self,
+        grid: &mut RoutingGrid,
+        board: &Board,
+        nets: &mut [NetState],
+        cong: &mut Congestion,
+        out: &mut RouteResult,
+    ) -> Result<(), RouteError> {
+        if self.options.cleanup_passes == 0 {
+            return Ok(());
+        }
+        // Centre-line and via cells per net count, to check the other direction of a
+        // conflict: someone else's line (via) inside our new track (via) footprint.
+        let mut lines = vec![0u16; grid.len()];
+        let mut vias = vec![0u16; grid.len()];
+        let count = |cnt: &mut [u16], cells: &mut dyn Iterator<Item = CellIdx>, d: i32| {
+            let mut cells: Vec<CellIdx> = cells.collect();
+            cells.sort_unstable();
+            cells.dedup();
+            for c in cells {
+                cnt[c as usize] = (cnt[c as usize] as i32 + d) as u16;
+            }
+        };
+        for n in nets.iter() {
+            count(&mut lines, &mut n.paths.iter().flatten().copied(), 1);
+            count(&mut vias, &mut n.vias.iter().copied(), 1);
+        }
+        cong.present = 1e6;
+        cong.refresh_all(grid);
+        let via_cost = self.options.cleanup_via_cost;
+        for pass in 0..self.options.cleanup_passes {
+            let mut order: Vec<usize> = (0..nets.len())
+                .filter(|&k| !nets[k].vias.is_empty())
+                .collect();
+            order.sort_by_key(|&k| std::cmp::Reverse(nets[k].vias.len()));
+            let mut saved = 0;
+            for k in order {
+                cong.add(grid, &nets[k], -1);
+                count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), -1);
+                count(&mut vias, &mut nets[k].vias.iter().copied(), -1);
+                let id = nets[k].id;
+                let wide = board.track_width_of(id) > board.rules.track_width;
+                cong.begin(grid, id, wide);
+                let found = self
+                    .route_net(grid, id, &nets[k].terminals, via_cost, out)
+                    .await;
+                cong.end(grid);
+                if let Some(paths) = found? {
+                    let (fp, vfp, new_vias) = footprints(grid, board, id, &paths);
+                    let clean = new_vias.len() < nets[k].vias.len()
+                        && paths.iter().flatten().all(|&c| cong.occ[c as usize] == 0)
+                        && new_vias.iter().all(|&c| cong.vocc[c as usize] == 0)
+                        && fp.iter().all(|&c| lines[c as usize] == 0)
+                        && vfp.iter().all(|&c| vias[c as usize] == 0);
+                    if clean {
+                        saved += (nets[k].vias.len() - new_vias.len()) / grid.nl as usize;
+                        let net = &mut nets[k];
+                        (net.fp, net.vfp, net.vias, net.paths) = (fp, vfp, new_vias, paths);
+                    }
+                }
+                cong.add(grid, &nets[k], 1);
+                count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), 1);
+                count(&mut vias, &mut nets[k].vias.iter().copied(), 1);
+            }
+            info!(pass, vias_removed = saved, "via clean-up");
+            if saved == 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     async fn route_net(
         &mut self,
         grid: &RoutingGrid,
         net: NetId,
         terminals: &[Vec<CellIdx>],
+        via_cost: u32,
         out: &mut RouteResult,
     ) -> Result<Option<Vec<Vec<CellIdx>>>, RouteError> {
         let mut tree: Vec<CellIdx> = terminals[0].clone();
@@ -453,7 +557,7 @@ impl<S: WavefrontSolver> Router<S> {
             let req = WaveRequest {
                 net: net.0,
                 sources: tree.clone(),
-                via_cost: self.options.via_cost * SCALE as u32,
+                via_cost: via_cost * SCALE as u32,
                 targets: remaining.iter().flat_map(|t| t.iter().copied()).collect(),
                 // `Congestion::update`: every passable cost is >= SCALE.
                 min_step: SCALE as u32,
@@ -513,13 +617,13 @@ pub fn backtrace(
     while field.dist[cur as usize] != 0 {
         let d_cur = field.dist[cur as usize];
         let mut chosen = None;
-        for (n, via) in neighbours(grid, cur) {
+        for (n, step) in neighbours(grid, cur) {
             let dn = field.dist[n as usize];
             if dn == INF {
                 continue;
             }
             // Stepping n -> cur must explain d_cur exactly.
-            let Some(c) = step_cost(grid, req, cur, via) else {
+            let Some(c) = step_cost(grid, req, cur, step) else {
                 break;
             };
             if dn.checked_add(c) == Some(d_cur) {

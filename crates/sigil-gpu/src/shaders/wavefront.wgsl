@@ -23,6 +23,8 @@ struct Params {
 @group(0) @binding(3) var<storage, read_write> dist: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> changed: atomic<u32>;
 @group(0) @binding(5) var<storage, read> via_penalty: array<u32>;
+// Extra cost of an in-plane step per layer: [2l] horizontal, [2l + 1] vertical.
+@group(0) @binding(6) var<storage, read> dir_extra: array<u32>;
 
 fn sat_add(a: u32, b: u32) -> u32 {
     return select(a + b, INF, a > INF - b);
@@ -55,10 +57,12 @@ fn relax_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = r / p.nx;
 
     var best = atomicLoad(&dist[i]);
-    if (x > 0u)        { best = relax(best, i - 1u, c); }
-    if (x + 1u < p.nx) { best = relax(best, i + 1u, c); }
-    if (y > 0u)        { best = relax(best, i - p.nx, c); }
-    if (y + 1u < p.ny) { best = relax(best, i + p.nx, c); }
+    let ch = sat_add(c, dir_extra[2u * l]);
+    let cv = sat_add(c, dir_extra[2u * l + 1u]);
+    if (x > 0u)        { best = relax(best, i - 1u, ch); }
+    if (x + 1u < p.nx) { best = relax(best, i + 1u, ch); }
+    if (y > 0u)        { best = relax(best, i - p.nx, cv); }
+    if (y + 1u < p.ny) { best = relax(best, i + p.nx, cv); }
     // Saturating, exactly like sigil_router::solver::step_cost.
     let vc = sat_add(sat_add(c, p.via_cost), via_penalty[i]);
     if (vc != INF) {

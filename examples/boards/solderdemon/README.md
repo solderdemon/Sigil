@@ -33,11 +33,13 @@ against (via count, total length, DRC).
 | 2026-12-12 | 0.1 PathFinder | **95/95** | 89 (2 shorts) | 367 | 9 922 mm | **31.8 s** | 183.8 s | 21 iterations, 3 881 expansions; identical CPU/GPU output; DRC measured afterwards |
 | 2026-12-12 | 0.1 DRC-clean | **95/95** | **0 / 0 unconn.** | 370 | 9 736 mm | 32.4 s | 194.7 s | pad keep-outs for vias and wide tracks; 17 iterations, 3 909 expansions |
 | 2026-12-12 | 0.1 A* | **95/95** | **0 / 0** | 370 | 9 736 mm | **3.5 s** | 194.7 s | CPU A*, identical output; 44 M heap pops (was 201 M) |
+| 2026-12-12 | 0.1 via clean-up | **95/95** | **0 / 0** | **203** | 9 934 mm | 6.0 s | 248.9 s | preferred direction (0.5), via cost 30, 4 clean-up passes at 200; identical CPU/GPU output |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,
-13 iterations, 287.7 s; with CPU A* the same result in **13.8 s**. No Freerouting baseline
-yet for this board.
+13 iterations, 287.7 s; with CPU A* the same result in **13.8 s**; with preferred direction
+and via clean-up **191 vias**, 27 965 mm, DRC 0/0, 31.6 s. No Freerouting baseline yet for
+this board.
 
 "DRC" is Sigil's built-in check on the real copper shapes (`sigil drc`), validated on
 Freerouting's z80 result (0 / 0, as in KiCad). An import into KiCad is still a manual check.
