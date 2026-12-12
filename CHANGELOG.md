@@ -5,6 +5,12 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- ADR-0002 prototype (Rust API and CLI only, no JS change): `SweepSolver` (exact
+  directional sweeps, optional search window, `SweepStats`), `RouteOptions::batch` /
+  `batch_overlap` (Jacobi PathFinder in batches; default `1` = unchanged output),
+  `RouteResult::batches` and `sweep`, `WavefrontSolver::sweep_stats`. CLI: `--backend
+  sweep`, `--window-margin`, `--batch`, `--batch-overlap`; `bench` reports `batches` and
+  `sweep`.
 - Quality metrics (`sigil_core::quality`): `measure` (vias, length, diagonal length, bends,
   mergeable splits, DRC), `compare` against a reference (via/length/bend ratios, `score` =
   mean of via and length ratios, only for clean results) with `Thresholds`. `sigil bench`

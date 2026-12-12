@@ -13,7 +13,7 @@ use sigil_core::{
     to_mm,
 };
 use sigil_io::Format;
-use sigil_router::{CpuSolver, RouteOptions, RouteResult, Router};
+use sigil_router::{CpuSolver, RouteOptions, RouteResult, Router, SweepSolver};
 
 #[derive(Parser)]
 #[command(name = "sigil", version, about = "GPU-accelerated PCB autorouter")]
@@ -51,6 +51,15 @@ enum Cmd {
         /// Layer-change cost (in grid cells) during via clean-up.
         #[arg(long, default_value_t = RouteOptions::default().cleanup_via_cost)]
         cleanup_via_cost: u32,
+        /// Nets routed per congestion snapshot (1 = sequential PathFinder; ADR-0002).
+        #[arg(long, default_value_t = RouteOptions::default().batch)]
+        batch: u32,
+        /// Batches may overlap; only nets that conflicted with each other stay apart.
+        #[arg(long)]
+        batch_overlap: bool,
+        /// `--backend sweep` only: search window margin in cells (default: whole grid).
+        #[arg(long)]
+        window_margin: Option<u32>,
     },
     /// Print a summary of a board file.
     Info {
@@ -100,6 +109,15 @@ enum Cmd {
         /// Exit with status 1 if the result is not DRC-clean or fails the quality gate.
         #[arg(long)]
         strict: bool,
+        /// Nets routed per congestion snapshot (1 = sequential PathFinder; ADR-0002).
+        #[arg(long, default_value_t = RouteOptions::default().batch)]
+        batch: u32,
+        /// Batches may overlap; only nets that conflicted with each other stay apart.
+        #[arg(long)]
+        batch_overlap: bool,
+        /// `--backend sweep` only: search window margin in cells (default: whole grid).
+        #[arg(long)]
+        window_margin: Option<u32>,
     },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
@@ -111,6 +129,8 @@ enum Backend {
     Auto,
     Cpu,
     Gpu,
+    /// CPU prototype of the batched GPU design (ADR-0002): window + directional sweeps.
+    Sweep,
 }
 
 fn main() -> Result<()> {
@@ -132,6 +152,9 @@ fn main() -> Result<()> {
             wrong_way_cost,
             cleanup_passes,
             cleanup_via_cost,
+            batch,
+            batch_overlap,
+            window_margin,
         } => {
             let mut board = load(&input)?;
             let options = RouteOptions {
@@ -141,10 +164,12 @@ fn main() -> Result<()> {
                 wrong_way_cost,
                 cleanup_passes,
                 cleanup_via_cost,
+                batch,
+                batch_overlap,
                 ..Default::default()
             };
             let t = Instant::now();
-            let res = pollster::block_on(route(&board, backend, options))?;
+            let res = pollster::block_on(route(&board, backend, options, window_margin))?;
             let length = sigil_core::board::tracks_length(&res.tracks);
             eprintln!(
                 "routed {}/{} nets ({} in conflict), {} tracks, {} vias, {:.1} mm, {} iterations, {} expansions in {:.2?}",
@@ -264,6 +289,9 @@ fn main() -> Result<()> {
             max_vias_ratio,
             max_length_ratio,
             strict,
+            batch,
+            batch_overlap,
+            window_margin,
         } => {
             let total = Instant::now();
             let t = Instant::now();
@@ -277,10 +305,12 @@ fn main() -> Result<()> {
                 wrong_way_cost,
                 cleanup_passes,
                 cleanup_via_cost,
+                batch,
+                batch_overlap,
                 ..Default::default()
             };
             let t = Instant::now();
-            let res = pollster::block_on(route(&board, backend, options))?;
+            let res = pollster::block_on(route(&board, backend, options, window_margin))?;
             let route_s = t.elapsed().as_secs_f64();
             res.apply(&mut board);
             let t = Instant::now();
@@ -301,6 +331,14 @@ fn main() -> Result<()> {
                     "grid_conflicts": res.conflicts,
                     "iterations": res.iterations,
                     "expansions": res.expansions,
+                    "batches": res.batches,
+                    "sweep": res.sweep.as_ref().map(|s| json!({
+                        "solves": s.solves,
+                        "fallbacks": s.fallbacks,
+                        "mean_rounds": s.mean_rounds(),
+                        "max_rounds": s.max_rounds,
+                        "window_fraction": s.window_fraction(),
+                    })),
                 },
                 "result": metrics(&board, &report),
             });
@@ -407,7 +445,16 @@ fn metrics(board: &Board, r: &DrcReport) -> Value {
     })
 }
 
-async fn route(board: &Board, backend: Backend, options: RouteOptions) -> Result<RouteResult> {
+async fn route(
+    board: &Board,
+    backend: Backend,
+    options: RouteOptions,
+    window_margin: Option<u32>,
+) -> Result<RouteResult> {
+    if matches!(backend, Backend::Sweep) {
+        let solver = SweepSolver::new(window_margin);
+        return Ok(Router::new(solver, options).route(board).await?);
+    }
     #[cfg(feature = "gpu")]
     if !matches!(backend, Backend::Cpu) {
         match sigil_gpu::GpuSolver::new().await {

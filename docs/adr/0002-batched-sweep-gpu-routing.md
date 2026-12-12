@@ -1,0 +1,108 @@
+# ADR-0002: Batched, windowed sweep search for the GPU path
+
+Date: 2026-12-12 · Status: proposed (CPU prototype in `sigil_router::sweep`, no WGSL yet)
+
+## Context
+The GPU solver (`sigil-gpu`) is a full-grid Bellman-Ford: one dispatch relaxes every cell
+of the board once, and it takes about as many dispatches as the shortest path has *cells*.
+It runs one wavefront per call, re-uploads `cost`/`owner`/`via_penalty`/`dir_extra` and
+reads back the whole distance field every time, and blocks on a `changed` flag every 64
+dispatches. On z80 (520 × 495 × 2 cells) PathFinder makes ~4 500 searches: CPU A* needs
+≈ 1.3 ms each (6 s in total), the GPU ≈ 56 ms each (250 s).
+
+A GPU call has a fixed cost (submit + readback) of the order of a millisecond, so **no
+single-search GPU kernel can beat CPU A\* on boards of this size.** The GPU only wins if
+one dispatch does the work of many searches.
+
+Prior art:
+- GAMER (Lin & Wong, ICCAD 2021 / TCAD 2023): maze routing as alternating row and column
+  sweeps; one sweep is a min-plus prefix scan, `O(log n)` on a GPU. 2.7× on CUGR.
+- InstantGR / FastGR (global routing): batches of nets with disjoint resources routed in
+  one GPU pass.
+- FPGA routing on GPU (Shen & Luo, TPDS 2019): Bellman-Ford pays off only on a cut-down
+  subgraph around each net (~21×). Parallel PathFinder on CPU: nets with disjoint
+  bounding boxes in parallel, speculative routing otherwise.
+- OrthoRoute (KiCad, CUDA): PathFinder with a GPU SSSP per net, nets in sequence — the
+  approach we have today; its author reports 41 h on an A100 for an 8 192-net backplane.
+  We found no router that batches negotiated-congestion detailed routing on a GPU.
+
+## Decision
+Build the GPU path around three changes, prototyped on CPU first:
+
+1. **Directional sweeps instead of per-cell Bellman-Ford.** A round = all rows L→R and
+   R→L, all columns, then layer up/down. Rounds repeat until nothing changes, so the field
+   is still exact (same fixed point as Dijkstra; `sweep::tests::full_field_matches_dijkstra`).
+   Rounds ≈ turns + layer changes on the shortest paths, not cells: our per-layer
+   preferred directions (H/V) make long straight runs the common case.
+2. **Windows.** Each search runs in the bounding box of sources + targets plus a margin;
+   if no target is reachable there, it is repeated on the whole grid. Weakness found by
+   the prototype: when the only *conflict-free* detour leaves the window but a congested
+   path exists inside it, the fallback never fires and negotiation cannot succeed. The
+   window must grow for a net that stays in conflict (as VPR grows bounding boxes).
+3. **Batches against one congestion snapshot** (`RouteOptions::batch`, Jacobi PathFinder).
+   Every net of a batch is routed with only its *own* old copper removed: it sees the
+   others' previous routes, none of their new ones; then the batch's new copper replaces
+   the old. These are the semantics of routing the batch in one GPU dispatch (one window
+   per net, one thread per window cell). `batch = 1` is today's sequential PathFinder.
+   Two lessons from the prototype:
+   - Ripping up the whole batch first (nobody sees anybody) does not converge: on z80
+     batches of 8 left 37 nets in conflict after 40 iterations, batches of 32 left 64.
+   - Even with Jacobi semantics, two nets that conflict and sit in one batch move away
+     *together* and keep colliding (`negotiation_resolves_a_crossing_with_a_detour`
+     never converges with both nets in one unconstrained batch). So nets that conflicted
+     *with each other* in the last iteration go to different batches
+     (`RouteOptions::batch_overlap`; on the GPU: colour the conflict graph, one colour per
+     dispatch). The stricter rule "terminal boxes (+ `BATCH_MARGIN`) disjoint" (the
+     default when `batch > 1`) is safe but finds little parallelism on a dense board:
+     ~1.5 nets per batch on z80.
+
+Later, on the GPU: persistent device buffers with delta uploads; backtrace on the GPU
+(read back paths, not fields); per-net pad bans as a device array instead of rewriting
+`via_penalty` per net (`Congestion::begin/end`); batching the via clean-up too.
+
+## Consequences
+- The CPU prototype's job is to measure rounds per search, window sizes and how much
+  PathFinder suffers from batches, before any WGSL is written. Results go in the table
+  below and in `examples/boards/solderdemon/README.md`.
+- Windows and batches change routing results compared with sequential full-grid A*. The
+  parity rule (GPU = CPU, exactly) still applies, but to the *same* request: the window
+  must become part of `WaveRequest` and the batch semantics part of the engine, so the
+  CPU reference implements exactly what the GPU does. TODO(phase 1).
+- 45° moves (planned) add two diagonal sweep directions per round.
+- Sweeps along a row are sequential on CPU; the CPU fallback keeps A* for speed.
+
+## Prototype results (z80, Apple M5, 2026-12-12)
+881 net reroutes in the sequential run. "Batches" = sequential steps of a batched GPU
+router (each still grows its nets' trees one connection at a time, ~5 searches per net).
+
+| Solver | Batching | Batches | Iter. | Vias | Length | DRC |
+|---|---|---|---|---|---|---|
+| A* | sequential (`batch 1`) | 881 | 16 | 203 | 9 934 mm | 0 / 0 |
+| A* | rip up whole batch first, 8 | — | 40 | 107 | — | 37 nets in conflict |
+| A* | disjoint boxes, 8 | 581 | 16 | 221 | 9 996 mm | 0 / 0 |
+| A* | disjoint boxes, 32 | 569 | 17 | 214 | 10 234 mm | 0 / 0 |
+| A* | conflict pairs apart, 8 | 141 | 17 | 218 | 9 990 mm | 0 / 0 |
+| A* | conflict pairs apart, 32 | **85** | 16 | 219 | 9 962 mm | 0 / 0 |
+| A* | conflict pairs apart, all | 88 | 19 | 220 | 10 055 mm | 0 / 0 |
+| sweep, window +20 | disjoint boxes, all | — | 20 | 252 | 9 782 mm | 0 / 0 |
+| sweep, window +20 | conflict pairs apart, 32 | 82 | 16 | 231 | 9 672 mm | 0 / 0 |
+
+m68k-030-cpu (4 layers), A*: sequential 1 189 reroutes, 15 iterations, 191 vias,
+27 965 mm; conflict pairs apart, 32: **81 batches**, 15 iterations, 213 vias, 28 074 mm,
+DRC 0 / 0 both.
+
+Sweep rounds per search: mean **20.8**, max 48 (the current GPU Bellman-Ford needs about
+as many dispatches as a path has cells: hundreds). No window fallback was needed.
+Windows average **56 %** of the grid: a search spans the net's whole tree and every
+unconnected terminal, so big nets (power, buses) cover most of the board.
+
+Reading:
+- Batching works: 10× (z80) to 15× (m68k) fewer sequential steps for the same convergence and DRC 0/0, at
+  +8 % vias (219 vs 203; the via clean-up still runs sequentially) — Freerouting has 194,
+  so the via gap must be closed before batching becomes the default.
+- Sweeps need ~20 rounds instead of hundreds of Bellman-Ford steps.
+- Rough budget for a GPU (not measured): 82 batches × ~5 searches × ~21 rounds × a few
+  dispatches ≈ 30 k dispatches without CPU round-trips; at 10–20 µs each that is under
+  1 s for z80, versus 6 s for CPU A*. Windows of 56 % mean each dispatch still touches
+  ~half the board per net, so the batch is memory-bound: next to measure on hardware.
+- Windows change routing (252/231 vias vs 219 with A* at the same batching).

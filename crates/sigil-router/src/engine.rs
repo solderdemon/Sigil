@@ -49,6 +49,8 @@ use crate::{
 const SCALE: f32 = 10.0;
 /// Per-cell cost cap: keeps path sums far from `u32::MAX` (paths of up to ~4000 cells).
 const MAX_CELL_COST: f32 = 1_000_000.0;
+/// Margin (cells) around a net's terminals when grouping nets into batches.
+pub const BATCH_MARGIN: u32 = 10;
 /// Pad keep-out shared by pads of several nets (or a net-less pad): banned for everyone.
 const MULTI: u32 = u32::MAX - 1;
 
@@ -74,6 +76,16 @@ pub struct RouteOptions {
     /// kept only if conflict-free with fewer vias. `0` passes = off.
     pub cleanup_passes: u32,
     pub cleanup_via_cost: u32,
+    /// Nets routed against one congestion snapshot (ADR-0002): within a batch no net
+    /// sees the others' new copper, as on a GPU that routes them all in one dispatch.
+    /// `1` = classic sequential PathFinder (every net sees the ones before it).
+    /// A batch only takes nets whose terminal bounding boxes, grown by
+    /// [`BATCH_MARGIN`] cells, are pairwise disjoint: nets that compete for the same
+    /// space in one snapshot move away from each other together and oscillate.
+    pub batch: u32,
+    /// Batching rule, ADR-0002 experiment: let windows of a batch overlap and keep apart
+    /// only nets that conflicted *with each other* in the previous iteration.
+    pub batch_overlap: bool,
 }
 
 impl Default for RouteOptions {
@@ -88,6 +100,8 @@ impl Default for RouteOptions {
             wrong_way_cost: 0.5,
             cleanup_passes: 4,
             cleanup_via_cost: 200,
+            batch: 1,
+            batch_overlap: false,
         }
     }
 }
@@ -101,10 +115,15 @@ pub struct RouteResult {
     pub failed: Vec<NetId>,
     /// Number of wavefront expansions (solver calls) — the unit of work we optimise.
     pub expansions: u32,
+    /// Batches routed in PathFinder iterations (see [`RouteOptions::batch`]); with
+    /// `batch == 1` equal to the number of net reroutes.
+    pub batches: u32,
     /// PathFinder iterations run.
     pub iterations: u32,
     /// Nets in conflict after the last iteration (subset of `failed`).
     pub conflicts: usize,
+    /// Counters of the sweep prototype, when it was the solver.
+    pub sweep: Option<crate::SweepStats>,
 }
 
 impl RouteResult {
@@ -337,6 +356,8 @@ impl<S: WavefrontSolver> Router<S> {
 
         let mut out = RouteResult::default();
         let mut conflicted: Vec<bool> = vec![true; nets.len()];
+        // Pairs `(a, b)`, `a < b`, that conflicted with each other in the last iteration.
+        let mut pairs: HashSet<(usize, usize)> = HashSet::new();
         for iter in 0..self.options.max_iterations {
             out.iterations = iter + 1;
             let todo: Vec<usize> = (0..nets.len())
@@ -345,31 +366,48 @@ impl<S: WavefrontSolver> Router<S> {
             if todo.is_empty() {
                 break;
             }
-            for &k in &todo {
-                cong.add(&mut grid, &nets[k], -1);
-                let net = &mut nets[k];
-                net.fp.clear();
-                net.vfp.clear();
-                net.vias.clear();
-                net.paths.clear();
-                net.routed = false;
-                let wide = board.track_width_of(net.id) > board.rules.track_width;
-                cong.begin(&mut grid, net.id, wide);
-                let found = self
-                    .route_net(
-                        &grid,
-                        net.id,
-                        &net.terminals,
-                        self.options.via_cost,
-                        &mut out,
-                    )
-                    .await;
-                cong.end(&mut grid);
-                if let Some(paths) = found? {
-                    let (fp, vfp, vias) = footprints(&grid, board, net.id, &paths);
+            // Batches share one snapshot (Jacobi PathFinder): every net of a batch is
+            // routed with only its *own* old copper removed, so it sees the others'
+            // previous routes but none of their new ones; the batch's new copper replaces
+            // the old at the end. With `batch == 1` this is classic PathFinder.
+            let apart = self.options.batch_overlap.then_some(&pairs);
+            for chunk in batches(&grid, &nets, &todo, self.options.batch, apart) {
+                let chunk = &chunk[..];
+                out.batches += 1;
+                let mut found = Vec::with_capacity(chunk.len());
+                for &k in chunk {
+                    let id = nets[k].id;
+                    cong.add(&mut grid, &nets[k], -1);
+                    let wide = board.track_width_of(id) > board.rules.track_width;
+                    cong.begin(&mut grid, id, wide);
+                    let paths = self
+                        .route_net(
+                            &grid,
+                            id,
+                            &nets[k].terminals,
+                            self.options.via_cost,
+                            &mut out,
+                        )
+                        .await;
+                    cong.end(&mut grid);
+                    if chunk.len() > 1 {
+                        cong.add(&mut grid, &nets[k], 1);
+                    }
+                    found.push(paths?);
+                }
+                for (&k, paths) in chunk.iter().zip(found) {
+                    if chunk.len() > 1 {
+                        cong.add(&mut grid, &nets[k], -1);
+                    }
+                    let net = &mut nets[k];
                     (net.fp, net.vfp, net.vias, net.paths, net.routed) =
-                        (fp, vfp, vias, paths, true);
-                    cong.add(&mut grid, &nets[k], 1);
+                        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
+                    if let Some(paths) = paths {
+                        let (fp, vfp, vias) = footprints(&grid, board, net.id, &paths);
+                        (net.fp, net.vfp, net.vias, net.paths, net.routed) =
+                            (fp, vfp, vias, paths, true);
+                        cong.add(&mut grid, &nets[k], 1);
+                    }
                 }
             }
 
@@ -407,12 +445,14 @@ impl<S: WavefrontSolver> Router<S> {
                     }
                 }
             }
+            pairs.clear();
             for [line, fp, via, vfp] in at.values() {
                 for (users, covers) in [(line, fp), (via, vfp)] {
                     for &a in users {
                         for &b in covers.iter().filter(|&&b| b != a) {
                             conflicted[a] = true;
                             conflicted[b] = true;
+                            pairs.insert((a.min(b), a.max(b)));
                         }
                     }
                 }
@@ -463,6 +503,7 @@ impl<S: WavefrontSolver> Router<S> {
             iterations = out.iterations,
             "routing done"
         );
+        out.sweep = self.solver.sweep_stats();
         Ok(out)
     }
 
@@ -591,6 +632,54 @@ fn max_track_width(board: &Board) -> Nm {
         .iter()
         .map(|n| board.track_width_of(n.id))
         .fold(board.rules.track_width, Nm::max)
+}
+
+/// Inclusive cell box `(x0, y0, x1, y1)`.
+type Win = (u32, u32, u32, u32);
+
+/// Split `todo` (in order) into batches of at most `max` nets; greedy, first fit. Two nets
+/// share a batch if their windows (terminal bounding box + [`BATCH_MARGIN`]) are
+/// disjoint, or — with `apart` — if they are not a pair in `apart`.
+fn batches(
+    grid: &RoutingGrid,
+    nets: &[NetState],
+    todo: &[usize],
+    max: u32,
+    apart: Option<&HashSet<(usize, usize)>>,
+) -> Vec<Vec<usize>> {
+    let max = max.max(1) as usize;
+    if max == 1 {
+        return todo.iter().map(|&k| vec![k]).collect();
+    }
+    let win = |k: usize| {
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        for &c in nets[k].terminals.iter().flatten() {
+            let (x, y, _) = grid.coords(c);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        let m = BATCH_MARGIN;
+        (x0.saturating_sub(m), y0.saturating_sub(m), x1 + m, y1 + m)
+    };
+    let overlap = |a: Win, b: Win| a.0 <= b.2 && b.0 <= a.2 && a.1 <= b.3 && b.1 <= a.3;
+    let compatible = |ks: &[usize], ws: &[Win], k: usize, w| match apart {
+        Some(p) => ks.iter().all(|&o| !p.contains(&(o.min(k), o.max(k)))),
+        None => ws.iter().all(|&o| !overlap(o, w)),
+    };
+    let mut out: Vec<(Vec<usize>, Vec<Win>)> = Vec::new();
+    for &k in todo {
+        let w = win(k);
+        match out
+            .iter_mut()
+            .find(|(ks, ws)| ks.len() < max && compatible(ks, ws, k, w))
+        {
+            Some((ks, ws)) => {
+                ks.push(k);
+                ws.push(w);
+            }
+            None => out.push((vec![k], vec![w])),
+        }
+    }
+    out.into_iter().map(|(ks, _)| ks).collect()
 }
 
 fn half_perimeter(board: &Board, net: NetId) -> Nm {
@@ -869,11 +958,35 @@ mod tests {
             pad(6.0, 6.0, 2, 0),
             pad(6.0, 14.0, 2, 0),
         ];
-        let mut router = Router::new(CpuSolver, RouteOptions::default());
-        let res = pollster::block_on(router.route(&b)).unwrap();
-        // B can go around A's left pad; both nets must end up routed and conflict-free.
-        assert_eq!(res.failed, vec![], "iterations: {}", res.iterations);
-        assert_eq!(res.routed.len(), 2);
-        assert_drc_clean(&b, &res);
+        // B can go around A's left pad; both nets must end up routed and conflict-free:
+        // sequentially, in batches (ADR-0002), and on the sweep solver.
+        let run = |batch, sweep: bool| {
+            let options = RouteOptions {
+                batch,
+                ..Default::default()
+            };
+            if sweep {
+                pollster::block_on(Router::new(crate::SweepSolver::new(None), options).route(&b))
+            } else {
+                pollster::block_on(Router::new(CpuSolver, options).route(&b))
+            }
+            .unwrap()
+        };
+        let reference = run(1, false);
+        for (batch, sweep) in [(1, false), (2, false), (2, true)] {
+            let res = run(batch, sweep);
+            assert_eq!(
+                res.failed,
+                vec![],
+                "batch {batch}, iterations: {}",
+                res.iterations
+            );
+            assert_eq!(res.routed.len(), 2);
+            assert_drc_clean(&b, &res);
+            // Exact full-field sweeps reproduce the reference routing.
+            if sweep {
+                assert_eq!(res.tracks, reference.tracks);
+            }
+        }
     }
 }

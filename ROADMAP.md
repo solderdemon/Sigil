@@ -80,7 +80,14 @@ Order matters: each step unblocks the next.
          nearest target position), output identical to the full field — z80 32 s → 3.5 s
    - [ ] Goal-directed expansion on GPU (it still computes the whole field: z80 ≈ 195 s)
    - [ ] Frontier/worklist or delta-stepping instead of full-grid Bellman-Ford sweeps
-   - [ ] **Batch many connections per dispatch** (disjoint windows → one dispatch): the main multiplier
+   - [ ] **Batch many connections per dispatch**: the main multiplier — design in
+         [ADR-0002](docs/adr/0002-batched-sweep-gpu-routing.md)
+     - [x] CPU prototype: Jacobi PathFinder batches (`--batch`, `--batch-overlap`),
+           directional-sweep solver with windows (`--backend sweep`)
+     - [ ] Window in `WaveRequest` (all solvers honour it; parity test covers it);
+           grow the window of a net that stays in conflict
+     - [ ] WGSL: sweeps as min-plus scans, many windows per dispatch, backtrace on GPU
+     - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
    - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
 6. **Usable from day one**
    - [ ] Desktop: open `.dsn`, live progress per PathFinder iteration, cancel, layer toggles, zoom/pan, save `.ses`
@@ -172,3 +179,15 @@ Order matters: each step unblocks the next.
   vias 1.046, length 1.077, bends 1.072 (2 299 vs 2 144), score 1.062, pass. Freerouting has
   2 738 mm of diagonal track (30%), Sigil 0 — the 45° work is where length will come from.
   Not yet exposed in the WASM API.
+- 2026-12-12 — GPU design study + CPU prototype (ADR-0002). Prior art: GAMER (sweeps as
+  prefix-min scans), InstantGR/FastGR (net batches), GPU FPGA routing (windows); no one
+  batches negotiated detailed routing on a GPU. Our GPU loses because one search per call
+  costs ~56 ms vs 1.3 ms for CPU A* (z80: 4 497 searches). Prototype on z80: Jacobi
+  batches with "conflict pairs apart" need **85 sequential batches instead of 881 net
+  reroutes**, same 16 iterations, DRC 0/0, 219 vias (+8 %), 9 962 mm; m68k **81 instead
+  of 1 189**, 15 iterations, DRC 0/0, 213 vias (+12 %). Sweeps need ~21
+  rounds per search (max 48) instead of hundreds of Bellman-Ford steps; windows average
+  56 % of the grid (big nets span the board). Learned: ripping up the whole batch first,
+  or letting conflicting nets share a batch, never converges; disjoint bounding boxes are
+  safe but give ~1.5 nets per batch on z80. Default stays `batch 1` (output unchanged).
+  Next: window in `WaveRequest`, then a WGSL sweep kernel over many windows.

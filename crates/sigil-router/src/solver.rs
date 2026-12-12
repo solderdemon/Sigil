@@ -42,6 +42,11 @@ pub struct DistanceField {
 pub trait WavefrontSolver {
     fn name(&self) -> &str;
 
+    /// Counters of the sweep prototype ([`crate::sweep`]); `None` for other solvers.
+    fn sweep_stats(&self) -> Option<crate::sweep::SweepStats> {
+        None
+    }
+
     fn solve(
         &mut self,
         grid: &RoutingGrid,
