@@ -1,10 +1,644 @@
-//! Specctra DSN (input) / SES (output). Lets Sigil act as an external autorouter for any
-//! EDA tool that speaks the format (KiCad, Altium, …). TODO(phase 2).
+//! Specctra DSN (design in) and SES (session out), the autorouter exchange format used by
+//! KiCad ⇄ Freerouting. Sigil reads the same `.dsn` Freerouting gets and writes an `.ses`
+//! KiCad can import, so it is a drop-in replacement.
+//!
+//! Coordinates: DSN is y-up in `unit`s (usually µm); Sigil is y-down in nm. Conversion:
+//! `x_nm = x * unit_nm`, `y_nm = -y * unit_nm`.
+//!
+//! Pad shapes are reduced to a symmetric bounding box (or circle) — conservative for
+//! obstacles. TODO(phase 1): exact polygons once the grid rasteriser supports them.
 
-use sigil_core::Board;
+use std::collections::HashMap;
 
-use crate::IoError;
+use sigil_core::{
+    Board, DesignRules, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape, Point, Rect,
+    Track, Via,
+};
 
-pub fn dsn_from_str(_src: &str) -> Result<Board, IoError> {
-    Err(IoError::Unsupported("Specctra DSN import"))
+use crate::{
+    IoError,
+    sexpr::{self, Sexpr},
+};
+
+fn bad(msg: impl Into<String>) -> IoError {
+    IoError::Parse {
+        line: 0,
+        col: 0,
+        msg: msg.into(),
+    }
+}
+
+fn unit_nm(unit: &str) -> Option<f64> {
+    Some(match unit.to_ascii_lowercase().as_str() {
+        "um" => 1e3,
+        "mm" => 1e6,
+        "cm" => 1e7,
+        "mil" => 25_400.0,
+        "inch" => 25_400_000.0,
+        _ => return None,
+    })
+}
+
+fn num(s: Option<&str>) -> Result<f64, IoError> {
+    let s = s.ok_or_else(|| bad("missing number"))?;
+    s.parse().map_err(|_| bad(format!("not a number: {s}")))
+}
+
+fn nums(args: &[Sexpr]) -> Result<Vec<f64>, IoError> {
+    args.iter()
+        .map_while(Sexpr::as_atom)
+        .map(|a| num(Some(a)))
+        .collect()
+}
+
+/// Coordinate frame: DSN units → nm, y flipped.
+#[derive(Clone, Copy)]
+struct Frame {
+    nm: f64,
+}
+
+impl Frame {
+    fn len(&self, v: f64) -> Nm {
+        (v * self.nm).round() as Nm
+    }
+    fn pt(&self, x: f64, y: f64) -> Point {
+        Point::new(self.len(x), -self.len(y))
+    }
+}
+
+/// A padstack shape in local DSN units.
+#[derive(Debug, Clone)]
+enum Geom {
+    Circle {
+        d: f64,
+        cx: f64,
+        cy: f64,
+    },
+    /// Outline points, grown by `grow` (half the path width).
+    Points {
+        pts: Vec<(f64, f64)>,
+        grow: f64,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+struct Padstack {
+    /// (layer name, shape)
+    shapes: Vec<(String, Geom)>,
+}
+
+#[derive(Debug, Clone)]
+struct ImagePin {
+    padstack: String,
+    rotate: f64,
+    id: String,
+    x: f64,
+    y: f64,
+}
+
+fn parse_geom(shape: &Sexpr) -> Result<Option<(String, Geom)>, IoError> {
+    let layer = shape.atom(0).unwrap_or_default().to_string();
+    let v = nums(&shape.args()[1.min(shape.args().len())..])?;
+    let g = match shape.head() {
+        Some("circle") => Geom::Circle {
+            d: *v.first().ok_or_else(|| bad("circle without diameter"))?,
+            cx: v.get(1).copied().unwrap_or(0.0),
+            cy: v.get(2).copied().unwrap_or(0.0),
+        },
+        Some("rect") if v.len() >= 4 => Geom::Points {
+            pts: vec![(v[0], v[1]), (v[2], v[1]), (v[2], v[3]), (v[0], v[3])],
+            grow: 0.0,
+        },
+        Some("polygon") | Some("path") if v.len() >= 3 => Geom::Points {
+            pts: v[1..].chunks_exact(2).map(|c| (c[0], c[1])).collect(),
+            grow: v[0] / 2.0,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some((layer, g)))
+}
+
+fn rot(p: (f64, f64), deg: f64) -> (f64, f64) {
+    if deg == 0.0 {
+        return p;
+    }
+    let (s, c) = deg.to_radians().sin_cos();
+    (p.0 * c - p.1 * s, p.0 * s + p.1 * c)
+}
+
+struct Ctx {
+    frame: Frame,
+    layers: HashMap<String, u8>,
+    n_layers: u8,
+}
+
+impl Ctx {
+    fn layer(&self, name: &str) -> Option<LayerId> {
+        self.layers.get(name).map(|&i| LayerId(i))
+    }
+}
+
+/// Parse a `.dsn` into a [`Board`] (pads, nets, rules, outline, pre-routed wiring).
+pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
+    let root = sexpr::parse(src)?;
+    if root.head() != Some("pcb") {
+        return Err(bad("not a Specctra DSN file (expected `(pcb ...)`)"));
+    }
+    let unit = root
+        .child("unit")
+        .or_else(|| root.child("resolution"))
+        .and_then(|u| u.atom(0))
+        .unwrap_or("um");
+    let frame = Frame {
+        nm: unit_nm(unit).ok_or_else(|| bad(format!("unknown unit {unit}")))?,
+    };
+
+    let structure = root
+        .child("structure")
+        .ok_or_else(|| bad("missing (structure)"))?;
+
+    // Layers, in file order.
+    let mut board = Board {
+        name: root
+            .atom(0)
+            .unwrap_or("board")
+            .rsplit('/')
+            .next()
+            .unwrap_or("board")
+            .to_string(),
+        ..Default::default()
+    };
+    for (i, l) in structure.children("layer").enumerate() {
+        let name = l.atom(0).ok_or_else(|| bad("layer without name"))?;
+        let kind = match l.child("type").and_then(|t| t.atom(0)) {
+            Some("power") => LayerKind::Plane,
+            _ => LayerKind::Signal,
+        };
+        board.layers.push(Layer {
+            id: LayerId(i as u8),
+            name: name.to_string(),
+            kind,
+        });
+    }
+    if board.layers.is_empty() {
+        return Err(bad("no layers"));
+    }
+    let ctx = Ctx {
+        frame,
+        layers: board
+            .layers
+            .iter()
+            .map(|l| (l.name.clone(), l.id.0))
+            .collect(),
+        n_layers: board.layers.len() as u8,
+    };
+
+    // Board edge.
+    if let Some(b) = structure.child("boundary").and_then(|b| b.args().first()) {
+        let v = nums(&b.args()[1.min(b.args().len())..])?;
+        board.boundary = match b.head() {
+            Some("path") | Some("polygon") => v
+                .get(1..)
+                .unwrap_or(&[])
+                .chunks_exact(2)
+                .map(|c| frame.pt(c[0], c[1]))
+                .collect(),
+            Some("rect") if v.len() >= 4 => vec![
+                frame.pt(v[0], v[1]),
+                frame.pt(v[2], v[1]),
+                frame.pt(v[2], v[3]),
+                frame.pt(v[0], v[3]),
+            ],
+            _ => Vec::new(),
+        };
+        if board.boundary.first() == board.boundary.last() {
+            board.boundary.pop();
+        }
+    }
+    if board.boundary.len() < 3 {
+        return Err(bad("missing or unsupported (boundary)"));
+    }
+    board.outline = bbox(&board.boundary);
+
+    // Library: padstacks + images.
+    let library = root
+        .child("library")
+        .ok_or_else(|| bad("missing (library)"))?;
+    let mut padstacks: HashMap<&str, Padstack> = HashMap::new();
+    for ps in library.children("padstack") {
+        let mut stack = Padstack::default();
+        for shape in ps.children("shape") {
+            if let Some(g) = shape.args().first().map(parse_geom).transpose()?.flatten() {
+                stack.shapes.push(g);
+            }
+        }
+        padstacks.insert(ps.atom(0).unwrap_or_default(), stack);
+    }
+    let mut images: HashMap<&str, Vec<ImagePin>> = HashMap::new();
+    for img in library.children("image") {
+        let mut pins = Vec::new();
+        for pin in img.children("pin") {
+            let mut rotate = 0.0;
+            let mut atoms = Vec::new();
+            for a in pin.args() {
+                match a {
+                    Sexpr::Atom(s) => atoms.push(s.as_str()),
+                    l if l.head() == Some("rotate") => rotate = num(l.atom(0))?,
+                    _ => {}
+                }
+            }
+            let [padstack, id, x, y] = atoms[..] else {
+                return Err(bad(format!("malformed pin in image {:?}", img.atom(0))));
+            };
+            pins.push(ImagePin {
+                padstack: padstack.to_string(),
+                rotate,
+                id: id.to_string(),
+                x: num(Some(x))?,
+                y: num(Some(y))?,
+            });
+        }
+        images.insert(img.atom(0).unwrap_or_default(), pins);
+    }
+
+    // Rules.
+    let mut rules = DesignRules::default();
+    if let Some(r) = structure.child("rule") {
+        apply_rule(r, frame, &mut rules.track_width, &mut rules.clearance)?;
+    }
+    if let Some(via_name) = structure.child("via").and_then(|v| v.atom(0)) {
+        if let Some(d) = padstacks.get(via_name).and_then(max_circle) {
+            rules.via_diameter = frame.len(d);
+            rules.via_drill = via_drill_from_name(via_name).unwrap_or(rules.via_diameter / 2);
+        }
+    }
+    board.rules = rules;
+
+    // Placement → pads.
+    let mut pad_by_name: HashMap<String, usize> = HashMap::new();
+    if let Some(placement) = root.child("placement") {
+        for comp in placement.children("component") {
+            let image = comp.atom(0).unwrap_or_default();
+            let Some(pins) = images.get(image) else {
+                return Err(bad(format!("component uses unknown image {image}")));
+            };
+            for place in comp.children("place") {
+                let refdes = place.atom(0).unwrap_or_default();
+                let (px, py) = (num(place.atom(1))?, num(place.atom(2))?);
+                let back = place.atom(3) == Some("back");
+                let angle = place
+                    .atom(4)
+                    .map(|a| num(Some(a)))
+                    .transpose()?
+                    .unwrap_or(0.0);
+                for pin in pins {
+                    let stack = padstacks
+                        .get(pin.padstack.as_str())
+                        .cloned()
+                        .unwrap_or_default();
+                    let pad = make_pad(&ctx, pin, &stack, (px, py), back, angle, refdes);
+                    pad_by_name.insert(format!("{refdes}-{}", pin.id), board.pads.len());
+                    board.pads.push(pad);
+                }
+            }
+        }
+    }
+
+    // Network: nets, then classes.
+    let mut net_by_name: HashMap<String, NetId> = HashMap::new();
+    if let Some(network) = root.child("network") {
+        for (i, n) in network.children("net").enumerate() {
+            let id = NetId(i as u32 + 1);
+            let name = n.atom(0).unwrap_or_default().to_string();
+            for pin in n.children("pins").flat_map(|p| p.atoms()) {
+                if let Some(&k) = pad_by_name.get(pin) {
+                    board.pads[k].net = Some(id);
+                }
+            }
+            net_by_name.insert(name.clone(), id);
+            board.nets.push(Net::new(id, name));
+        }
+        for class in network.children("class") {
+            let (mut w, mut c) = (Nm::MIN, Nm::MIN);
+            if let Some(r) = class.child("rule") {
+                apply_rule(r, frame, &mut w, &mut c)?;
+            }
+            for name in class.atoms().skip(1) {
+                if let Some(net) = net_by_name
+                    .get(name)
+                    .and_then(|id| board.nets.get_mut(id.0 as usize - 1))
+                {
+                    net.track_width = (w != Nm::MIN && w != board.rules.track_width).then_some(w);
+                    net.clearance = (c != Nm::MIN && c != board.rules.clearance).then_some(c);
+                }
+            }
+        }
+    }
+
+    // Pre-routed copper.
+    if let Some(wiring) = root.child("wiring") {
+        for item in wiring.args() {
+            let Some(net) = item
+                .child("net")
+                .and_then(|n| n.atom(0))
+                .and_then(|n| net_by_name.get(n))
+            else {
+                continue;
+            };
+            read_route_item(item, *net, &ctx, ctx.frame, &mut board)?;
+        }
+    }
+    Ok(board)
+}
+
+fn apply_rule(r: &Sexpr, f: Frame, width: &mut Nm, clearance: &mut Nm) -> Result<(), IoError> {
+    if let Some(w) = r.child("width") {
+        *width = f.len(num(w.atom(0))?);
+    }
+    // Plain `(clearance N)`; typed ones like `(clearance 50 (type smd_smd))` are ignored for now.
+    if let Some(c) = r.children("clearance").find(|c| c.child("type").is_none()) {
+        *clearance = f.len(num(c.atom(0))?);
+    }
+    Ok(())
+}
+
+fn max_circle(ps: &Padstack) -> Option<f64> {
+    ps.shapes
+        .iter()
+        .filter_map(|(_, g)| match g {
+            Geom::Circle { d, .. } => Some(*d),
+            _ => None,
+        })
+        .reduce(f64::max)
+}
+
+/// `Via[0-1]_600:300_um` → drill 300 µm.
+fn via_drill_from_name(name: &str) -> Option<Nm> {
+    let rest = name.rsplit_once(':')?.1;
+    let (v, unit) = rest.split_once('_')?;
+    Some((v.parse::<f64>().ok()? * unit_nm(unit)?).round() as Nm)
+}
+
+fn make_pad(
+    ctx: &Ctx,
+    pin: &ImagePin,
+    stack: &Padstack,
+    place: (f64, f64),
+    back: bool,
+    angle: f64,
+    refdes: &str,
+) -> Pad {
+    // Local → board: (pin rotation) → mirror if back → component rotation → translate.
+    let to_world_offset = |p: (f64, f64)| {
+        let mut q = rot(p, pin.rotate);
+        if back {
+            q.0 = -q.0;
+        }
+        rot(q, angle)
+    };
+    let mut pos = (pin.x, pin.y);
+    if back {
+        pos.0 = -pos.0;
+    }
+    let pos = rot(pos, angle);
+    let at = ctx.frame.pt(place.0 + pos.0, place.1 + pos.1);
+
+    let mut layers: Vec<LayerId> = Vec::new();
+    let (mut ext_x, mut ext_y) = (0.0f64, 0.0f64);
+    let mut circle_d: Option<f64> = None;
+    let mut all_circles = true;
+    for (layer, g) in &stack.shapes {
+        match ctx.layer(layer) {
+            Some(l) => {
+                let l = if back {
+                    LayerId(ctx.n_layers - 1 - l.0)
+                } else {
+                    l
+                };
+                if !layers.contains(&l) {
+                    layers.push(l);
+                }
+            }
+            // Unknown layer name (e.g. "signal") → every copper layer.
+            None => layers = (0..ctx.n_layers).map(LayerId).collect(),
+        }
+        match g {
+            Geom::Circle { d, cx, cy } => {
+                let r = d / 2.0;
+                if *cx == 0.0 && *cy == 0.0 {
+                    circle_d = Some(circle_d.unwrap_or(0.0).max(*d));
+                } else {
+                    all_circles = false;
+                }
+                let c = to_world_offset((*cx, *cy));
+                ext_x = ext_x.max(c.0.abs() + r);
+                ext_y = ext_y.max(c.1.abs() + r);
+            }
+            Geom::Points { pts, grow } => {
+                all_circles = false;
+                for &p in pts {
+                    let q = to_world_offset(p);
+                    ext_x = ext_x.max(q.0.abs() + grow);
+                    ext_y = ext_y.max(q.1.abs() + grow);
+                }
+            }
+        }
+    }
+    layers.sort();
+    let shape = match circle_d {
+        Some(d) if all_circles => PadShape::Circle {
+            d: ctx.frame.len(d),
+        },
+        _ => PadShape::Rect {
+            w: ctx.frame.len(2.0 * ext_x),
+            h: ctx.frame.len(2.0 * ext_y),
+        },
+    };
+    Pad {
+        name: Some(format!("{refdes}-{}", pin.id)),
+        at,
+        shape,
+        layers,
+        net: None,
+    }
+}
+
+fn bbox(pts: &[Point]) -> Rect {
+    let mut r = Rect::new(pts[0], pts[0]);
+    for p in pts {
+        r.min.x = r.min.x.min(p.x);
+        r.min.y = r.min.y.min(p.y);
+        r.max.x = r.max.x.max(p.x);
+        r.max.y = r.max.y.max(p.y);
+    }
+    r
+}
+
+/// `(wire (path L W x y ...))` or `(via NAME x y)` → tracks / vias on `board`.
+fn read_route_item(
+    item: &Sexpr,
+    net: NetId,
+    ctx: &Ctx,
+    f: Frame,
+    board: &mut Board,
+) -> Result<(), IoError> {
+    match item.head() {
+        Some("wire") => {
+            for path in item.children("path") {
+                let Some(layer) = path.atom(0).and_then(|l| ctx.layer(l)) else {
+                    continue;
+                };
+                let v = nums(&path.args()[1..])?;
+                let Some((&w, coords)) = v.split_first() else {
+                    continue;
+                };
+                let pts: Vec<Point> = coords.chunks_exact(2).map(|c| f.pt(c[0], c[1])).collect();
+                for s in pts.windows(2) {
+                    board.tracks.push(Track {
+                        start: s[0],
+                        end: s[1],
+                        width: f.len(w),
+                        layer,
+                        net,
+                    });
+                }
+            }
+        }
+        Some("via") => {
+            let (x, y) = (num(item.atom(1))?, num(item.atom(2))?);
+            board.vias.push(Via {
+                at: f.pt(x, y),
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                from: LayerId(0),
+                to: LayerId(ctx.n_layers - 1),
+                net,
+            });
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Load the routes of a session file (e.g. Freerouting's result) onto `board`.
+/// Nets are matched by name. Returns the number of nets found.
+pub fn apply_ses(board: &mut Board, src: &str) -> Result<usize, IoError> {
+    let root = sexpr::parse(src)?;
+    if root.head() != Some("session") {
+        return Err(bad(
+            "not a Specctra session file (expected `(session ...)`)",
+        ));
+    }
+    let routes = root
+        .child("routes")
+        .ok_or_else(|| bad("missing (routes)"))?;
+    let res = routes
+        .child("resolution")
+        .ok_or_else(|| bad("missing (resolution)"))?;
+    let per_unit = num(res.atom(1))?;
+    let nm = unit_nm(res.atom(0).unwrap_or("um")).ok_or_else(|| bad("unknown unit"))?;
+    let frame = Frame { nm: nm / per_unit };
+    let ctx = Ctx {
+        frame,
+        layers: board
+            .layers
+            .iter()
+            .map(|l| (l.name.clone(), l.id.0))
+            .collect(),
+        n_layers: board.layers.len() as u8,
+    };
+    let names: HashMap<String, NetId> = board.nets.iter().map(|n| (n.name.clone(), n.id)).collect();
+    let mut found = 0;
+    if let Some(network) = routes.child("network_out") {
+        for n in network.children("net") {
+            let Some(&id) = n.atom(0).and_then(|name| names.get(name)) else {
+                continue;
+            };
+            found += 1;
+            for item in n.args() {
+                read_route_item(item, id, &ctx, frame, board)?;
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Write the board's tracks and vias as a Specctra session KiCad can import
+/// (Pcbnew: File → Import → Specctra Session).
+pub fn to_ses(board: &Board) -> String {
+    use std::fmt::Write;
+    // (resolution um 10): 1 unit = 0.1 µm = 100 nm.
+    const NM_PER_UNIT: f64 = 100.0;
+    let c = |v: Nm| (v as f64 / NM_PER_UNIT).round() as i64;
+    let q = |s: &str| format!("\"{}\"", s.replace('"', ""));
+    let layer_name = |l: LayerId| {
+        board
+            .layers
+            .get(l.0 as usize)
+            .map(|l| l.name.clone())
+            .unwrap_or_else(|| format!("L{}", l.0))
+    };
+    let r = &board.rules;
+    let via_name = format!(
+        "Via[0-{}]_{}:{}_um",
+        board.layers.len().saturating_sub(1),
+        r.via_diameter / 1000,
+        r.via_drill / 1000
+    );
+    let name = board.name.trim_end_matches(".dsn");
+
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "(session {}\n  (base_design {})\n  (routes\n    (resolution um 10)",
+        q(name),
+        q(name)
+    );
+    let _ = writeln!(
+        s,
+        "    (parser\n      (host_cad \"Sigil\")\n      (host_version \"{}\")\n    )",
+        env!("CARGO_PKG_VERSION")
+    );
+    let _ = writeln!(s, "    (library_out\n      (padstack {}", q(&via_name));
+    for l in &board.layers {
+        let _ = writeln!(
+            s,
+            "        (shape (circle {} {} 0 0))",
+            l.name,
+            c(r.via_diameter)
+        );
+    }
+    let _ = writeln!(s, "        (attach off)\n      )\n    )\n    (network_out");
+    for net in &board.nets {
+        let tracks: Vec<&Track> = board.tracks.iter().filter(|t| t.net == net.id).collect();
+        let vias: Vec<&Via> = board.vias.iter().filter(|v| v.net == net.id).collect();
+        if tracks.is_empty() && vias.is_empty() {
+            continue;
+        }
+        let _ = writeln!(s, "      (net {}", q(&net.name));
+        for t in tracks {
+            let _ = writeln!(
+                s,
+                "        (wire (path {} {} {} {} {} {}))",
+                layer_name(t.layer),
+                c(t.width),
+                c(t.start.x),
+                -c(t.start.y),
+                c(t.end.x),
+                -c(t.end.y)
+            );
+        }
+        for v in vias {
+            let _ = writeln!(
+                s,
+                "        (via {} {} {})",
+                q(&via_name),
+                c(v.at.x),
+                -c(v.at.y)
+            );
+        }
+        let _ = writeln!(s, "      )");
+    }
+    let _ = writeln!(s, "    )\n  )\n)");
+    s
 }

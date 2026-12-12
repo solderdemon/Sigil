@@ -15,4 +15,7 @@ const routedBoardJson = await routeJson(boardJson, JSON.stringify({ backend: "au
 `{ backend: "auto" | "cpu" | "gpu", pitchMm?: number, viaCost?: number }`.
 Returns the board with `tracks` and `vias` filled in. Rejects with an `Error` on bad input.
 
+`dsnToJson(dsnText)` — Specctra DSN (what KiCad exports for Freerouting) → board JSON.
+`boardToSes(boardJson)` — routed board → Specctra session text (KiCad: File → Import → Specctra Session).
+
 Build: `scripts/build-wasm.sh` from the repo root.

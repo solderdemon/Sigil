@@ -79,3 +79,17 @@ pub async fn route_json(board_json: &str, options_json: Option<String>) -> Resul
     res.apply(&mut board);
     Ok(sigil_io::json::to_string(&board)?)
 }
+
+/// Specctra DSN text (as exported by KiCad for Freerouting) → Sigil board JSON.
+#[wasm_bindgen(js_name = dsnToJson)]
+pub fn dsn_to_json(dsn: &str) -> Result<String, JsError> {
+    let board = sigil_io::specctra::dsn_from_str(dsn)?;
+    Ok(sigil_io::json::to_string(&board)?)
+}
+
+/// Sigil board JSON → Specctra session (`.ses`) text with its tracks and vias.
+#[wasm_bindgen(js_name = boardToSes)]
+pub fn board_to_ses(board_json: &str) -> Result<String, JsError> {
+    let board = sigil_io::json::from_str(board_json)?;
+    Ok(sigil_io::specctra::to_ses(&board))
+}

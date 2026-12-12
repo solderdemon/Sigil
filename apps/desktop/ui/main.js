@@ -7,8 +7,15 @@ let board = null;
 $("file").addEventListener("change", async (e) => {
   const f = e.target.files[0];
   if (!f) return;
-  board = JSON.parse(await f.text());
+  const text = await f.text();
+  try {
+    board = JSON.parse(invoke ? await invoke("import_board", { fileName: f.name, text }) : text);
+  } catch (err) {
+    $("status").textContent = `Error: ${err}`;
+    return;
+  }
   $("route").disabled = !invoke;
+  $("save").disabled = true;
   $("status").textContent = `${f.name}: ${board.layers.length} layers, ${board.nets.length} nets, ${board.pads.length} pads`;
   draw();
 });
@@ -18,11 +25,22 @@ $("route").addEventListener("click", async () => {
   try {
     const r = await invoke("route_board", { boardJson: JSON.stringify(board), backend: $("backend").value });
     board = JSON.parse(r.boardJson);
+    $("save").disabled = false;
     $("status").textContent = `${r.routed}/${r.routed + r.failed} nets · ${r.tracks} tracks · ${r.vias} vias · ${r.backend.toUpperCase()} ${r.millis} ms`;
     draw();
   } catch (err) {
     $("status").textContent = `Error: ${err}`;
   }
+});
+
+// Download the session file; import it in KiCad via File → Import → Specctra Session.
+$("save").addEventListener("click", async () => {
+  const ses = await invoke("export_ses", { boardJson: JSON.stringify(board) });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([ses], { type: "text/plain" }));
+  a.download = `${(board.name || "board").replace(/\.dsn$/, "")}.ses`;
+  a.click();
+  URL.revokeObjectURL(a.href);
 });
 
 function draw() {

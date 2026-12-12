@@ -53,3 +53,45 @@ impl Rect {
         }
     }
 }
+
+/// Even-odd point-in-polygon test (polygon implicitly closed).
+pub fn point_in_polygon(p: Point, poly: &[Point]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (a, b) = (poly[i], poly[j]);
+        if (a.y > p.y) != (b.y > p.y) {
+            // x of the edge at p.y, compared without division.
+            let lhs = (p.x - a.x) as i128 * (b.y - a.y) as i128;
+            let rhs = (b.x - a.x) as i128 * (p.y - a.y) as i128;
+            if (b.y > a.y && lhs < rhs) || (b.y < a.y && lhs > rhs) {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polygon_contains() {
+        let sq = [
+            Point::new(0, 0),
+            Point::new(10, 0),
+            Point::new(10, 10),
+            Point::new(0, 10),
+        ];
+        assert!(point_in_polygon(Point::new(5, 5), &sq));
+        assert!(!point_in_polygon(Point::new(15, 5), &sq));
+        let rev: Vec<_> = sq.iter().rev().copied().collect();
+        assert!(point_in_polygon(Point::new(1, 9), &rev));
+    }
+}

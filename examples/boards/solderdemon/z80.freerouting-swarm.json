@@ -1,0 +1,30 @@
+[
+ {
+  "name": "deep",
+  "jar": "2.4.1",
+  "tuning": "-mp 40",
+  "ses": "routing-swarm/deep/out.ses",
+  "seconds": 210.8,
+  "vias": 194,
+  "length_mm": 9219.9,
+  "unconnected": 0,
+  "drc_errors": 0,
+  "blocking": 0,
+  "kinds": {},
+  "tracks": 2861
+ },
+ {
+  "name": "via-cheap",
+  "jar": "2.4.1",
+  "tuning": "-mp 20 via_costs=30",
+  "ses": "routing-swarm/via-cheap/out.ses",
+  "seconds": 163.2,
+  "vias": 182,
+  "length_mm": 8987.0,
+  "unconnected": 2,
+  "drc_errors": 2,
+  "blocking": 2,
+  "kinds": {},
+  "tracks": 2614
+ }
+]

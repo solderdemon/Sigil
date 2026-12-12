@@ -3,12 +3,13 @@
 //! * [`json`] — Sigil's native format: a serde dump of [`sigil_core::Board`]. Works today;
 //!   used by tests, the CLI and the WASM API.
 //! * [`kicad`] — `.kicad_pcb` (S-expressions). Planned, see ROADMAP phase 2.
-//! * [`specctra`] — DSN in / SES out, the classic autorouter exchange format. Planned.
+//! * [`specctra`] — DSN in / SES out, the autorouter exchange format (KiCad ⇄ Freerouting).
 //!
 //! Pure functions over `&str` / `String` so they work in wasm without a filesystem.
 
 pub mod json;
 pub mod kicad;
+pub mod sexpr;
 pub mod specctra;
 
 #[derive(Debug, thiserror::Error)]

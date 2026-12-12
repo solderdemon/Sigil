@@ -11,13 +11,14 @@
   <header>
     <img src="sigil.svg" alt="" class="logo" />
     <strong>Sigil</strong>
-    <label class="btn">Open board…<input id="file" type="file" accept=".json" hidden /></label>
+    <label class="btn">Open board…<input id="file" type="file" accept=".json,.dsn" hidden /></label>
     <select id="backend">
       <option value="auto">Auto</option>
       <option value="gpu">GPU</option>
       <option value="cpu">CPU</option>
     </select>
     <button id="route" disabled>Route</button>
+    <button id="save" disabled>Save .ses</button>
     <span id="status">No board loaded</span>
     <span id="gpu" class="muted"></span>
   </header>

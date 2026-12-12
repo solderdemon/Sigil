@@ -1,0 +1,44 @@
+# SolderDemon reference boards
+
+Real boards from the SolderDemon hardware projects (open hardware: MIT / CERN-OHL v1.2).
+They are Sigil's benchmark set: the target is to route them completely, with clean DRC,
+many times faster than Freerouting.
+
+Files are Specctra DSN exported from KiCad 10, i.e. exactly what Freerouting receives.
+
+| File | Board | Copper | Nets | Footprints | Pads | Status |
+|---|---|---|---|---|---|---|
+| `z80.dsn` | SolderDemon Z80 Mainboard r1 | 2 | 114 | 56 | 434 | routed by Freerouting (baseline below) |
+| `m68k-030-cpu.dsn` | SolderDemon m68k 030 CPU (MC68030, 32-bit SRAM) | 4 | 181 | 77 | 858 | unrouted — the 4-layer stretch goal |
+
+Rules in both: track 0.2 mm, clearance 0.2 mm (SMD-SMD 0.05 mm), via 0.6/0.3 mm.
+
+## Freerouting baseline — z80.dsn
+
+Freerouting 2.4.1, Apple M5 (10 cores), from `z80.freerouting-swarm.json` and its log:
+
+| Run | Settings | Wall time | Unconnected | DRC errors | Vias | Length |
+|---|---|---|---|---|---|---|
+| deep | `-mp 40` | **210.8 s** (auto-route stage 208.1 s) | 0 | 0 | 194 | 9 219.9 mm |
+| via-cheap | `-mp 20 via_costs=30` | 163.2 s | 2 | 2 | 182 | 8 987.0 mm |
+
+`z80.freerouting.ses` is the accepted "deep" result: the quality reference to compare
+against (via count, total length, DRC).
+
+## Sigil progress
+
+| Date | Version | z80 nets | vias | length | CPU | GPU | Note |
+|---|---|---|---|---|---|---|---|
+| 2026-12-12 | 0.1 greedy | 68/95 | 157 | 5 033 mm | 2.4 s | 8.4 s | no rip-up, full-grid GPU sweeps |
+
+```bash
+cargo run --release -p sigil-cli -- route examples/boards/solderdemon/z80.dsn -b cpu
+cargo run --release -p sigil-cli -- info examples/boards/solderdemon/z80.dsn --ses examples/boards/solderdemon/z80.freerouting.ses
+```
+
+**Target for Sigil:** z80 at 0 unconnected / 0 DRC in **≤ 10 s** (≥ 20× faster), with
+via count and length no worse than ~10% of the baseline.
+
+Source paths (on the author's machine):
+`SolderDemon-Ecosystem/SolderDeonHardware/solderdemon_z80/design/` and
+`.../solderdemon_m68k-030-cpu/design/`.

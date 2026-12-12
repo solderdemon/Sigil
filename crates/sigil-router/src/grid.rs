@@ -4,7 +4,7 @@
 //! ([`NO_OWNER`] = free). A cell owned by another net is impassable for the net being
 //! routed. Both arrays are flat `Vec<u32>` so they upload to the GPU as-is.
 
-use sigil_core::{Board, LayerId, NetId, Nm, Point, Rect};
+use sigil_core::{Board, LayerId, NetId, Nm, Point, Rect, point_in_polygon};
 
 use crate::RouteError;
 
@@ -60,21 +60,59 @@ impl RoutingGrid {
         })
     }
 
-    /// Rasterise a board: pads (inflated by clearance + half track) become owned by their net,
-    /// net-less pads become blocked.
+    /// Rasterise a board:
+    /// 1. cells outside the board edge polygon are blocked;
+    /// 2. pad copper is owned by its net (net-less pads block);
+    /// 3. a clearance ring around each pad is owned by its net where still free.
     pub fn from_board(board: &Board, pitch: Nm) -> Result<Self, RouteError> {
         let mut g = Self::new(board.outline, pitch, board.copper_layer_count() as u32)?;
-        let keepout = board.rules.clearance + board.rules.track_width / 2;
+        if board.boundary.len() >= 3 {
+            g.block_outside(
+                &board.boundary,
+                board.rules.clearance + board.rules.track_width / 2,
+            );
+        }
         for pad in &board.pads {
-            let r = pad.shape.bbox(pad.at).inflate(keepout);
+            let r = pad.shape.bbox(pad.at);
             for &layer in &pad.layers {
                 match pad.net {
-                    Some(net) => g.claim_rect(r, layer, net),
+                    Some(net) => g.claim_rect_force(r, layer, net),
                     None => g.block_rect(r, layer),
                 }
             }
         }
+        for pad in &board.pads {
+            let Some(net) = pad.net else { continue };
+            let keepout = board.clearance_of(net) + board.rules.track_width / 2;
+            let r = pad.shape.bbox(pad.at).inflate(keepout);
+            for &layer in &pad.layers {
+                g.claim_rect(r, layer, net);
+            }
+        }
         Ok(g)
+    }
+
+    /// Block every cell whose centre is outside `poly` or closer than `margin` to its bbox edge.
+    /// TODO(phase 1): true distance-to-edge margin for non-rectangular outlines.
+    fn block_outside(&mut self, poly: &[Point], margin: Nm) {
+        let plane = (self.nx * self.ny) as usize;
+        let mut mask = vec![false; plane];
+        for y in 0..self.ny {
+            for x in 0..self.nx {
+                let (c, _) = self.center_of(self.idx(x, y, 0));
+                let inside = [(0, 0), (margin, 0), (-margin, 0), (0, margin), (0, -margin)]
+                    .iter()
+                    .all(|&(dx, dy)| point_in_polygon(Point::new(c.x + dx, c.y + dy), poly));
+                mask[(y * self.nx + x) as usize] = !inside;
+            }
+        }
+        for l in 0..self.nl as usize {
+            for (i, &out) in mask.iter().enumerate() {
+                if out {
+                    self.cost[l * plane + i] = BLOCKED;
+                }
+            }
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -135,6 +173,18 @@ impl RoutingGrid {
                 for x in x0..=x1 {
                     let i = self.idx(x, y, layer.0 as u32) as usize;
                     self.cost[i] = BLOCKED;
+                }
+            }
+        }
+    }
+
+    /// Give all cells in `r` to `net`, overriding other owners (pad copper itself).
+    pub fn claim_rect_force(&mut self, r: Rect, layer: LayerId, net: NetId) {
+        if let Some((x0, y0, x1, y1)) = self.cell_range(r) {
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let i = self.idx(x, y, layer.0 as u32) as usize;
+                    self.owner[i] = net.0;
                 }
             }
         }

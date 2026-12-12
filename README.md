@@ -13,7 +13,7 @@ One engine, three ways to use it:
 
 | Target   | What                                  | Where                          |
 |----------|---------------------------------------|--------------------------------|
-| CLI      | `sigil route board.json`              | `crates/sigil-cli`             |
+| CLI      | `sigil route board.dsn -o board.ses`  | `crates/sigil-cli`             |
 | Desktop  | Tauri 2 app with board viewer         | `apps/desktop`                 |
 | Web      | WASM **library** (npm package)        | `crates/sigil-wasm`            |
 

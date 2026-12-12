@@ -206,8 +206,10 @@ pub fn backtrace(
 /// Reserve clearance around the new copper so other nets keep away.
 fn claim_path(grid: &mut RoutingGrid, board: &Board, net: NetId, path: &[CellIdx]) {
     let r = &board.rules;
-    let track_keepout = r.track_width + r.clearance;
-    let via_keepout = r.via_diameter / 2 + r.clearance + r.track_width / 2;
+    let (w, clr) = (board.track_width_of(net), board.clearance_of(net));
+    // Centre-line distance another net's track must keep: our half width + clearance + its half width.
+    let track_keepout = w / 2 + clr + r.track_width / 2;
+    let via_keepout = r.via_diameter / 2 + clr + r.track_width / 2;
     for w in path.windows(2) {
         let (p, l0) = grid.center_of(w[0]);
         let (_, l1) = grid.center_of(w[1]);
@@ -241,6 +243,7 @@ fn emit_geometry(
         return;
     }
     let rules = &board.rules;
+    let width = board.track_width_of(net);
     let first = LayerId(0);
     let last = LayerId((grid.nl - 1) as u8);
     let pts: Vec<(Point, LayerId)> = path.iter().map(|&c| grid.center_of(c)).collect();
@@ -253,7 +256,7 @@ fn emit_geometry(
                 out.tracks.push(Track {
                     start: seg_start.0,
                     end: prev.0,
-                    width: rules.track_width,
+                    width,
                     layer: prev.1,
                     net,
                 });
@@ -284,7 +287,7 @@ fn emit_geometry(
             out.tracks.push(Track {
                 start: seg_start.0,
                 end: cur.0,
-                width: rules.track_width,
+                width,
                 layer: cur.1,
                 net,
             });
@@ -305,6 +308,7 @@ mod tests {
 
     fn pad(x: f64, y: f64, net: u32, layer: u8) -> Pad {
         Pad {
+            name: None,
             at: Point::new(mm(x), mm(y)),
             shape: PadShape::Rect {
                 w: mm(1.0),
@@ -321,16 +325,7 @@ mod tests {
             Rect::new(Point::new(0, 0), Point::new(mm(20.0), mm(20.0))),
             2,
         );
-        b.nets = vec![
-            Net {
-                id: NetId(1),
-                name: "A".into(),
-            },
-            Net {
-                id: NetId(2),
-                name: "B".into(),
-            },
-        ];
+        b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
         b.pads = vec![
             pad(2.0, 10.0, 1, 0),
             pad(18.0, 10.0, 1, 0),

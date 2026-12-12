@@ -37,6 +37,29 @@ pub struct Layer {
 pub struct Net {
     pub id: NetId,
     pub name: String,
+    /// Net-class override of `DesignRules::track_width`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub track_width: Option<Nm>,
+    /// Net-class override of `DesignRules::clearance`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub clearance: Option<Nm>,
+}
+
+impl Net {
+    pub fn new(id: NetId, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            track_width: None,
+            clearance: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -59,6 +82,12 @@ impl PadShape {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Pad {
+    /// `REF-PIN`, e.g. `U1-14`. Optional, for diagnostics and file export.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub name: Option<String>,
     pub at: Point,
     pub shape: PadShape,
     /// Layers the pad exists on. SMD = one layer, THT = all copper layers.
@@ -92,7 +121,16 @@ pub struct Via {
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Board {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub name: String,
+    /// Bounding box of the board.
     pub outline: Rect,
+    /// Exact board edge polygon (closed implicitly). Empty = use `outline`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub boundary: Vec<Point>,
     pub layers: Vec<Layer>,
     pub nets: Vec<Net>,
     pub pads: Vec<Pad>,
@@ -133,4 +171,36 @@ impl Board {
     pub fn copper_layer_count(&self) -> usize {
         self.layers.len()
     }
+
+    pub fn net(&self, id: NetId) -> Option<&Net> {
+        self.nets.iter().find(|n| n.id == id)
+    }
+
+    pub fn track_width_of(&self, id: NetId) -> Nm {
+        self.net(id)
+            .and_then(|n| n.track_width)
+            .unwrap_or(self.rules.track_width)
+    }
+
+    pub fn clearance_of(&self, id: NetId) -> Nm {
+        self.net(id)
+            .and_then(|n| n.clearance)
+            .unwrap_or(self.rules.clearance)
+    }
+
+    /// Total routed track length.
+    pub fn track_length(&self) -> Nm {
+        tracks_length(&self.tracks)
+    }
+}
+
+/// Total length of `tracks`.
+pub fn tracks_length(tracks: &[Track]) -> Nm {
+    tracks
+        .iter()
+        .map(|t| {
+            let (dx, dy) = ((t.end.x - t.start.x) as f64, (t.end.y - t.start.y) as f64);
+            dx.hypot(dy).round() as Nm
+        })
+        .sum()
 }

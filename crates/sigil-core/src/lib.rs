@@ -11,6 +11,6 @@ pub mod rules;
 pub mod units;
 
 pub use board::{Board, Layer, LayerId, LayerKind, Net, NetId, Pad, PadShape, Track, Via};
-pub use geom::{Point, Rect};
+pub use geom::{Point, Rect, point_in_polygon};
 pub use rules::DesignRules;
 pub use units::{Nm, mm, to_mm};

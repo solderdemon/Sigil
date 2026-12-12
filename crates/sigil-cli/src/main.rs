@@ -20,7 +20,8 @@ enum Cmd {
     /// Route a board and write the result.
     Route {
         input: PathBuf,
-        /// Output file (Sigil JSON). Default: <input>.routed.json
+        /// Output file: `.ses` (Specctra session, import into KiCad) or `.json` (Sigil).
+        /// Default: <input>.ses for DSN input, <input>.routed.json otherwise.
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[arg(short, long, value_enum, default_value_t = Backend::Auto)]
@@ -33,7 +34,12 @@ enum Cmd {
         via_cost: u32,
     },
     /// Print a summary of a board file.
-    Info { input: PathBuf },
+    Info {
+        input: PathBuf,
+        /// Also load routes from a Specctra session (e.g. a Freerouting result) and report them.
+        #[arg(long)]
+        ses: Option<PathBuf>,
+    },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
 }
@@ -69,32 +75,66 @@ fn main() -> Result<()> {
             };
             let t = Instant::now();
             let res = pollster::block_on(route(&board, backend, options))?;
+            let length = sigil_core::board::tracks_length(&res.tracks);
             eprintln!(
-                "routed {}/{} nets, {} tracks, {} vias, {} expansions in {:.2?}",
+                "routed {}/{} nets, {} tracks, {} vias, {:.1} mm, {} expansions in {:.2?}",
                 res.routed.len(),
                 res.routed.len() + res.failed.len(),
                 res.tracks.len(),
                 res.vias.len(),
+                sigil_core::to_mm(length),
                 res.expansions,
                 t.elapsed()
             );
             res.apply(&mut board);
-            let out = output.unwrap_or_else(|| input.with_extension("routed.json"));
-            std::fs::write(&out, sigil_io::json::to_string(&board)?)
-                .with_context(|| format!("writing {}", out.display()))?;
+            if !res.failed.is_empty() {
+                let names: Vec<&str> = res
+                    .failed
+                    .iter()
+                    .filter_map(|&n| board.net(n))
+                    .map(|n| n.name.as_str())
+                    .collect();
+                eprintln!("unrouted nets: {}", names.join(" "));
+            }
+            let is_dsn = input.extension().is_some_and(|e| e == "dsn");
+            let out = output.unwrap_or_else(|| {
+                input.with_extension(if is_dsn { "ses" } else { "routed.json" })
+            });
+            let text = if out.extension().is_some_and(|e| e == "ses") {
+                sigil_io::specctra::to_ses(&board)
+            } else {
+                sigil_io::json::to_string(&board)?
+            };
+            std::fs::write(&out, text).with_context(|| format!("writing {}", out.display()))?;
             eprintln!("wrote {}", out.display());
         }
-        Cmd::Info { input } => {
-            let b = load(&input)?;
+        Cmd::Info { input, ses } => {
+            let mut b = load(&input)?;
+            if let Some(ses) = ses {
+                let src = std::fs::read_to_string(&ses)
+                    .with_context(|| format!("reading {}", ses.display()))?;
+                sigil_io::specctra::apply_ses(&mut b, &src)?;
+            }
+            let multi_pin = b
+                .nets
+                .iter()
+                .filter(|n| b.pads_of(n.id).count() >= 2)
+                .count();
             println!(
-                "outline {:.2} x {:.2} mm, {} layers, {} nets, {} pads, {} tracks, {} vias",
+                "{}: outline {:.2} x {:.2} mm, {} layers, {} nets ({} with 2+ pads), {} pads",
+                b.name,
                 sigil_core::to_mm(b.outline.width()),
                 sigil_core::to_mm(b.outline.height()),
                 b.layers.len(),
                 b.nets.len(),
+                multi_pin,
                 b.pads.len(),
+            );
+            println!(
+                "copper: {} tracks, {} vias, {:.1} mm total length",
                 b.tracks.len(),
-                b.vias.len()
+                b.vias.len(),
+                sigil_core::to_mm(b.track_length())
             );
         }
         Cmd::GpuInfo => gpu_info()?,

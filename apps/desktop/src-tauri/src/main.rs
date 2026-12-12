@@ -63,6 +63,25 @@ fn route_blocking(board_json: &str, backend: &str) -> Result<RouteResponse, Stri
     })
 }
 
+/// Parse a board file's text (by extension: `dsn` or `json`) into Sigil JSON.
+#[tauri::command]
+fn import_board(file_name: String, text: String) -> Result<String, String> {
+    let board = if file_name.to_ascii_lowercase().ends_with(".dsn") {
+        sigil_io::specctra::dsn_from_str(&text)
+    } else {
+        sigil_io::json::from_str(&text)
+    }
+    .map_err(|e| e.to_string())?;
+    sigil_io::json::to_string(&board).map_err(|e| e.to_string())
+}
+
+/// Sigil JSON → Specctra session text (for KiCad: File → Import → Specctra Session).
+#[tauri::command]
+fn export_ses(board_json: String) -> Result<String, String> {
+    let board = sigil_io::json::from_str(&board_json).map_err(|e| e.to_string())?;
+    Ok(sigil_io::specctra::to_ses(&board))
+}
+
 #[tauri::command]
 async fn gpu_info() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
@@ -77,7 +96,12 @@ async fn gpu_info() -> Result<String, String> {
 fn main() {
     tracing_subscriber::fmt().with_env_filter("info").init();
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![route_board, gpu_info])
+        .invoke_handler(tauri::generate_handler![
+            route_board,
+            gpu_info,
+            import_board,
+            export_ses
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Sigil");
 }
