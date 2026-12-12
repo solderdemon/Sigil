@@ -54,6 +54,7 @@ pub async fn route_json(board_json: &str, options_json: Option<String>) -> Resul
             .as_u64()
             .map(|v| v as u32)
             .unwrap_or(RouteOptions::default().via_cost),
+        ..Default::default()
     };
 
     #[cfg(feature = "gpu")]

@@ -148,6 +148,11 @@ impl GpuSolver {
         });
         let cost_buf = storage("cost", &grid.cost, wgpu::BufferUsages::empty());
         let owner_buf = storage("owner", &grid.owner, wgpu::BufferUsages::empty());
+        let via_pen_buf = storage(
+            "via_penalty",
+            &grid.via_penalty,
+            wgpu::BufferUsages::empty(),
+        );
         let dist_buf = storage("dist", &init, wgpu::BufferUsages::COPY_SRC);
         let flag_buf = storage(
             "changed",
@@ -188,6 +193,10 @@ impl GpuSolver {
                 wgpu::BindGroupEntry {
                     binding: 4,
                     resource: flag_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: via_pen_buf.as_entire_binding(),
                 },
             ],
         });

@@ -22,6 +22,11 @@ struct Params {
 @group(0) @binding(2) var<storage, read> owner: array<u32>;
 @group(0) @binding(3) var<storage, read_write> dist: array<atomic<u32>>;
 @group(0) @binding(4) var<storage, read_write> changed: atomic<u32>;
+@group(0) @binding(5) var<storage, read> via_penalty: array<u32>;
+
+fn sat_add(a: u32, b: u32) -> u32 {
+    return select(a + b, INF, a > INF - b);
+}
 
 fn relax(best: u32, n: u32, step: u32) -> u32 {
     let dn = atomicLoad(&dist[n]);
@@ -54,7 +59,8 @@ fn relax_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (x + 1u < p.nx) { best = relax(best, i + 1u, c); }
     if (y > 0u)        { best = relax(best, i - p.nx, c); }
     if (y + 1u < p.ny) { best = relax(best, i + p.nx, c); }
-    let vc = select(c + p.via_cost, INF, c > INF - p.via_cost);
+    // Saturating, exactly like sigil_router::solver::step_cost.
+    let vc = sat_add(sat_add(c, p.via_cost), via_penalty[i]);
     if (vc != INF) {
         if (l > 0u)        { best = relax(best, i - plane, vc); }
         if (l + 1u < p.nl) { best = relax(best, i + plane, vc); }

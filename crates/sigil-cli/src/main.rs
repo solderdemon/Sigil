@@ -32,6 +32,9 @@ enum Cmd {
         /// Layer-change cost in grid cells.
         #[arg(long, default_value_t = 10)]
         via_cost: u32,
+        /// PathFinder iteration budget.
+        #[arg(long, default_value_t = 40)]
+        max_iterations: u32,
     },
     /// Print a summary of a board file.
     Info {
@@ -67,22 +70,27 @@ fn main() -> Result<()> {
             backend,
             pitch_mm,
             via_cost,
+            max_iterations,
         } => {
             let mut board = load(&input)?;
             let options = RouteOptions {
                 pitch: pitch_mm.map(mm),
                 via_cost,
+                max_iterations,
+                ..Default::default()
             };
             let t = Instant::now();
             let res = pollster::block_on(route(&board, backend, options))?;
             let length = sigil_core::board::tracks_length(&res.tracks);
             eprintln!(
-                "routed {}/{} nets, {} tracks, {} vias, {:.1} mm, {} expansions in {:.2?}",
+                "routed {}/{} nets ({} in conflict), {} tracks, {} vias, {:.1} mm, {} iterations, {} expansions in {:.2?}",
                 res.routed.len(),
                 res.routed.len() + res.failed.len(),
+                res.conflicts,
                 res.tracks.len(),
                 res.vias.len(),
                 sigil_core::to_mm(length),
+                res.iterations,
                 res.expansions,
                 t.elapsed()
             );

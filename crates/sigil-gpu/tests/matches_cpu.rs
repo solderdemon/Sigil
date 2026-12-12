@@ -3,7 +3,10 @@
 
 use sigil_core::{LayerId, Point, Rect, mm};
 use sigil_gpu::GpuSolver;
-use sigil_router::{CpuSolver, RoutingGrid, WaveRequest, WavefrontSolver};
+use sigil_router::{
+    CpuSolver, RoutingGrid, WaveRequest, WavefrontSolver,
+    solver::{neighbours, step_cost},
+};
 
 #[test]
 fn gpu_distance_field_equals_cpu() {
@@ -28,13 +31,54 @@ fn gpu_distance_field_equals_cpu() {
             grid.cost[i] = 3;
         }
     }
+    for i in (0..grid.len()).step_by(5) {
+        grid.via_penalty[i] = 25;
+    }
+    // Saturation path: a huge penalty must behave like "no via here" on both sides.
+    for i in (0..grid.len()).step_by(11) {
+        grid.via_penalty[i] = u32::MAX - 2;
+    }
     let req = WaveRequest {
         net: 0,
         sources: vec![grid.cell_of(Point::new(mm(1.0), mm(1.0)), LayerId(0))],
         via_cost: 10,
+        targets: vec![],
     };
 
     let cpu = CpuSolver.solve_sync(&grid, &req);
     let got = pollster::block_on(gpu.solve(&grid, &req)).unwrap();
-    assert_eq!(got, cpu, "GPU and CPU distance fields differ");
+    let diffs: Vec<usize> = (0..grid.len())
+        .filter(|&i| got.dist[i] != cpu.dist[i])
+        .collect();
+    if let Some(&i) = diffs.first() {
+        // Which side is wrong? A correct field satisfies the Bellman equation everywhere.
+        for (name, f) in [("gpu", &got), ("cpu", &cpu)] {
+            let bad: Vec<_> = (0..grid.len() as u32)
+                .filter(|&c| grid.passable(c, 0) && f.dist[c as usize] != 0)
+                .filter(|&c| {
+                    let best = neighbours(&grid, c)
+                        .filter(|&(n, _)| f.dist[n as usize] != u32::MAX)
+                        .filter_map(|(n, via)| {
+                            step_cost(&grid, &req, c, via)
+                                .map(|s| f.dist[n as usize].saturating_add(s))
+                        })
+                        .min()
+                        .unwrap_or(u32::MAX);
+                    best != f.dist[c as usize]
+                })
+                .take(3)
+                .map(|c| (grid.coords(c), f.dist[c as usize]))
+                .collect();
+            eprintln!("{name}: Bellman-inconsistent cells {bad:?}");
+        }
+        let (x, y, l) = grid.coords(i as u32);
+        panic!(
+            "{} cells differ; first at {i} ({x},{y},L{l}): gpu {} cpu {} cost {} via_penalty {}",
+            diffs.len(),
+            got.dist[i],
+            cpu.dist[i],
+            grid.cost[i],
+            grid.via_penalty[i]
+        );
+    }
 }

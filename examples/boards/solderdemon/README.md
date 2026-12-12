@@ -30,6 +30,13 @@ against (via count, total length, DRC).
 | Date | Version | z80 nets | vias | length | CPU | GPU | Note |
 |---|---|---|---|---|---|---|---|
 | 2026-12-12 | 0.1 greedy | 68/95 | 157 | 5 033 mm | 2.4 s | 8.4 s | no rip-up, full-grid GPU sweeps |
+| 2026-12-12 | 0.1 PathFinder | **95/95** | 367 | 9 922 mm | **31.8 s** | 183.8 s | 21 iterations, 3 881 expansions; identical CPU/GPU output |
+
+m68k-030-cpu (4 layers), PathFinder, CPU: **139/139 nets**, 478 vias, 26 567 mm, 16 iterations,
+341 s. No Freerouting baseline yet for this board.
+
+"0 conflicts" is clearance-clean on Sigil's grid model, **not yet verified by a real DRC**
+(KiCad or our own) — see ROADMAP.
 
 ```bash
 cargo run --release -p sigil-cli -- route examples/boards/solderdemon/z80.dsn -b cpu

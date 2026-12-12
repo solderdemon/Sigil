@@ -38,7 +38,8 @@ Order matters: each step unblocks the next.
      SolderDemon `route_card.py` / routing-swarm flow — KiCad imports the SES as-is.
 2. **Measurement**
    - [ ] `sigil bench <dsn>`: wall time per stage, unconnected, vias, length, DRC count; JSON output
-   - [ ] Built-in DRC (clearance track/pad/via, per-rule) so we count violations ourselves
+   - [ ] **Built-in geometric DRC** (track/pad/via clearance on real shapes) — "0 conflicts"
+         today means clean *on the grid model*; we need an independent check before trusting it
    - [ ] Compare against `z80.freerouting-swarm.json`; criterion micro-benches for the solver
 3. **Model correctness for real boards** (z80 must be *routable*, not just parseable)
    - [x] Polygon outline rasterisation (edge margin is approximate); pads with rotation; THT pads on all layers
@@ -49,13 +50,17 @@ Order matters: each step unblocks the next.
    - [ ] SMD-SMD clearance
    - [ ] 8-neighbour moves (45°) + bend penalty; per-layer preferred direction (H on F.Cu, V on B.Cu)
 4. **Negotiated congestion (PathFinder)** — the algorithm that gets dense boards to 0 unrouted
-   - [ ] Present-sharing + history costs, iterate until no overused cells
-   - [ ] Rip-up & reroute only the nets touching congestion
+   - [x] Present-sharing + history costs, iterate until no conflicts (track + via footprints)
+   - [x] Rip-up & reroute only the nets in conflict (both sides blamed)
+   - [x] Exact centre-distance clearance on the grid (square/area tests made z80 infeasible)
+   - [ ] Quality: via count is ~2× Freerouting — tune via cost, add bend cost, 45° moves
+   - [ ] Post-pass: merge collinear segments across cells, remove staircases
    - [ ] Every iteration reroutes many nets → this is where the GPU pays off
 5. **GPU fast path** (`sigil-gpu`)
    - [ ] Persistent device buffers; upload only changed cost/owner ranges
    - [ ] Per-connection bounding-box windows (expand a sub-grid, not the whole board)
-   - [ ] Goal-directed expansion (A* potential) + early exit when targets settle
+   - [ ] Goal-directed expansion (A* potential); CPU already exits early at the nearest target
+         (`WaveRequest::targets`), GPU still computes the whole field
    - [ ] Frontier/worklist or delta-stepping instead of full-grid Bellman-Ford sweeps
    - [ ] **Batch many connections per dispatch** (disjoint windows → one dispatch): the main multiplier
    - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
@@ -106,3 +111,9 @@ Order matters: each step unblocks the next.
   z80: 68/95 nets, 157 vias, 5 033 mm — CPU 2.4 s, GPU 8.4 s. m68k-030-cpu (4 layers):
   124/139 nets, 698 vias — CPU 42 s. Failures are mostly big late nets (/GND, /+5V, buses)
   → PathFinder is the next real lever; GPU is still slower than CPU (full-grid sweeps).
+- 2026-12-12 — PathFinder (negotiated congestion) works. z80: 95/95 nets, 0 grid conflicts,
+  367 vias, 9 922 mm, CPU 31.8 s (Freerouting: 210.8 s, 194 vias, 9 220 mm). GPU same result
+  in 183.8 s. m68k-030-cpu 4-layer: 139/139, 478 vias, CPU 341 s. Two bugs found on the way:
+  (1) area-based footprints over-reserved space → z80 infeasible; fixed with exact centre
+  distances; (2) CPU step_cost ignored `via_penalty` — caught by the GPU parity test.
+  Next: real DRC to validate, then speed (windows + A* + GPU batching), then via count.

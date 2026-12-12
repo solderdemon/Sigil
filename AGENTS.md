@@ -33,7 +33,8 @@ sigil-router  ←  sigil-gpu
    the edges (UI, file formats, CLI flags in mm). Never store mm as f64 in the model.
 2. **CPU is the reference.** Every GPU solver must produce *exactly* the distance field of
    `CpuSolver` (`crates/sigil-gpu/tests/matches_cpu.rs`). Change the cost model in
-   `sigil_router::solver::step_cost` and the WGSL shader **together**.
+   `sigil_router::solver::step_cost` and the WGSL shader **together** (grid arrays:
+   `cost`, `owner`, `via_penalty`). The parity test has already caught a CPU-side bug once.
 3. **Solver API is async** (`WavefrontSolver::solve`) because WebGPU cannot block.
    Native code uses `pollster::block_on`. Do not add blocking calls to `sigil-gpu`.
 4. **Everything must stay wasm-compatible** except `sigil-cli` and `apps/desktop`:
@@ -43,6 +44,8 @@ sigil-router  ←  sigil-gpu
    CHANGELOG.md and bump the version.
 6. Errors: `thiserror` in libraries, `anyhow` only in binaries.
 7. Logging: `tracing`, never `println!` in libraries.
+8. **Benchmark on the real boards** in `examples/boards/solderdemon/` after any router
+   change and add a row to the progress table in its README.
 
 ## Verify before you say "done"
 

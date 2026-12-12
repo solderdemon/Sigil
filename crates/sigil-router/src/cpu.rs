@@ -20,9 +20,24 @@ impl CpuSolver {
                 heap.push(Reverse((0u32, s)));
             }
         }
+        let mut is_target = vec![
+            false;
+            if req.targets.is_empty() {
+                0
+            } else {
+                grid.len()
+            }
+        ];
+        for &t in &req.targets {
+            is_target[t as usize] = true;
+        }
         while let Some(Reverse((d, i))) = heap.pop() {
             if d > dist[i as usize] {
                 continue;
+            }
+            // Popped in (dist, index) order, so this is the nearest target: done.
+            if !is_target.is_empty() && is_target[i as usize] {
+                break;
             }
             for (n, via) in neighbours(grid, i) {
                 let Some(c) = step_cost(grid, req, n, via) else {

@@ -25,6 +25,9 @@ pub struct RoutingGrid {
     pub origin: Point,
     pub cost: Vec<u32>,
     pub owner: Vec<u32>,
+    /// Extra cost of placing a via *into* this cell (on top of `cost` + `via_cost`).
+    /// The router uses it for congestion of via keep-outs, which are larger than track ones.
+    pub via_penalty: Vec<u32>,
 }
 
 impl RoutingGrid {
@@ -57,6 +60,7 @@ impl RoutingGrid {
             origin: area.min,
             cost: vec![1; cells],
             owner: vec![NO_OWNER; cells],
+            via_penalty: vec![0; cells],
         })
     }
 
@@ -72,21 +76,36 @@ impl RoutingGrid {
                 board.rules.clearance + board.rules.track_width / 2,
             );
         }
+        // Pad copper (centre inside the pad) + the pad's own centre cell, so tiny pads
+        // still have a terminal. Pads win over neighbours' clearance rings.
         for pad in &board.pads {
             let r = pad.shape.bbox(pad.at);
             for &layer in &pad.layers {
-                match pad.net {
-                    Some(net) => g.claim_rect_force(r, layer, net),
-                    None => g.block_rect(r, layer),
+                let l = layer.0 as u32;
+                let cells: Vec<CellIdx> = g
+                    .cells_centered_in(r, l)
+                    .chain(std::iter::once(g.cell_of(pad.at, layer)))
+                    .collect();
+                for c in cells {
+                    match pad.net {
+                        Some(net) => g.owner[c as usize] = net.0,
+                        None => g.cost[c as usize] = BLOCKED,
+                    }
                 }
             }
         }
+        // Clearance ring: a centre line closer than clearance + half width to the pad edge.
         for pad in &board.pads {
             let Some(net) = pad.net else { continue };
             let keepout = board.clearance_of(net) + board.rules.track_width / 2;
             let r = pad.shape.bbox(pad.at).inflate(keepout);
             for &layer in &pad.layers {
-                g.claim_rect(r, layer, net);
+                let cells: Vec<CellIdx> = g.cells_centered_in(r, layer.0 as u32).collect();
+                for c in cells {
+                    if g.owner[c as usize] == NO_OWNER {
+                        g.owner[c as usize] = net.0;
+                    }
+                }
             }
         }
         Ok(g)
@@ -159,7 +178,7 @@ impl RoutingGrid {
         self.cost[i] != BLOCKED && (self.owner[i] == NO_OWNER || self.owner[i] == net)
     }
 
-    fn cell_range(&self, r: Rect) -> Option<(u32, u32, u32, u32)> {
+    pub fn cell_range(&self, r: Rect) -> Option<(u32, u32, u32, u32)> {
         let to_x = |v: Nm| ((v - self.origin.x) / self.pitch).clamp(0, self.nx as i64 - 1) as u32;
         let to_y = |v: Nm| ((v - self.origin.y) / self.pitch).clamp(0, self.ny as i64 - 1) as u32;
         let (x0, x1) = (to_x(r.min.x), to_x(r.max.x));
@@ -176,6 +195,40 @@ impl RoutingGrid {
                 }
             }
         }
+    }
+
+    /// Cells of `layer` whose **centre** is strictly closer than `dist` to `p` (Euclidean).
+    /// This is the exact clearance test on the grid: a centre line at distance ≥ `dist` is legal.
+    pub fn cells_within(
+        &self,
+        p: Point,
+        dist: Nm,
+        layer: u32,
+    ) -> impl Iterator<Item = CellIdx> + '_ {
+        let r = Rect::from_center(p, 2 * dist, 2 * dist);
+        let d2 = (dist as i128) * (dist as i128);
+        self.cells_in_rect(r, layer).filter(move |&c| {
+            let (q, _) = self.center_of(c);
+            let (dx, dy) = ((q.x - p.x) as i128, (q.y - p.y) as i128);
+            dx * dx + dy * dy < d2
+        })
+    }
+
+    /// Cells of `layer` whose centre lies strictly inside `r`.
+    pub fn cells_centered_in(&self, r: Rect, layer: u32) -> impl Iterator<Item = CellIdx> + '_ {
+        self.cells_in_rect(r, layer).filter(move |&c| {
+            let (q, _) = self.center_of(c);
+            q.x > r.min.x && q.x < r.max.x && q.y > r.min.y && q.y < r.max.y
+        })
+    }
+
+    /// Indices of the cells of `layer` whose area intersects `r`.
+    pub fn cells_in_rect(&self, r: Rect, layer: u32) -> impl Iterator<Item = CellIdx> + '_ {
+        self.cell_range(r)
+            .into_iter()
+            .flat_map(move |(x0, y0, x1, y1)| {
+                (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| self.idx(x, y, layer)))
+            })
     }
 
     /// Give all cells in `r` to `net`, overriding other owners (pad copper itself).

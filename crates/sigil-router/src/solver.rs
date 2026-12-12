@@ -16,6 +16,10 @@ pub struct WaveRequest {
     pub sources: Vec<CellIdx>,
     /// Extra cost of moving between adjacent layers.
     pub via_cost: u32,
+    /// Optional goal cells. A solver *may* stop once the nearest one (by `(dist, index)`)
+    /// is final; distances of cells farther than it are then unspecified (≥ true value).
+    /// Empty = compute the full field.
+    pub targets: Vec<CellIdx>,
 }
 
 /// Distance from the nearest source to every cell ([`INF`] = unreachable).
@@ -25,7 +29,8 @@ pub struct DistanceField {
 }
 
 /// Cost model shared by all solvers (CPU and GPU *must* agree):
-/// stepping into cell `c` costs `grid.cost[c]`, plus `via_cost` when the layer changes.
+/// stepping into cell `c` costs `grid.cost[c]`; a layer change additionally costs
+/// `via_cost + grid.via_penalty[c]` (all saturating).
 /// Neighbourhood: 4 in-plane + up/down layer.
 pub trait WavefrontSolver {
     fn name(&self) -> &str;
@@ -77,6 +82,7 @@ pub fn step_cost(grid: &RoutingGrid, req: &WaveRequest, to: CellIdx, via: bool) 
     let c = grid.cost[to as usize];
     Some(if via {
         c.saturating_add(req.via_cost)
+            .saturating_add(grid.via_penalty[to as usize])
     } else {
         c
     })
