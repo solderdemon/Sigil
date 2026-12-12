@@ -44,9 +44,15 @@ this board.
 "DRC" is Sigil's built-in check on the real copper shapes (`sigil drc`), validated on
 Freerouting's z80 result (0 / 0, as in KiCad). An import into KiCad is still a manual check.
 
+`bench --reference` also prints a `quality` block: via, length and bend ratios to the
+reference and a `score` (mean of the via and length ratios; 1.0 = as good as Freerouting,
+none if DRC is not clean). `--strict` exits 1 if DRC is not clean or a ratio is over its
+limit (`--max-vias-ratio`, `--max-length-ratio`, default 1.1 — the target below).
+On 2026-12-12 z80 scores **1.062** (vias 1.046, length 1.077, bends 1.072): passes.
+
 ```bash
 cargo run --release -p sigil-cli -- bench examples/boards/solderdemon/z80.dsn -b cpu \
-  --reference examples/boards/solderdemon/z80.freerouting.ses
+  --reference examples/boards/solderdemon/z80.freerouting.ses --strict
 cargo run --release -p sigil-cli -- route examples/boards/solderdemon/z80.dsn -b cpu
 cargo run --release -p sigil-cli -- info examples/boards/solderdemon/z80.dsn --ses examples/boards/solderdemon/z80.freerouting.ses
 ```

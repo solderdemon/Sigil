@@ -8,7 +8,9 @@ use serde_json::{Value, json};
 use sigil_core::{
     Board,
     drc::{self, DrcReport, ItemKind},
-    mm, to_mm,
+    mm,
+    quality::{self, Thresholds},
+    to_mm,
 };
 use sigil_io::Format;
 use sigil_router::{CpuSolver, RouteOptions, RouteResult, Router};
@@ -89,6 +91,15 @@ enum Cmd {
         /// Reference session (e.g. Freerouting's) measured with the same metrics and DRC.
         #[arg(long)]
         reference: Option<PathBuf>,
+        /// Quality gate: max `vias / reference vias` (needs --reference).
+        #[arg(long, default_value_t = Thresholds::default().max_vias_ratio)]
+        max_vias_ratio: f64,
+        /// Quality gate: max `length / reference length` (needs --reference).
+        #[arg(long, default_value_t = Thresholds::default().max_length_ratio)]
+        max_length_ratio: f64,
+        /// Exit with status 1 if the result is not DRC-clean or fails the quality gate.
+        #[arg(long)]
+        strict: bool,
     },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
@@ -250,6 +261,9 @@ fn main() -> Result<()> {
             cleanup_passes,
             cleanup_via_cost,
             reference,
+            max_vias_ratio,
+            max_length_ratio,
+            strict,
         } => {
             let total = Instant::now();
             let t = Instant::now();
@@ -290,16 +304,38 @@ fn main() -> Result<()> {
                 },
                 "result": metrics(&board, &report),
             });
+            let result = quality::measure(&board, &report);
+            let mut failures = Vec::new();
             if let Some(r) = reference {
                 let mut b = pristine;
                 apply_ses(&mut b, &r)?;
-                let report = drc::check(&b);
+                let ref_report = drc::check(&b);
+                let limits = Thresholds {
+                    max_vias_ratio,
+                    max_length_ratio,
+                };
+                let cmp = quality::compare(&result, &quality::measure(&b, &ref_report), limits);
+                failures.clone_from(&cmp.failures);
                 out["reference"] = json!({
                     "ses": r.display().to_string(),
-                    "result": metrics(&b, &report),
+                    "result": metrics(&b, &ref_report),
                 });
+                out["quality"] = json!({
+                    "score": cmp.score.map(round3),
+                    "vias_ratio": cmp.vias_ratio.map(round3),
+                    "length_ratio": cmp.length_ratio.map(round3),
+                    "bends_ratio": cmp.bends_ratio.map(round3),
+                    "limits": limits,
+                    "pass": cmp.pass,
+                    "failures": cmp.failures,
+                });
+            } else if !result.is_clean() {
+                failures.push(drc_summary(&report));
             }
             println!("{}", serde_json::to_string_pretty(&out)?);
+            if strict && !failures.is_empty() {
+                bail!("quality gate failed: {}", failures.join("; "));
+            }
         }
         Cmd::GpuInfo => gpu_info()?,
     }
@@ -343,6 +379,10 @@ fn kind_name(k: ItemKind) -> &'static str {
     }
 }
 
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
 /// Quality metrics of the copper on `board`, comparable between routers.
 fn metrics(board: &Board, r: &DrcReport) -> Value {
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
@@ -351,14 +391,18 @@ fn metrics(board: &Board, r: &DrcReport) -> Value {
             .entry(format!("{}-{}", kind_name(v.kinds.0), kind_name(v.kinds.1)))
             .or_default() += 1;
     }
+    let m = quality::measure(board, r);
     json!({
-        "tracks": board.tracks.len(),
-        "vias": board.vias.len(),
-        "length_mm": (to_mm(board.track_length()) * 10.0).round() / 10.0,
-        "unconnected": r.unconnected,
-        "incomplete_nets": r.incomplete_nets.len(),
-        "drc_violations": r.violations.len(),
-        "drc_shorts": r.shorts(),
+        "tracks": m.tracks,
+        "vias": m.vias,
+        "length_mm": (to_mm(m.length) * 10.0).round() / 10.0,
+        "diagonal_length_mm": (to_mm(m.diagonal_length) * 10.0).round() / 10.0,
+        "bends": m.bends,
+        "splits": m.splits,
+        "unconnected": m.unconnected,
+        "incomplete_nets": m.incomplete_nets,
+        "drc_violations": m.drc_violations,
+        "drc_shorts": m.drc_shorts,
         "drc_by_kind": by_kind,
     })
 }

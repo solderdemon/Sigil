@@ -8,6 +8,7 @@
 pub mod board;
 pub mod drc;
 pub mod geom;
+pub mod quality;
 pub mod rules;
 pub mod units;
 

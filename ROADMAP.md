@@ -70,6 +70,8 @@ Order matters: each step unblocks the next.
          fixed copper, keep if conflict-free with fewer vias) + retuned defaults
    - [ ] Quality: bend cost, 45° moves; clean-up that may also move neighbours
    - [ ] Post-pass: merge collinear segments across cells, remove staircases
+   - [x] Quality metrics + gate: `sigil_core::quality`, `sigil bench --reference … --strict`
+         (bends, splits, diagonal length, ratios and a score against Freerouting)
    - [ ] Every iteration reroutes many nets → this is where the GPU pays off
 5. **GPU fast path** (`sigil-gpu`)
    - [ ] Persistent device buffers; upload only changed cost/owner ranges
@@ -165,3 +167,8 @@ Order matters: each step unblocks the next.
   length, 31.6 s (higher via cost makes A* explore more: 13.8 s → 31.6 s).
   Demo board: 16 → 26 vias (4 layers alternating H/V on a toy board).
   Next: KiCad import check, then 45° moves / bend cost, GPU A*.
+- 2026-12-12 — Quality metrics (`sigil_core::quality`) and a gate in `sigil bench`
+  (`--strict`, `--max-vias-ratio`, `--max-length-ratio`, default 1.1). z80 vs Freerouting:
+  vias 1.046, length 1.077, bends 1.072 (2 299 vs 2 144), score 1.062, pass. Freerouting has
+  2 738 mm of diagonal track (30%), Sigil 0 — the 45° work is where length will come from.
+  Not yet exposed in the WASM API.

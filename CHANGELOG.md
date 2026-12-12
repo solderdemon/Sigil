@@ -5,6 +5,11 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Quality metrics (`sigil_core::quality`): `measure` (vias, length, diagonal length, bends,
+  mergeable splits, DRC), `compare` against a reference (via/length/bend ratios, `score` =
+  mean of via and length ratios, only for clean results) with `Thresholds`. `sigil bench`
+  prints a `quality` block with `--reference`, gates with `--max-vias-ratio` /
+  `--max-length-ratio` (default 1.1) and exits 1 on failure with `--strict`.
 - Geometric DRC + connectivity (`sigil_core::drc::check`): clearance on real shapes,
   unconnected connections. CLI `sigil drc <board> [--ses]`, `sigil bench <dsn>
   [--reference <ses>]` (JSON metrics), `sigil route` prints a DRC summary.
