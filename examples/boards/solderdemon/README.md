@@ -39,6 +39,7 @@ against (via count, total length, DRC).
 | 2026-12-12 | 0.1 connection windows | **95/95** | **0 / 0** | 221 | 10 140 mm | 6.5 s | 149.6 s | `--window-margin 20 --connection-window --window-max-margin 100 --batch 32 --batch-overlap`: 94 batches, mean PathFinder window 19 % of the grid; CPU and GPU identical |
 | 2026-12-13 | 0.1 GPU sweeps | **95/95** | **0 / 0** | **203** | 9 934 mm | 6.1 s | **80.8 s** | default options; GPU routes in lockstep batches with the WGSL sweep kernel (was 248.9 s); with the window/batch preset 39.7 s, 221 vias |
 | 2026-12-13 | 0.1 connections | **95/95** | **0 / 0** | 279 | 10 857 mm | 6.9 s | 34.7 s | preset + `--connections` (all 2-pin connections of a batch at once): 133 GPU calls instead of 1 556 (39 problems per call), 29 iterations; GPU now kernel-bound; default unchanged (203 vias); m68k 219 vias vs 212 |
+| 2026-12-13 | 0.1 scans + dirty lines | **95/95** | **0 / 0** | **203** | 9 934 mm | 6.1 s | **38.0 s** | default options; sweep kernel: min-plus scans per line + only dirty lines relaxed; preset 21.3 s (221 vias), preset + `--connections` 20.6 s (279); identical CPU/GPU; m68k preset + connections GPU 117.6 s (was 180.7 s) |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

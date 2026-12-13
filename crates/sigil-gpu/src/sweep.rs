@@ -11,7 +11,7 @@ use wgpu::util::DeviceExt;
 
 use crate::solver::GpuError;
 
-/// Must match `WG` in `sweep.wgsl`.
+/// Must match `WG` in `sweep.wgsl` (the via pass; rows and columns use a workgroup per line).
 const WORKGROUP: u32 = 64;
 /// Rounds (3 dispatches each) in the first submit — searches on the reference boards
 /// need ~20 on average — and in each later one, before the host reads `changed`.
@@ -117,19 +117,36 @@ impl SweepKernel {
         };
         let (ch, cv, cz) = (concat(|p| &p.ch), concat(|p| &p.cv), concat(|p| &p.cz));
         let mut dist = vec![INF; n];
+        // Lines through a source start dirty (see `sweep.wgsl`).
+        let (mut row_dirty, mut col_dirty, mut xy_dirty) = (
+            vec![0u32; rows as usize],
+            vec![0u32; cols as usize],
+            vec![0u32; xys as usize],
+        );
         for (p, m) in problems.iter().zip(&metas) {
             for &s in &p.sources {
                 dist[(m.off + s) as usize] = 0;
+                let (l, r) = (s / (p.w * p.h), s % (p.w * p.h));
+                let (y, x) = (r / p.w, r % p.w);
+                row_dirty[(m.rows_start + l * p.h + y) as usize] = 1;
+                col_dirty[(m.cols_start + l * p.w + x) as usize] = 1;
+                xy_dirty[(m.xys_start + r) as usize] = 1;
             }
         }
 
         let max_dim = dev.limits().max_compute_workgroups_per_dimension;
-        let fold = |items: u32| {
-            let groups = items.div_ceil(WORKGROUP).max(1);
+        // `(groups x, groups y, stride)`: `per` work items per workgroup; the stride is in
+        // workgroups when a workgroup is one item (a line), else in invocations.
+        let fold = |items: u32, per: u32| {
+            let groups = items.div_ceil(per).max(1);
             let wx = groups.min(max_dim);
-            (wx, groups.div_ceil(wx), wx * WORKGROUP)
+            (
+                wx,
+                groups.div_ceil(wx),
+                if per == 1 { wx } else { wx * per },
+            )
         };
-        let (gr, gc, gv) = (fold(rows), fold(cols), fold(xys));
+        let (gr, gc, gv) = (fold(rows, 1), fold(cols, 1), fold(xys, WORKGROUP));
         let params = Params {
             n_problems: problems.len() as u32,
             total_rows: rows,
@@ -163,6 +180,9 @@ impl SweepKernel {
             bytemuck::cast_slice(&dist),
             wgpu::BufferUsages::COPY_SRC,
         );
+        let row_dirty_buf = storage("sweep row dirty", bytemuck::cast_slice(&row_dirty), none);
+        let col_dirty_buf = storage("sweep col dirty", bytemuck::cast_slice(&col_dirty), none);
+        let xy_dirty_buf = storage("sweep xy dirty", bytemuck::cast_slice(&xy_dirty), none);
         let flag_buf = storage(
             "sweep changed",
             bytemuck::bytes_of(&0u32),
@@ -188,6 +208,9 @@ impl SweepKernel {
                 &cz_buf,
                 &dist_buf,
                 &flag_buf,
+                &row_dirty_buf,
+                &col_dirty_buf,
+                &xy_dirty_buf,
             ];
             let entries: Vec<wgpu::BindGroupEntry> = bufs
                 .iter()

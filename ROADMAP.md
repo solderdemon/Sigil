@@ -94,8 +94,11 @@ Order matters: each step unblocks the next.
            (connection-based routing, `--connections`): 2.4 → 39 problems per GPU call on z80
      - [ ] Connection routing keeps quality: Steiner sharing inside a net (z80 279 vias
            vs 221 with tree growth; m68k 219 vs 212)
-     - [ ] Row/column sweeps as parallel min-plus scans in workgroup memory (today one
-           thread walks a whole row); persistent buffers; backtrace on the GPU
+     - [x] Row/column sweeps as parallel min-plus scans in workgroup memory, and dirty
+           lines (only lines a cell of which another pass lowered are relaxed)
+     - [ ] Persistent device buffers, delta uploads, backtrace on the GPU — ~80 % of the
+           GPU time is now inside `solve_batch` creating buffers and moving fields
+     - [ ] Pick serial walk vs scan per line length (serial wins on short windows)
      - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
    - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
 6. **Usable from day one**
@@ -243,3 +246,16 @@ Order matters: each step unblocks the next.
   vias / 10 857 mm / 29 iterations vs 221 / 10 140 / 18; m68k 219 vs 212. Default
   unchanged. Next: parallel min-plus scans in the kernel (now worth it), batched via
   clean-up (~900 of 1 037 GPU calls with connections), Steiner sharing for connections.
+- 2026-12-13 — Sweep kernel: rows/columns are min-plus scans in workgroup memory (one
+  workgroup per line, operators x ↦ min(x + c, d), 256-cell tiles), and lines are relaxed
+  only when *dirty* (a cell lowered by another pass since their last relaxation; source
+  lines start dirty). Every round leaves exactly the field of the full sweep: parity test
+  (now with 600-cell lines) and identical routing on z80/m68k. GPU z80: default 80.8 s →
+  **38.0 s**, preset 40.1 → **21.3 s**, preset + connections 34.7 → **20.6 s** (PathFinder
+  only 13.6 → 10.0 s); m68k preset + connections 180.7 → 117.6 s. Learned: the old kernel
+  was memory-bound, not latency-bound (~11 G cell relaxations/s) — dirty lines are the
+  main gain; scans alone were mixed (faster on long lines, slower on short windows:
+  serial + dirty gives 8.6 s vs 10.0 s on connections, 55 s vs 38 s on the default).
+  8.2 of the 10 s are inside `solve_batch`, ~62 ms per call: per-call buffers and ~10 GB
+  of cost/field traffic through the host. Next: persistent buffers + delta uploads,
+  backtrace on the GPU, batched via clean-up. CPU A* is still 4.4–6.5 s.

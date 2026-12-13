@@ -93,6 +93,34 @@ fn batched_gpu_sweep_equals_cpu() {
     };
     problems.push(WindowProblem::extract(&maze, &req));
 
+    // Long lines (600 cells, more than one 256-cell scan tile) both ways, with walls and
+    // expensive stretches, and a window that cuts a tile boundary.
+    for (case, (w, h)) in [(60.0, 2.0), (2.0, 60.0), (60.0, 2.0)]
+        .into_iter()
+        .enumerate()
+    {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(w), mm(h)));
+        let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
+        for c in grid.cost.iter_mut() {
+            *c = match rnd() % 40 {
+                0 => u32::MAX,
+                1 => 1_000_000,
+                2..=5 => 20 + rnd() % 40,
+                _ => 10,
+            };
+        }
+        grid.dir_extra = vec![0, 5, 5, 0];
+        let req = WaveRequest {
+            net: 0,
+            sources: (0..3).map(|_| rnd() % grid.len() as u32).collect(),
+            via_cost: 50,
+            targets: vec![],
+            min_step: 0,
+            window: (case == 2).then_some((3, 0, 517, grid.ny - 1)),
+        };
+        problems.push(WindowProblem::extract(&grid, &req));
+    }
+
     let got = pollster::block_on(gpu.solve_batch(&problems)).unwrap();
     assert_eq!(got.len(), problems.len());
     for (i, (p, g)) in problems.iter().zip(&got).enumerate() {
@@ -104,7 +132,7 @@ fn batched_gpu_sweep_equals_cpu() {
             p.w, p.h, p.nl
         );
     }
-    let maze_rounds = problems.last().unwrap().solve_sweep().1;
+    let maze_rounds = problems[problems.len() - 4].solve_sweep().1;
     assert!(
         maze_rounds > 16,
         "the maze should need several submits ({maze_rounds})"

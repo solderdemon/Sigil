@@ -217,3 +217,28 @@ Reading:
   can become the GPU default: let a connection reuse its own net's copper (e.g. the net's
   previous route as cheap cells, or a second round from the partial tree).
 
+### Follow-up: scans and dirty lines (2026-12-13)
+- Rows and columns are min-plus scans (GAMER): one workgroup of 64 threads per line, 4
+  cells per thread, 256-cell tiles carried left to right; a cell is the operator
+  `x ↦ min(x + c, d)`, which composes associatively under saturating addition. A scan
+  equals the serial walk exactly, so rounds and fields are unchanged.
+- Dirty lines: a line is relaxed only if one of its cells was lowered by another pass
+  since its own last relaxation (lines through a source start dirty). A relaxed line is
+  closed along itself, so the skipped work was a no-op: same field after every round.
+- The old kernel was memory-bound, not latency-bound (~11 G cell relaxations/s on an M5):
+  every round swept every line of every problem until the slowest problem converged.
+
+| z80, GPU | before | scans | scans + dirty | serial + dirty |
+|---|---|---|---|---|
+| default (whole grid) | 80.8 s | 66.3 s | **38.0 s** | 55.0 s |
+| preset | 40.1 s | 34.3 s | **21.3 s** | — |
+| preset, PathFinder only | 14.9 s | 13.5 s | **8.6 s** | 9.9 s |
+| preset + connections | 34.7 s | 36.0 s | **20.6 s** | — |
+| preset + connections, PathFinder only | 13.6 s | 19.1 s | 10.0 s | **8.6 s** |
+
+m68k, preset + connections: 180.7 s → 117.6 s. Routing identical everywhere (CPU = GPU).
+Scans pay off on long lines and lose a little on short windows; a per-line choice is a
+TODO. Of the 10 s of connection PathFinder, 8.2 s are inside `solve_batch` (~62 ms per
+call): buffers created per call, three cost arrays uploaded and the whole field read back
+— ~10 GB through the host on z80. Next: persistent device buffers with delta uploads and
+a backtrace on the GPU (read back paths, not fields); batching the via clean-up.
