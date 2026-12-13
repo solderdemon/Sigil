@@ -60,7 +60,7 @@ impl SweepSolver {
         for (i, &v) in local.iter().enumerate() {
             dist[p.global(i as u32) as usize] = v;
         }
-        DistanceField { dist }
+        DistanceField::new(dist)
     }
 
     fn solve_problem(&mut self, p: &WindowProblem) -> Vec<u32> {
@@ -92,6 +92,9 @@ impl WavefrontSolver for SweepSolver {
         &mut self,
         problems: &[WindowProblem],
     ) -> Result<Vec<Vec<u32>>, RouteError> {
+        if problems.iter().any(|p| p.bend_cost > 0) {
+            return Err(no_bends());
+        }
         Ok(problems.iter().map(|p| self.solve_problem(p)).collect())
     }
 
@@ -100,8 +103,21 @@ impl WavefrontSolver for SweepSolver {
         grid: &RoutingGrid,
         req: &WaveRequest,
     ) -> Result<DistanceField, RouteError> {
+        if grid.bend_cost > 0 {
+            return Err(no_bends());
+        }
         Ok(self.solve_sync(grid, req))
     }
+}
+
+/// The error of a solver without direction states asked for a bend cost (ADR-0004).
+// TODO(phase 1): bends in the sweep solvers (direction states per cell, or a post-pass).
+pub fn no_bends() -> RouteError {
+    RouteError::Backend(
+        "bend cost (--bend-cost) needs the CPU A* backend (-b cpu); sweep and GPU solvers \
+         have no direction states yet"
+            .into(),
+    )
 }
 
 #[cfg(test)]

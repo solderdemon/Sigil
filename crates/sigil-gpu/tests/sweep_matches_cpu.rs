@@ -174,3 +174,27 @@ fn gpu_refuses_diagonal_steps() {
     gpu.batched = false;
     assert!(pollster::block_on(gpu.solve(&grid, &req)).is_err());
 }
+
+/// No direction states in the WGSL kernels: a bend cost must be refused (ADR-0004).
+#[test]
+fn gpu_refuses_bend_cost() {
+    let Ok(mut gpu) = pollster::block_on(GpuSolver::new()) else {
+        eprintln!("no GPU adapter — skipping");
+        return;
+    };
+    let area = Rect::new(Point::new(0, 0), Point::new(mm(2.0), mm(2.0)));
+    let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
+    grid.bend_cost = 10;
+    let req = WaveRequest {
+        net: 0,
+        sources: vec![0],
+        via_cost: 10,
+        targets: vec![],
+        min_step: 0,
+        window: None,
+    };
+    let problem = WindowProblem::extract(&grid, &req);
+    assert!(pollster::block_on(gpu.solve_batch(&[problem])).is_err());
+    gpu.batched = false;
+    assert!(pollster::block_on(gpu.solve(&grid, &req)).is_err());
+}

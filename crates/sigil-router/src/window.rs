@@ -36,6 +36,9 @@ pub struct WindowProblem {
     /// 45° steps allowed, and their extra cost per layer (`RoutingGrid::diagonal`).
     pub diagonal: bool,
     pub diag_extra: Vec<u32>,
+    /// Bend cost (`RoutingGrid::bend_cost`). Window problems have no direction states:
+    /// batched solvers refuse a problem with a bend cost (ADR-0004).
+    pub bend_cost: u32,
     /// Local start cells (distance 0): the request's passable sources inside the window.
     pub sources: Vec<u32>,
 }
@@ -61,6 +64,7 @@ impl WindowProblem {
             via_cost: req.via_cost,
             diagonal: grid.diagonal,
             diag_extra: grid.diag_extra.clone(),
+            bend_cost: grid.bend_cost,
             sources: Vec::new(),
         };
         // Passability of `step_cost` (this runs for every problem of every batch, so it

@@ -63,8 +63,11 @@ Order matters: each step unblocks the next.
    - [x] Overlapping pad clearance rings of different nets are blocked (z80 U8, 0.22 mm gaps)
    - [x] 8-neighbour moves (45°), opt-in `--diagonal` ([ADR-0003](docs/adr/0003-45-degree-steps.md)):
          DRC-clean by construction (no corner cutting, widened footprints), CPU only
-   - [ ] Bend penalty / bend-aware search — without it 45° adds vias and staircases
-         (z80 cost 1.0: −6 % length but 216 vias vs 203); then make 45° the default
+   - [x] Bend cost, opt-in `--bend-cost` ([ADR-0004](docs/adr/0004-bend-cost.md)):
+         A* on (cell, direction) states, CPU only. Bends −30…−50 %, vias noisy, ~2× time
+   - [ ] Make 45° the default — the 9-state bend search with 45° is ~60 s on z80 and no
+         better; try a geometric post-pass (chamfer corners, straighten staircases)
+   - [ ] Bend cost in the sweep/GPU solvers (direction states in `WindowProblem` + WGSL)
    - [ ] 45° steps on the GPU (`wavefront.wgsl`; two diagonal passes in `sweep.wgsl`)
 4. **Negotiated congestion (PathFinder)** — the algorithm that gets dense boards to 0 unrouted
    - [x] Present-sharing + history costs, iterate until no conflicts (track + via footprints)
@@ -72,7 +75,10 @@ Order matters: each step unblocks the next.
    - [x] Exact centre-distance clearance on the grid (square/area tests made z80 infeasible)
    - [x] Via clean-up passes after convergence (reroute each net with expensive vias against
          fixed copper, keep if conflict-free with fewer vias) + retuned defaults
-   - [ ] Quality: bend cost; clean-up that may also move neighbours
+   - [x] Quality: bend cost (opt-in, ADR-0004)
+   - [ ] Quality: clean-up that may also move neighbours
+   - [ ] Via counts swing ±15 % with any change of tie-breaking (z80 177…233 at bend
+         costs 0.8–1.2): several orders/seeds per run and keep the best, or damp it
    - [ ] Post-pass: merge collinear segments across cells, remove staircases
    - [x] Quality metrics + gate: `sigil_core::quality`, `sigil bench --reference … --strict`
          (bends, splits, diagonal length, ratios and a score against Freerouting)
@@ -307,3 +313,15 @@ Order matters: each step unblocks the next.
   diagonals — the diagonal side's own widened footprints already cover it; and without a
   bend cost equal-cost paths become staircases. Default unchanged. Next: bend-aware
   search, then 45° by default and on the GPU.
+- 2026-12-13 — Bend cost (`--bend-cost`, ADR-0004): CPU A* on (cell, direction) states —
+  axis on the orthogonal grid (3 per cell), 8 directions with 45° (9); a via keeps the
+  direction (resetting it made vias a free turn and added vias). Tested against an
+  independent Dijkstra over compass directions. Also a radix heap in the CPU A*: default
+  z80 6.1 → **3.9 s**, m68k 31.6 → **19.3 s**, identical routes. Effect of the bend cost:
+  bends −30…−50 % on z80 (1 533 at cost 1 vs Freerouting's 2 144), −26…−43 % on m68k,
+  length about the same, ~2× slower. Vias are *noise*: 177 (score 1.002) at cost 1, but
+  233 at 0.8 and 189 at 1.2; m68k +3…+11 %. So opt-in, default unchanged. With 45°
+  steps it is ~60 s and no better. Learned: via counts move ±15 % with tie-breaking
+  alone — single-run via comparisons with Freerouting (203 vs 194) are inside that
+  noise; a direction-aware heuristic pruned nothing (turns are cheap next to paths).
+  Next: reduce via noise (multi-order runs), a geometric post-pass for 45°.

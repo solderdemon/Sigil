@@ -35,6 +35,10 @@ pub struct RoutingGrid {
     pub diagonal: bool,
     /// Extra cost of a 45° step, per layer.
     pub diag_extra: Vec<u32>,
+    /// Cost of each 45° of turn between consecutive in-plane steps (a 90° bend costs
+    /// twice this); `0` = no bend cost. Makes the search state (cell, direction): see
+    /// `solver::turn_cost`. CPU A* only.
+    pub bend_cost: u32,
 }
 
 impl RoutingGrid {
@@ -71,6 +75,7 @@ impl RoutingGrid {
             dir_extra: vec![0; 2 * layers as usize],
             diagonal: false,
             diag_extra: vec![0; layers as usize],
+            bend_cost: 0,
         })
     }
 

@@ -42,7 +42,7 @@ use tracing::{debug, info};
 use crate::{
     CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
     grid::{BLOCKED, NO_OWNER},
-    solver::{INF, neighbours, step_cost},
+    solver::{INF, NO_DIR, dir_slot, dir_states, neighbours, step_cost, step_dir, turn_cost},
 };
 
 /// Fixed-point scale of the cost of one free cell.
@@ -115,6 +115,10 @@ pub struct RouteOptions {
     pub diagonal: bool,
     /// Extra cost of a 45° step, in free cells (on top of its `√2` length).
     pub diagonal_cost: f32,
+    /// Cost of a 90° bend between consecutive in-plane steps, in free cells (a 45° bend
+    /// costs half, a 135° one 1.5×). `0` = off. The search then runs on
+    /// (cell, direction) states (ADR-0004): CPU A* only.
+    pub bend_cost: f32,
 }
 
 impl Default for RouteOptions {
@@ -137,6 +141,7 @@ impl Default for RouteOptions {
             connections: false,
             diagonal: false,
             diagonal_cost: 0.0,
+            bend_cost: 0.0,
         }
     }
 }
@@ -381,6 +386,8 @@ impl<S: WavefrontSolver> Router<S> {
                 );
             }
         }
+        // Per 45° of turn, in grid cost units.
+        grid.bend_cost = (self.options.bend_cost * SCALE / 2.0).round() as u32;
         info!(
             solver = self.solver.name(),
             nx = grid.nx,
@@ -798,7 +805,7 @@ impl<S: WavefrontSolver> Router<S> {
         for (i, &d) in local[0].iter().enumerate() {
             dist[p.global(i as u32) as usize] = d;
         }
-        Ok(DistanceField { dist })
+        Ok(DistanceField::new(dist))
     }
 
     /// The next search of a net: from its tree to every unconnected terminal, in its
@@ -1204,6 +1211,9 @@ pub fn backtrace(
     field: &DistanceField,
     target: CellIdx,
 ) -> Vec<CellIdx> {
+    if !field.states.is_empty() {
+        return backtrace_states(grid, req, field, target);
+    }
     let mut path = vec![target];
     let mut cur = target;
     let mut last_delta: i64 = 0;
@@ -1233,6 +1243,66 @@ pub fn backtrace(
         last_delta = delta;
         path.push(n);
         cur = n;
+    }
+    path.reverse();
+    path
+}
+
+/// [`backtrace`] on (cell, direction) states (bend cost, ADR-0004): starts from the
+/// target's cheapest state (ties: lowest slot) and walks to a source state. A state of
+/// slot `s` is entered from a neighbour whose step has slot `s`; among the predecessor
+/// states that explain its distance exactly, going straight (same slot) wins, then the
+/// first neighbour and the lowest slot — deterministic, and the same on any exact field.
+fn backtrace_states(
+    grid: &RoutingGrid,
+    req: &WaveRequest,
+    field: &DistanceField,
+    target: CellIdx,
+) -> Vec<CellIdx> {
+    let k = dir_states(grid);
+    let at = |c: CellIdx, slot: u32| field.state(c * k + slot);
+    let mut path = vec![target];
+    let (mut cur, mut slot) = (target, 0);
+    for s in 1..k {
+        if at(target, s) < at(target, slot) {
+            slot = s;
+        }
+    }
+    while at(cur, slot) != 0 {
+        let d_cur = at(cur, slot);
+        let mut chosen = None;
+        'search: for (n, step) in neighbours(grid, cur) {
+            let dir = step_dir(grid, n, cur);
+            // A via keeps the state's slot; an in-plane step sets it.
+            let via = dir == NO_DIR;
+            if !via && dir_slot(grid, dir) != slot {
+                continue;
+            }
+            let Some(c) = step_cost(grid, req, n, cur, step) else {
+                continue;
+            };
+            let others = (0..k).filter(|&s| s != slot && !via);
+            let order = std::iter::once(slot).chain(others);
+            for s in order {
+                let dn = at(n, s);
+                if dn == INF {
+                    continue;
+                }
+                let Some(turn) = turn_cost(grid, s, dir) else {
+                    continue;
+                };
+                if dn.checked_add(c).and_then(|v| v.checked_add(turn)) == Some(d_cur) {
+                    chosen = Some((n, s));
+                    break 'search;
+                }
+            }
+        }
+        let Some((n, s)) = chosen else {
+            debug_assert!(false, "state backtrace stuck at cell {cur}");
+            break;
+        };
+        path.push(n);
+        (cur, slot) = (n, s);
     }
     path.reverse();
     path
@@ -1621,6 +1691,51 @@ mod tests {
             "no diagonal track"
         );
         assert_drc_clean(&b, &res);
+    }
+
+    /// Bend cost (ADR-0004), with and without 45° steps: routes everything DRC-clean;
+    /// the sweep solver refuses it. (Fewer bends: `cpu::tests`; on a board this small
+    /// the plain search's straight-first backtrace is already near the minimum.)
+    #[test]
+    fn bend_cost_routing_is_drc_clean() {
+        let mut b = board(2);
+        let mut seed = 0x0bed_c057_u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        b.nets = (1..=10)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        for n in 1..=10 {
+            for _ in 0..2 + rnd(2) {
+                let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+                if b.pads
+                    .iter()
+                    .all(|p| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6))
+                {
+                    b.pads.push(pad(x, y, n, rnd(2) as u8));
+                }
+            }
+        }
+        for diagonal in [false, true] {
+            let options = RouteOptions {
+                diagonal,
+                bend_cost: 2.0,
+                ..Default::default()
+            };
+            let res = pollster::block_on(Router::new(CpuSolver, options).route(&b)).unwrap();
+            assert_eq!(res.failed, vec![], "diagonal {diagonal}");
+            assert_drc_clean(&b, &res);
+        }
+        let options = RouteOptions {
+            bend_cost: 1.0,
+            ..Default::default()
+        };
+        let sweep = crate::SweepSolver::default();
+        assert!(pollster::block_on(Router::new(sweep, options).route(&b)).is_err());
     }
 
     /// Single layer, two nets whose straight lines cross, but there is room to detour:

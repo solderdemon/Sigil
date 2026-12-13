@@ -1,11 +1,11 @@
-//! Reference solver: Dijkstra (A* when the request allows) with a binary heap.
+//! Reference solver: Dijkstra (A* when the request allows) with a radix heap.
 //! Single-threaded, exact, easy to trust.
-
-use std::{cmp::Reverse, collections::BinaryHeap};
 
 use crate::{
     DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
-    solver::{INF, diag_cost, neighbours, step_cost},
+    solver::{
+        INF, NO_DIR, diag_cost, dir_slot, dir_states, neighbours, step_cost, step_dir, turn_cost,
+    },
 };
 
 #[derive(Debug, Default, Clone)]
@@ -98,16 +98,75 @@ impl Heuristic {
     }
 }
 
+/// Monotone priority queue for A* with a consistent heuristic (popped keys never
+/// decrease): a radix heap (Ahuja, Mehlhorn, Orlin & Tarjan, 1990). Bucket `b` holds keys
+/// whose highest bit differing from the last popped key is `b − 1` (bucket 0: equal), so
+/// a push is O(1) and each entry moves down at most 32 times. Pop order among equal keys
+/// is unspecified — the solvers' results do not depend on it (see the stopping rule).
+struct RadixHeap<V> {
+    last: u32,
+    len: usize,
+    buckets: [Vec<(u32, V)>; 33],
+}
+
+impl<V: Copy> RadixHeap<V> {
+    fn new() -> Self {
+        Self {
+            last: 0,
+            len: 0,
+            buckets: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn bucket(&self, key: u32) -> usize {
+        (32 - (key ^ self.last).leading_zeros()) as usize
+    }
+
+    #[inline]
+    fn push(&mut self, key: u32, val: V) {
+        debug_assert!(key >= self.last, "radix heap: key below the last pop");
+        let b = self.bucket(key);
+        self.buckets[b].push((key, val));
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<(u32, V)> {
+        if self.len == 0 {
+            return None;
+        }
+        if self.buckets[0].is_empty() {
+            // Refill bucket 0 from the first non-empty bucket: its minimum becomes `last`
+            // and every entry of it lands in a lower bucket.
+            let b = (1..33).find(|&b| !self.buckets[b].is_empty())?;
+            let moved = std::mem::take(&mut self.buckets[b]);
+            self.last = moved.iter().map(|e| e.0).min()?;
+            for e in &moved {
+                let nb = self.bucket(e.0);
+                self.buckets[nb].push(*e);
+            }
+            let mut moved = moved;
+            moved.clear();
+            self.buckets[b] = moved;
+        }
+        self.len -= 1;
+        self.buckets[0].pop()
+    }
+}
+
 impl CpuSolver {
     pub fn solve_sync(&self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
+        if grid.bend_cost > 0 {
+            return self.solve_bends(grid, req);
+        }
         let mut dist = vec![INF; grid.len()];
         let heur = Heuristic::new(grid, req);
-        // Heap key: (f = g + h, cell); g lives in `dist`.
-        let mut heap = BinaryHeap::new();
+        // Key f = g + h per cell; g lives in `dist`.
+        let mut heap = RadixHeap::new();
         for &s in &req.sources {
             if grid.passable(s, req.net) && req.in_window(grid, s) {
                 dist[s as usize] = 0;
-                heap.push(Reverse((heur.h(s), s)));
+                heap.push(heur.h(s), s);
             }
         }
         let mut is_target = vec![
@@ -126,7 +185,7 @@ impl CpuSolver {
         // the same distance and every cell on a shortest path to them — exactly the cells
         // the router reads (`(dist, index)` choice of target, then the backtrace).
         let mut goal: Option<u32> = None;
-        while let Some(Reverse((f, i))) = heap.pop() {
+        while let Some((f, i)) = heap.pop() {
             if goal.is_some_and(|g| f > g) {
                 break;
             }
@@ -144,11 +203,84 @@ impl CpuSolver {
                 let nd = d.saturating_add(c);
                 if nd < dist[n as usize] {
                     dist[n as usize] = nd;
-                    heap.push(Reverse((nd.saturating_add(heur.h(n)), n)));
+                    heap.push(nd.saturating_add(heur.h(n)), n);
                 }
             }
         }
-        DistanceField { dist }
+        DistanceField::new(dist)
+    }
+
+    /// The same A* on (cell, direction) states (`RoutingGrid::bend_cost > 0`, ADR-0004):
+    /// a state is a cell entered moving in one direction, and a step pays
+    /// [`turn_cost`] on top of [`step_cost`]. The heuristic depends on the cell only and
+    /// turns cost ≥ 0, so it stays consistent, and the stopping rule (finish every state
+    /// with `f ≤ g*` of the first target) keeps the chosen target and the state
+    /// backtrace exact, as above.
+    fn solve_bends(&self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
+        let k = dir_states(grid);
+        let mut dist = vec![INF; grid.len()];
+        // Bit-inverted distances (see `DistanceField::states`): zeroed memory is "all
+        // unreached" and the OS hands it out lazily, so a search pays only for the
+        // states it touches, not for 3–9 words per cell of the grid.
+        let mut states = vec![0u32; grid.len() * k as usize];
+        let heur = Heuristic::new(grid, req);
+        let mut heap = RadixHeap::new();
+        let src = dir_slot(grid, NO_DIR);
+        for &s in &req.sources {
+            if grid.passable(s, req.net) && req.in_window(grid, s) {
+                dist[s as usize] = 0;
+                states[(s * k + src) as usize] = !0;
+                heap.push(heur.h(s), (s * k + src, 0));
+            }
+        }
+        let mut is_target = vec![
+            false;
+            if req.targets.is_empty() {
+                0
+            } else {
+                grid.len()
+            }
+        ];
+        for &t in &req.targets {
+            is_target[t as usize] = true;
+        }
+        let mut goal: Option<u32> = None;
+        // Entries carry g (saves a heuristic per pop).
+        while let Some((f, (st, d))) = heap.pop() {
+            if goal.is_some_and(|g| f > g) {
+                break;
+            }
+            if d > !states[st as usize] {
+                continue;
+            }
+            let (i, slot) = (st / k, st % k);
+            if goal.is_none() && !is_target.is_empty() && is_target[i as usize] {
+                goal = Some(d);
+            }
+            for (n, step) in neighbours(grid, i) {
+                let next = step_dir(grid, i, n);
+                let Some(turn) = turn_cost(grid, slot, next) else {
+                    continue;
+                };
+                let Some(c) = step_cost(grid, req, i, n, step) else {
+                    continue;
+                };
+                let nd = d.saturating_add(c).saturating_add(turn);
+                // A via keeps the direction: a corner made through a via pays the turn too.
+                let ns = n * k
+                    + if next == NO_DIR {
+                        slot
+                    } else {
+                        dir_slot(grid, next)
+                    };
+                if nd < !states[ns as usize] {
+                    states[ns as usize] = !nd;
+                    dist[n as usize] = dist[n as usize].min(nd);
+                    heap.push(nd.saturating_add(heur.h(n)), (ns, nd));
+                }
+            }
+        }
+        DistanceField { dist, states }
     }
 }
 
@@ -169,6 +301,7 @@ impl WavefrontSolver for CpuSolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solver::{NO_DIR, dir_slot, neighbours, step_cost, step_dir, turn_cost};
     use crate::{CellIdx, engine::backtrace};
     use sigil_core::{LayerId, Point, Rect, mm};
 
@@ -213,6 +346,10 @@ mod tests {
         ];
         check(&grid, &cases);
         grid.diagonal = true;
+        check(&grid, &cases);
+        grid.bend_cost = 7;
+        check(&grid, &cases);
+        grid.diagonal = false;
         check(&grid, &cases);
 
         // Uniform costs: every cell of the rectangle between source and target has
@@ -261,6 +398,8 @@ mod tests {
             // Half the cases with 45° steps (and sometimes an extra cost on them).
             grid.diagonal = case % 2 == 1;
             grid.diag_extra = vec![[0, 0, 3][case % 3], 0];
+            // Every fifth pair of cases with a bend cost (direction states).
+            grid.bend_cost = [0, 0, 0, 0, 5, 0, 0, 0, 0, 1][case % 10];
             for i in 0..grid.len() {
                 grid.cost[i] = match rnd() % 8 {
                     0 => crate::grid::BLOCKED,
@@ -273,6 +412,192 @@ mod tests {
             let (sources, targets): (Vec<CellIdx>, Vec<CellIdx>) = (pick(2), pick(4));
             check(&grid, &[(sources, targets)]);
         }
+    }
+
+    /// The bend-aware field against a plain Dijkstra written independently: states are
+    /// (cell, one of 8 compass directions or none), a turn costs `bend_cost` per 45°
+    /// (computed from the angle between step vectors), a via keeps the direction, and a
+    /// reversal (through a via) is straight on the orthogonal grid, forbidden with 45°. On the
+    /// orthogonal grid the solver keeps only axes per cell; the distances must agree.
+    #[test]
+    fn bend_field_matches_reference_dijkstra() {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(1.4), mm(1.1)));
+        let mut seed = 0x51ed_270b_u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for case in 0..300 {
+            let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
+            grid.diagonal = case % 2 == 1;
+            grid.bend_cost = 1 + rnd() % 15;
+            grid.dir_extra = vec![0, 4, 4, 0];
+            for i in 0..grid.len() {
+                grid.cost[i] = match rnd() % 7 {
+                    0 => crate::grid::BLOCKED,
+                    1 => 25,
+                    _ => 10,
+                };
+                grid.via_penalty[i] = if rnd() % 5 == 0 { INF } else { 0 };
+            }
+            let sources = vec![rnd() % grid.len() as u32, rnd() % grid.len() as u32];
+            let req = WaveRequest {
+                net: 0,
+                sources,
+                via_cost: 30,
+                targets: vec![],
+                min_step: 0,
+                window: None,
+            };
+            let got = CpuSolver.solve_sync(&grid, &req);
+            assert_eq!(got.dist, reference_bends(&grid, &req), "case {case}");
+            // Backtraced paths cost exactly their distance, turns included.
+            for _ in 0..4 {
+                let t = rnd() % grid.len() as u32;
+                if got.dist[t as usize] == INF {
+                    continue;
+                }
+                let path = backtrace(&grid, &req, &got, t);
+                assert!(req.sources.contains(&path[0]));
+                assert_eq!(
+                    path_cost(&grid, &req, &path),
+                    got.dist[t as usize],
+                    "case {case}"
+                );
+            }
+        }
+    }
+
+    /// On noisy costs the plain shortest path zig-zags; with a bend cost the path turns
+    /// far less (and pays for it with a little length).
+    #[test]
+    fn bend_cost_straightens_paths() {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(4.0), mm(4.0)));
+        let mut seed = 0x7a11_cafe_u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for diagonal in [false, true] {
+            let mut grid = RoutingGrid::new(area, mm(0.1), 1).unwrap();
+            grid.diagonal = diagonal;
+            grid.cost.iter_mut().for_each(|c| *c = 10 + rnd() % 3);
+            let at = |x, y| grid.idx(x, y, 0);
+            let req = WaveRequest {
+                net: 0,
+                sources: vec![at(2, 2)],
+                via_cost: 100,
+                targets: vec![at(37, 30)],
+                min_step: 10,
+                window: None,
+            };
+            let turns = |grid: &RoutingGrid| {
+                let f = CpuSolver.solve_sync(grid, &req);
+                let path = backtrace(grid, &req, &f, req.targets[0]);
+                let dirs: Vec<u8> = path
+                    .windows(2)
+                    .map(|w| step_dir(grid, w[0], w[1]))
+                    .collect();
+                dirs.windows(2).filter(|d| d[0] != d[1]).count()
+            };
+            let plain = turns(&grid);
+            grid.bend_cost = 20;
+            let bent = turns(&grid);
+            assert!(
+                bent <= 3 && bent * 4 < plain,
+                "diagonal {diagonal}: {bent} vs {plain}"
+            );
+        }
+    }
+
+    /// Cost of a path under the cost model, turns included (directions from the cells).
+    fn path_cost(grid: &RoutingGrid, req: &WaveRequest, path: &[CellIdx]) -> u32 {
+        let (mut sum, mut prev) = (0u32, NO_DIR);
+        for w in path.windows(2) {
+            let step = neighbours(grid, w[0]).find(|&(n, _)| n == w[1]).unwrap().1;
+            let dir = step_dir(grid, w[0], w[1]);
+            let turn = turn_cost(grid, dir_slot(grid, prev), dir).expect("no U-turn");
+            sum += step_cost(grid, req, w[0], w[1], step).unwrap() + turn;
+            if dir != NO_DIR {
+                prev = dir;
+            }
+        }
+        sum
+    }
+
+    fn reference_bends(grid: &RoutingGrid, req: &WaveRequest) -> Vec<u32> {
+        use std::{cmp::Reverse, collections::BinaryHeap};
+        // Direction index from a unit step vector, counter-clockwise from +x.
+        const VECS: [(i64, i64); 8] = [
+            (1, 0),
+            (1, 1),
+            (0, 1),
+            (-1, 1),
+            (-1, 0),
+            (-1, -1),
+            (0, -1),
+            (1, -1),
+        ];
+        let turn = |a: usize, b: usize| -> Option<u32> {
+            if a == 8 || b == 8 {
+                return Some(0);
+            }
+            // 45° units between the two vectors, from their angle.
+            let (va, vb) = (VECS[a], VECS[b]);
+            let ang = |v: (i64, i64)| (v.1 as f64).atan2(v.0 as f64);
+            let mut d = (ang(va) - ang(vb)).abs();
+            if d > std::f64::consts::PI {
+                d = 2.0 * std::f64::consts::PI - d;
+            }
+            let units = (d / std::f64::consts::FRAC_PI_4).round() as u32;
+            match units {
+                // Reversal: only possible through a via (in-plane it revisits a cell).
+                // Orthogonal grid: turns are by axis, so it is straight; with 45°
+                // steps it is not allowed.
+                4 if grid.diagonal => None,
+                4 => Some(0),
+                _ => Some(units * grid.bend_cost),
+            }
+        };
+        let mut best = vec![[INF; 9]; grid.len()];
+        let mut heap = BinaryHeap::new();
+        for &s in &req.sources {
+            if grid.passable(s, req.net) {
+                best[s as usize][8] = 0;
+                heap.push(Reverse((0u32, s, 8usize)));
+            }
+        }
+        while let Some(Reverse((d, i, dir))) = heap.pop() {
+            if d > best[i as usize][dir] {
+                continue;
+            }
+            for (n, step) in neighbours(grid, i) {
+                let (fx, fy, fl) = grid.coords(i);
+                let (tx, ty, tl) = grid.coords(n);
+                let nd_dir = if fl != tl {
+                    dir
+                } else {
+                    let v = (tx as i64 - fx as i64, ty as i64 - fy as i64);
+                    VECS.iter().position(|&u| u == v).unwrap()
+                };
+                let Some(t) = (if fl != tl { Some(0) } else { turn(dir, nd_dir) }) else {
+                    continue;
+                };
+                let Some(c) = step_cost(grid, req, i, n, step) else {
+                    continue;
+                };
+                let nd = d.saturating_add(c).saturating_add(t);
+                if nd < best[n as usize][nd_dir] {
+                    best[n as usize][nd_dir] = nd;
+                    heap.push(Reverse((nd, n, nd_dir)));
+                }
+            }
+        }
+        best.iter().map(|b| *b.iter().min().unwrap()).collect()
     }
 
     fn check(grid: &RoutingGrid, cases: &[(Vec<CellIdx>, Vec<CellIdx>)]) {

@@ -251,9 +251,7 @@ impl GpuSolver {
         let mut enc = dev.create_command_encoder(&Default::default());
         enc.copy_buffer_to_buffer(&dist_buf, 0, &dist_rb, 0, n as u64 * 4);
         self.queue.submit([enc.finish()]);
-        Ok(DistanceField {
-            dist: self.read_u32s(&dist_rb).await?,
-        })
+        Ok(DistanceField::new(self.read_u32s(&dist_rb).await?))
     }
 }
 
@@ -285,6 +283,9 @@ impl WavefrontSolver for GpuSolver {
         if problems.iter().any(|p| p.diagonal) {
             return Err(no_diagonal());
         }
+        if problems.iter().any(|p| p.bend_cost > 0) {
+            return Err(sigil_router::sweep::no_bends());
+        }
         let mut stats = std::mem::take(&mut self.batch_stats);
         let out = self
             .sweep
@@ -301,6 +302,9 @@ impl WavefrontSolver for GpuSolver {
     ) -> Result<DistanceField, RouteError> {
         if grid.diagonal {
             return Err(no_diagonal());
+        }
+        if grid.bend_cost > 0 {
+            return Err(sigil_router::sweep::no_bends());
         }
         Ok(self.solve_inner(grid, req).await?)
     }

@@ -77,6 +77,9 @@ enum Cmd {
         /// Extra cost of a 45° step, in free cells.
         #[arg(long, default_value_t = RouteOptions::default().diagonal_cost)]
         diagonal_cost: f32,
+        /// Cost of a 90° bend, in free cells (45° costs half). CPU backend only.
+        #[arg(long, default_value_t = RouteOptions::default().bend_cost)]
+        bend_cost: f32,
     },
     /// Print a summary of a board file.
     Info {
@@ -152,6 +155,9 @@ enum Cmd {
         /// Extra cost of a 45° step, in free cells.
         #[arg(long, default_value_t = RouteOptions::default().diagonal_cost)]
         diagonal_cost: f32,
+        /// Cost of a 90° bend, in free cells (45° costs half). CPU backend only.
+        #[arg(long, default_value_t = RouteOptions::default().bend_cost)]
+        bend_cost: f32,
     },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
@@ -194,6 +200,7 @@ fn main() -> Result<()> {
             connections,
             diagonal,
             diagonal_cost,
+            bend_cost,
         } => {
             let mut board = load(&input)?;
             let options = RouteOptions {
@@ -211,6 +218,7 @@ fn main() -> Result<()> {
                 connections,
                 diagonal,
                 diagonal_cost,
+                bend_cost,
                 ..Default::default()
             };
             let t = Instant::now();
@@ -342,6 +350,7 @@ fn main() -> Result<()> {
             connections,
             diagonal,
             diagonal_cost,
+            bend_cost,
         } => {
             let total = Instant::now();
             let t = Instant::now();
@@ -363,6 +372,7 @@ fn main() -> Result<()> {
                 connections,
                 diagonal,
                 diagonal_cost,
+                bend_cost,
                 ..Default::default()
             };
             let t = Instant::now();

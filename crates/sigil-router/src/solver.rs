@@ -50,6 +50,29 @@ impl WaveRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistanceField {
     pub dist: Vec<u32>,
+    /// With a bend cost (`RoutingGrid::bend_cost > 0`): distance of every search state
+    /// `cell · dir_states(grid) + dir_slot(grid, dir)` — the cell entered moving in
+    /// direction `dir` ([`NO_DIR`] = from a source or by a via) — stored **bit-inverted**
+    /// (`!d`, so unreached = 0 and the array can come from lazily zeroed memory); read
+    /// it with [`Self::state`]. `dist` is then the minimum over a cell's states. Empty
+    /// without a bend cost.
+    pub states: Vec<u32>,
+}
+
+impl DistanceField {
+    /// A field without per-direction states.
+    pub fn new(dist: Vec<u32>) -> Self {
+        Self {
+            dist,
+            states: Vec::new(),
+        }
+    }
+
+    /// Distance of search state `s` (see [`Self::states`]).
+    #[inline]
+    pub fn state(&self, s: u32) -> u32 {
+        !self.states[s as usize]
+    }
 }
 
 /// Cost model shared by all solvers (CPU and GPU *must* agree):
@@ -62,7 +85,9 @@ pub struct DistanceField {
 /// `grid.diag_extra[l]` and is allowed only if both cells it cuts past, `(from.x, to.y)`
 /// and `(to.x, from.y)`, are passable (no corner cutting — that is what keeps diagonal
 /// segments clear of pads and of other nets, see `engine`). Cells outside
-/// `WaveRequest::window` are impassable.
+/// `WaveRequest::window` are impassable. With `grid.bend_cost > 0` the search runs on
+/// (cell, direction) states and an in-plane step also pays [`turn_cost`] for the turn
+/// from the previous step (ADR-0004); solvers that cannot do that must refuse.
 pub trait WavefrontSolver {
     fn name(&self) -> &str;
 
@@ -197,4 +222,77 @@ pub fn step_cost(
             diag_cost(c).saturating_add(grid.diag_extra[l])
         }
     })
+}
+
+/// Direction of the step `from → to` for the bend-aware search: in-plane steps are
+/// numbered counter-clockwise in 45° units, `0` = +x, `2` = +y, `4` = −x, `6` = −y (odd =
+/// diagonals); a layer change is [`NO_DIR`].
+#[inline]
+pub fn step_dir(grid: &RoutingGrid, from: CellIdx, to: CellIdx) -> u8 {
+    let (fx, fy, fl) = grid.coords(from);
+    let (tx, ty, tl) = grid.coords(to);
+    if fl != tl {
+        return NO_DIR;
+    }
+    match (tx as i64 - fx as i64, ty as i64 - fy as i64) {
+        (1, 0) => 0,
+        (1, 1) => 1,
+        (0, 1) => 2,
+        (-1, 1) => 3,
+        (-1, 0) => 4,
+        (-1, -1) => 5,
+        (0, -1) => 6,
+        _ => 7,
+    }
+}
+
+/// "No direction": the direction of a layer change, and the state of a source cell (and
+/// of vias straight above/below it). The first in-plane step from it pays no turn.
+pub const NO_DIR: u8 = 8;
+
+/// Search states per cell in the bend-aware search. With 45° steps: the 8 directions +
+/// [`NO_DIR`]. On the orthogonal grid only the *axis* matters — horizontal, vertical,
+/// [`NO_DIR`] — since every turn there is 90°; a reversal along the same axis would
+/// revisit a cell and is never part of a shortest path (all steps cost > 0), so the
+/// distances equal those over 4 directions with fewer states. (Through a via a reversal
+/// is possible and counts as straight on this grid: turns are by axis.)
+#[inline]
+pub fn dir_states(grid: &RoutingGrid) -> u32 {
+    if grid.diagonal { 9 } else { 3 }
+}
+
+/// State slot of a step direction (`< dir_states(grid)`).
+#[inline]
+pub fn dir_slot(grid: &RoutingGrid, dir: u8) -> u32 {
+    match (grid.diagonal, dir) {
+        (true, d) => d as u32,
+        (false, NO_DIR) => 2,
+        (false, d) => (d as u32 / 2) % 2,
+    }
+}
+
+/// Extra cost of a step in direction `next` from a state in slot `prev`:
+/// `grid.bend_cost` per 45° of turn (straight 0, 45° 1×, 90° 2×, 135° 3×). With 45°
+/// steps a U-turn is not allowed (`None`). The first step out of a source turns for free;
+/// a layer change costs no turn and keeps the direction (the solver carries the slot
+/// through the via), so a corner made with a via pays like any other corner.
+#[inline]
+pub fn turn_cost(grid: &RoutingGrid, prev: u32, next: u8) -> Option<u32> {
+    let none = dir_slot(grid, NO_DIR);
+    if prev == none || next == NO_DIR {
+        return Some(0);
+    }
+    if !grid.diagonal {
+        let turned = prev != dir_slot(grid, next);
+        return Some(if turned {
+            grid.bend_cost.saturating_mul(2)
+        } else {
+            0
+        });
+    }
+    let d = (prev as u8).abs_diff(next);
+    match d.min(8 - d) {
+        4 => None,
+        units => Some(grid.bend_cost.saturating_mul(units as u32)),
+    }
 }
