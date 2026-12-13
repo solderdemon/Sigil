@@ -98,9 +98,12 @@ Order matters: each step unblocks the next.
            lines (only lines a cell of which another pass lowered are relaxed)
      - [x] Persistent device buffers (grow-only), one cost array + via penalty per
            problem instead of three step-cost arrays, distances/dirty flags set on the GPU
-     - [ ] Cut the per-round cost: the kernel loop is ~75 % of GPU time; an idle round
-           (all lines clean) still costs ~0.3 ms — worklists / indirect dispatch, fewer
-           host reads of `changed`
+     - [x] Tried: worklists of dirty lines + indirect dispatch (branch
+           `experiment/sweep-worklists`) — equal on windows, 10–20 % slower on whole-grid
+           searches; not merged. Kept from it: 8 storage buffers (WebGPU default limit)
+     - [ ] Bounded sweeps on the GPU (A*-like pruning: skip cells whose distance + lower
+           bound to the targets exceeds the best target found) — the kernel does far more
+           relaxations than CPU A* pops; that, not overhead, is the remaining gap
      - [ ] Backtrace on the GPU — low priority: readback is ~5 % of GPU time
      - [ ] Pick serial walk vs scan per line length (serial wins on short windows)
      - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
@@ -277,3 +280,14 @@ Order matters: each step unblocks the next.
   in dispatches over every line; with ~43 rounds per call that is ~25 % of the kernel
   time. Next: per-round cost (worklists of dirty lines, indirect dispatch), batched via
   clean-up, Steiner sharing for connections.
+- 2026-12-13 — Per-round cost, a negative result. Worklists of dirty lines with indirect
+  dispatch (a one-thread `prepare` turns each list into the next pass's dispatch; lists
+  empty = converged) make idle rounds nearly free and cut host round-trips, but in an
+  alternating A/B on z80 they are equal on windowed batches (conn PathFinder 7.6–7.8 vs
+  7.6–8.6 s) and clearly slower on whole-grid searches (default 31.9–34.3 vs 28.3–29.2 s):
+  the extra dispatches and global atomic list counters cost more than the flag checks
+  they replace. Kept on `experiment/sweep-worklists`. Merged instead: the three dirty
+  flag buffers are one, so the kernel binds 8 storage buffers (WebGPU's default limit;
+  it was 10) — neutral in speed. Learned: run-to-run noise on these benches is up to
+  ~10 %, so speed claims need back-to-back A/B runs. GPU time is now the relaxation work
+  itself; next GPU lever is pruning it (bounded sweeps), not overhead.

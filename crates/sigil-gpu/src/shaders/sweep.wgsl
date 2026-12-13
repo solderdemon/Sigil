@@ -72,23 +72,35 @@ struct Meta {
 @group(0) @binding(4) var<storage, read> extras: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read_write> dist: array<u32>;
 @group(0) @binding(6) var<storage, read_write> changed: atomic<u32>;
-@group(0) @binding(7) var<storage, read_write> row_dirty: array<atomic<u32>>;
-@group(0) @binding(8) var<storage, read_write> col_dirty: array<atomic<u32>>;
-@group(0) @binding(9) var<storage, read_write> xy_dirty: array<atomic<u32>>;
+// Dirty flags of every work item: rows, then columns, then stacks (`row_flag` & co.).
+// One buffer, so the kernel stays within eight storage buffers (the WebGPU default).
+@group(0) @binding(7) var<storage, read_write> dirty: array<atomic<u32>>;
 // Per source: cell, its row, column and stack (work item indices).
-@group(0) @binding(10) var<storage, read> sources: array<vec4<u32>>;
+@group(0) @binding(8) var<storage, read> sources: array<vec4<u32>>;
+
+fn row_flag(t: u32) -> u32 {
+    return t;
+}
+
+fn col_flag(t: u32) -> u32 {
+    return p.total_rows + t;
+}
+
+fn xy_flag(t: u32) -> u32 {
+    return p.total_rows + p.total_cols + t;
+}
 
 // Cell (l, y, x) of problem `m` was lowered by a pass of `kind`: mark the other two lines
 // through it.
 fn mark(m: Meta, kind: u32, l: u32, y: u32, x: u32) {
     if (kind != 0u) {
-        atomicStore(&row_dirty[m.rows_start + l * m.h + y], 1u);
+        atomicStore(&dirty[row_flag(m.rows_start + l * m.h + y)], 1u);
     }
     if (kind != 1u) {
-        atomicStore(&col_dirty[m.cols_start + l * m.w + x], 1u);
+        atomicStore(&dirty[col_flag(m.cols_start + l * m.w + x)], 1u);
     }
     if (kind != 2u) {
-        atomicStore(&xy_dirty[m.xys_start + y * m.w + x], 1u);
+        atomicStore(&dirty[xy_flag(m.xys_start + y * m.w + x)], 1u);
     }
 }
 
@@ -280,7 +292,7 @@ fn relax_rows(
         line_meta = m;
         line_fix = vec2<u32>(l, y);
         line_add = extras[m.extra_start + l].x;
-        line_go = atomicExchange(&row_dirty[t], 0u);
+        line_go = atomicExchange(&dirty[row_flag(t)], 0u);
         atomicStore(&line_hit, 0u);
     }
     relax_line(lid);
@@ -304,7 +316,7 @@ fn relax_cols(
         line_meta = m;
         line_fix = vec2<u32>(l, x);
         line_add = extras[m.extra_start + l].y;
-        line_go = atomicExchange(&col_dirty[t], 0u);
+        line_go = atomicExchange(&dirty[col_flag(t)], 0u);
         atomicStore(&line_hit, 0u);
     }
     relax_line(lid);
@@ -316,7 +328,7 @@ fn relax_vias(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (t >= p.total_xys) {
         return;
     }
-    if (atomicExchange(&xy_dirty[t], 0u) == 0u) {
+    if (atomicExchange(&dirty[xy_flag(t)], 0u) == 0u) {
         return;
     }
     let m = metas[problem_of(t, 2u)];
@@ -340,8 +352,8 @@ fn seed(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (t < p.n_sources) {
         let s = sources[t];
         dist[s.x] = 0u;
-        atomicStore(&row_dirty[s.y], 1u);
-        atomicStore(&col_dirty[s.z], 1u);
-        atomicStore(&xy_dirty[s.w], 1u);
+        atomicStore(&dirty[row_flag(s.y)], 1u);
+        atomicStore(&dirty[col_flag(s.z)], 1u);
+        atomicStore(&dirty[xy_flag(s.w)], 1u);
     }
 }

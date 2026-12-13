@@ -268,3 +268,31 @@ m68k, preset + connections: 117.6 s → 90.0 s. Routing identical.
 Forcing 64 rounds in the first submit added 3 920 rounds and 1.1 s: an idle round (no
 dirty line) costs ~0.28 ms, because every dispatch still launches a workgroup per line.
 That fixed cost is next (dirty-line worklists with indirect dispatch, fewer host reads).
+
+### Follow-up: worklists, a negative result (2026-12-13)
+Idle rounds cost ~0.28 ms because every dispatch launches a workgroup per line just to
+read its dirty flag. Tried (branch `experiment/sweep-worklists`): marking a line dirty
+appends it to its kind's list (the flag dedups), a one-thread `prepare` pass turns the
+list length into the indirect dispatch of the next pass, and the solve ends when all
+lists are empty after a round. The indirect-arguments buffer must not be bound as
+storage in the dispatch that uses it, so `prepare` writes it through its own bind group.
+
+Alternating A/B on z80 (Apple M5), route seconds over three runs:
+
+| | conn, PathFinder only | preset, PathFinder only | default |
+|---|---|---|---|
+| dirty flags | 7.6–8.6 | 7.0–7.3 | **28.3–29.2** |
+| worklists | 7.6–7.8 | 7.0–7.1 | 31.9–34.3 |
+
+Rounds and submits drop and the round-block size stops mattering, but the time does not:
+two more dispatches per pass and a global atomic counter per newly dirty line cost about
+what the skipped flag checks saved, and more on whole-grid problems. Not merged.
+Merged instead: the three dirty-flag buffers became one, so the kernel binds 8 storage
+buffers, the WebGPU default per stage (it was 10, which browsers may refuse); speed
+unchanged. Run-to-run noise is up to ~10 %, so speed comparisons are made back to back.
+
+Where this leaves the GPU path: the remaining time is relaxation work. Sweeps relax every
+cell the wave can reach within the window, round after round; A* pops only cells with
+`g + h` below the answer. The next lever is pruning on the GPU — a cell is not worth
+relaxing once its distance plus the lower bound to the nearest target exceeds the best
+target distance found so far (bounded sweeps).

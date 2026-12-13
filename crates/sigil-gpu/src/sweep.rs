@@ -71,9 +71,8 @@ pub struct BatchStats {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Sizes {
     cells: u32,
-    rows: u32,
-    cols: u32,
-    xys: u32,
+    /// Work items: rows + columns + stacks.
+    items: u32,
     problems: u32,
     extras: u32,
     sources: u32,
@@ -82,9 +81,7 @@ struct Sizes {
 impl Sizes {
     fn fits(&self, need: &Sizes) -> bool {
         self.cells >= need.cells
-            && self.rows >= need.rows
-            && self.cols >= need.cols
-            && self.xys >= need.xys
+            && self.items >= need.items
             && self.problems >= need.problems
             && self.extras >= need.extras
             && self.sources >= need.sources
@@ -95,9 +92,7 @@ impl Sizes {
         let g = |a: u32, b: u32| a.max(b).max(16).next_power_of_two();
         Sizes {
             cells: g(self.cells, need.cells),
-            rows: g(self.rows, need.rows),
-            cols: g(self.cols, need.cols),
-            xys: g(self.xys, need.xys),
+            items: g(self.items, need.items),
             problems: g(self.problems, need.problems),
             extras: g(self.extras, need.extras),
             sources: g(self.sources, need.sources),
@@ -115,9 +110,8 @@ struct Buffers {
     extras: wgpu::Buffer,
     dist: wgpu::Buffer,
     changed: wgpu::Buffer,
-    row_dirty: wgpu::Buffer,
-    col_dirty: wgpu::Buffer,
-    xy_dirty: wgpu::Buffer,
+    /// Dirty flags: rows, then columns, then stacks.
+    dirty: wgpu::Buffer,
     sources: wgpu::Buffer,
     changed_rb: wgpu::Buffer,
     dist_rb: wgpu::Buffer,
@@ -139,15 +133,16 @@ pub(crate) struct SweepKernel {
 impl SweepKernel {
     pub(crate) fn new(device: &wgpu::Device) -> Self {
         let module = device.create_shader_module(wgpu::include_wgsl!("shaders/sweep.wgsl"));
-        // Bindings 0: params (uniform); 1–4 and 10: read-only storage; 5–9: read-write.
-        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..11u32)
+        // Bindings 0: params (uniform); 1–4 and 8: read-only storage; 5–7: read-write.
+        // Eight storage buffers: the WebGPU default limit per shader stage.
+        let entries: Vec<wgpu::BindGroupLayoutEntry> = (0..9u32)
             .map(|i| wgpu::BindGroupLayoutEntry {
                 binding: i,
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: match i {
                         0 => wgpu::BufferBindingType::Uniform,
-                        5..=9 => wgpu::BufferBindingType::Storage { read_only: false },
+                        5..=7 => wgpu::BufferBindingType::Storage { read_only: false },
                         _ => wgpu::BufferBindingType::Storage { read_only: true },
                     },
                     has_dynamic_offset: false,
@@ -210,9 +205,7 @@ impl SweepKernel {
         let extras = buf("sweep extras", size.extras, 8, st);
         let dist = buf("sweep dist", size.cells, 4, U::STORAGE | U::COPY_SRC);
         let changed = buf("sweep changed", 1, 4, st | U::COPY_SRC);
-        let row_dirty = buf("sweep row dirty", size.rows, 4, st);
-        let col_dirty = buf("sweep col dirty", size.cols, 4, st);
-        let xy_dirty = buf("sweep xy dirty", size.xys, 4, st);
+        let dirty = buf("sweep dirty", size.items, 4, st);
         let sources = buf("sweep sources", size.sources, 16, st);
         let changed_rb = buf("sweep changed readback", 1, 4, U::MAP_READ | U::COPY_DST);
         let dist_rb = buf(
@@ -229,9 +222,7 @@ impl SweepKernel {
             &extras,
             &dist,
             &changed,
-            &row_dirty,
-            &col_dirty,
-            &xy_dirty,
+            &dirty,
             &sources,
         ];
         let entries: Vec<wgpu::BindGroupEntry> = all
@@ -256,9 +247,7 @@ impl SweepKernel {
             extras,
             dist,
             changed,
-            row_dirty,
-            col_dirty,
-            xy_dirty,
+            dirty,
             sources,
             changed_rb,
             dist_rb,
@@ -314,9 +303,7 @@ impl SweepKernel {
         let n = off;
         let need = Sizes {
             cells: n,
-            rows,
-            cols,
-            xys,
+            items: rows + cols + xys,
             problems: metas.len() as u32,
             extras: extras.len() as u32,
             sources: sources.len() as u32,
@@ -383,13 +370,7 @@ impl SweepKernel {
             queue.write_buffer(&b.changed, 0, bytemuck::bytes_of(&0u32));
             let mut enc = dev.create_command_encoder(&Default::default());
             if rounds == 0 {
-                for (buf, len) in [
-                    (&b.row_dirty, rows),
-                    (&b.col_dirty, cols),
-                    (&b.xy_dirty, xys),
-                ] {
-                    enc.clear_buffer(buf, 0, Some(len as u64 * 4));
-                }
+                enc.clear_buffer(&b.dirty, 0, Some((rows + cols + xys) as u64 * 4));
             }
             let block = if rounds == 0 {
                 FIRST_ROUNDS
