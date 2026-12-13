@@ -16,8 +16,8 @@
 //! work per round is the window's size.
 
 use crate::{
-    CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
-    solver::{INF, Step, step_cost},
+    DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
+    solver::INF,
 };
 
 /// Counters to judge the approach: how many rounds (≈ GPU dispatch rounds) and how many
@@ -47,105 +47,31 @@ impl SweepStats {
 #[derive(Debug, Clone, Default)]
 pub struct SweepSolver {
     pub stats: SweepStats,
+    /// Ask the router for batched solves ([`WavefrontSolver::solve_batch`]), as the GPU
+    /// does: the CPU reference of the batched path.
+    pub batched: bool,
 }
 
 impl SweepSolver {
     pub fn solve_sync(&mut self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
-        let (x0, y0, x1, y1) = req.window.unwrap_or((0, 0, grid.nx - 1, grid.ny - 1));
-        let (x1, y1) = (x1.min(grid.nx - 1), y1.min(grid.ny - 1));
-        let (w, h, nl) = (
-            (x1 - x0 + 1) as usize,
-            (y1 - y0 + 1) as usize,
-            grid.nl as usize,
-        );
-        let plane = w * h;
-        let n = plane * nl;
-        let global = |i: usize| -> CellIdx {
-            let (l, r) = (i / plane, i % plane);
-            grid.idx(x0 + (r % w) as u32, y0 + (r / w) as u32, l as u32)
-        };
-        // Cost of stepping *into* each window cell, per kind of step (INF = impassable).
-        let cost_of = |step| -> Vec<u32> {
-            (0..n)
-                .map(|i| step_cost(grid, req, global(i), step).unwrap_or(INF))
-                .collect()
-        };
-        let (ch, cv, cz) = (cost_of(Step::H), cost_of(Step::V), cost_of(Step::Via));
-
-        let mut d = vec![INF; n];
-        for &s in &req.sources {
-            let (x, y, l) = grid.coords(s);
-            if grid.passable(s, req.net) && (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
-                d[l as usize * plane + (y - y0) as usize * w + (x - x0) as usize] = 0;
-            }
+        let p = WindowProblem::extract(grid, req);
+        let local = self.solve_problem(&p);
+        let mut dist = vec![INF; grid.len()];
+        for (i, &v) in local.iter().enumerate() {
+            dist[p.global(i as u32) as usize] = v;
         }
+        DistanceField { dist }
+    }
 
-        // `d[to] = min(d[to], d[from] + c[to])`, exactly like the CPU solver's relaxation.
-        let relax = |d: &mut [u32], from: usize, to: usize, c: &[u32]| -> bool {
-            let df = d[from];
-            if df == INF {
-                return false;
-            }
-            let nd = df.saturating_add(c[to]);
-            if nd < d[to] {
-                d[to] = nd;
-                true
-            } else {
-                false
-            }
-        };
-
-        let mut rounds = 0u32;
-        loop {
-            rounds += 1;
-            let mut changed = false;
-            for l in 0..nl {
-                for y in 0..h {
-                    let row = l * plane + y * w;
-                    for x in 1..w {
-                        changed |= relax(&mut d, row + x - 1, row + x, &ch);
-                    }
-                    for x in (0..w - 1).rev() {
-                        changed |= relax(&mut d, row + x + 1, row + x, &ch);
-                    }
-                }
-                for x in 0..w {
-                    let col = l * plane + x;
-                    for y in 1..h {
-                        changed |= relax(&mut d, col + (y - 1) * w, col + y * w, &cv);
-                    }
-                    for y in (0..h - 1).rev() {
-                        changed |= relax(&mut d, col + (y + 1) * w, col + y * w, &cv);
-                    }
-                }
-            }
-            for l in 1..nl {
-                for r in 0..plane {
-                    changed |= relax(&mut d, (l - 1) * plane + r, l * plane + r, &cz);
-                }
-            }
-            for l in (0..nl - 1).rev() {
-                for r in 0..plane {
-                    changed |= relax(&mut d, (l + 1) * plane + r, l * plane + r, &cz);
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-
+    fn solve_problem(&mut self, p: &WindowProblem) -> Vec<u32> {
+        let (d, rounds) = p.solve_sweep();
         let s = &mut self.stats;
         s.solves += 1;
         s.rounds += rounds as u64;
         s.max_rounds = s.max_rounds.max(rounds);
-        s.window_cells += n as u64;
-        s.grid_cells += grid.len() as u64;
-
-        let mut dist = vec![INF; grid.len()];
-        for (i, &v) in d.iter().enumerate() {
-            dist[global(i) as usize] = v;
-        }
-        DistanceField { dist }
+        s.window_cells += p.len() as u64;
+        s.grid_cells += (p.nx * p.ny * p.nl) as u64;
+        d
     }
 }
 
@@ -156,6 +82,17 @@ impl WavefrontSolver for SweepSolver {
 
     fn sweep_stats(&self) -> Option<SweepStats> {
         Some(self.stats.clone())
+    }
+
+    fn batched(&self) -> bool {
+        self.batched
+    }
+
+    async fn solve_batch(
+        &mut self,
+        problems: &[WindowProblem],
+    ) -> Result<Vec<Vec<u32>>, RouteError> {
+        Ok(problems.iter().map(|p| self.solve_problem(p)).collect())
     }
 
     async fn solve(

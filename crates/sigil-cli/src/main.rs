@@ -143,7 +143,7 @@ enum Backend {
     Auto,
     Cpu,
     Gpu,
-    /// CPU prototype of the batched GPU design (ADR-0002): window + directional sweeps.
+    /// CPU reference of the batched GPU path (ADR-0002): lockstep batches, sweeps.
     Sweep,
 }
 
@@ -474,9 +474,11 @@ fn metrics(board: &Board, r: &DrcReport) -> Value {
 
 async fn route(board: &Board, backend: Backend, options: RouteOptions) -> Result<RouteResult> {
     if matches!(backend, Backend::Sweep) {
-        return Ok(Router::new(SweepSolver::default(), options)
-            .route(board)
-            .await?);
+        let solver = SweepSolver {
+            batched: true,
+            ..Default::default()
+        };
+        return Ok(Router::new(solver, options).route(board).await?);
     }
     #[cfg(feature = "gpu")]
     if !matches!(backend, Backend::Cpu) {

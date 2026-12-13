@@ -1,5 +1,7 @@
 use bytemuck::{Pod, Zeroable};
-use sigil_router::{DistanceField, INF, RouteError, RoutingGrid, WaveRequest, WavefrontSolver};
+use sigil_router::{
+    DistanceField, INF, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
+};
 use tracing::{debug, info};
 use wgpu::util::DeviceExt;
 
@@ -41,7 +43,12 @@ pub struct GpuSolver {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::ComputePipeline,
+    sweep: crate::sweep::SweepKernel,
     adapter_info: wgpu::AdapterInfo,
+    /// Route with batched sweeps (`solve_batch`, ADR-0002) instead of one Bellman-Ford
+    /// field per search. Same routing either way. Default: true.
+    pub batched: bool,
+    pub batch_stats: crate::BatchStats,
 }
 
 impl GpuSolver {
@@ -76,11 +83,15 @@ impl GpuSolver {
             cache: None,
         });
         info!(adapter = %adapter_info.name, backend = ?adapter_info.backend, "GPU solver ready");
+        let sweep = crate::sweep::SweepKernel::new(&device);
         Ok(Self {
             device,
             queue,
             pipeline,
+            sweep,
             adapter_info,
+            batched: true,
+            batch_stats: Default::default(),
         })
     }
 
@@ -88,7 +99,15 @@ impl GpuSolver {
         &self.adapter_info
     }
 
-    async fn read_u32s(&self, buf: &wgpu::Buffer) -> Result<Vec<u32>, GpuError> {
+    pub(crate) fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    pub(crate) fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
+    pub(crate) async fn read_u32s(&self, buf: &wgpu::Buffer) -> Result<Vec<u32>, GpuError> {
         let (tx, rx) = futures_channel::oneshot::channel();
         buf.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = tx.send(r);
@@ -246,9 +265,35 @@ impl GpuSolver {
     }
 }
 
+impl Drop for GpuSolver {
+    fn drop(&mut self) {
+        if self.batch_stats.batches > 0 {
+            info!(stats = ?self.batch_stats, "batched GPU sweeps");
+        }
+    }
+}
+
 impl WavefrontSolver for GpuSolver {
     fn name(&self) -> &str {
-        "gpu-bellman-ford"
+        if self.batched {
+            "gpu-batched-sweep"
+        } else {
+            "gpu-bellman-ford"
+        }
+    }
+
+    fn batched(&self) -> bool {
+        self.batched
+    }
+
+    async fn solve_batch(
+        &mut self,
+        problems: &[WindowProblem],
+    ) -> Result<Vec<Vec<u32>>, RouteError> {
+        let mut stats = std::mem::take(&mut self.batch_stats);
+        let out = self.sweep.solve(self, problems, &mut stats).await;
+        self.batch_stats = stats;
+        Ok(out?)
     }
 
     async fn solve(

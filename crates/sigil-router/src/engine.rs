@@ -40,7 +40,7 @@ use sigil_core::{Board, LayerId, NetId, Nm, Point, Track, Via};
 use tracing::{debug, info};
 
 use crate::{
-    CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
+    CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
     grid::{BLOCKED, NO_OWNER},
     solver::{INF, neighbours, step_cost},
 };
@@ -406,8 +406,16 @@ impl<S: WavefrontSolver> Router<S> {
             for chunk in batches(&grid, &nets, &todo, self.options.batch, apart) {
                 let chunk = &chunk[..];
                 out.batches += 1;
+                // A batching solver (GPU) gets every net's next search at once; the old
+                // copper stays in place meanwhile (see `route_lockstep`).
+                let lockstep = self.solver.batched();
                 let mut found = Vec::with_capacity(chunk.len());
-                for &k in chunk {
+                if lockstep {
+                    found = self
+                        .route_lockstep(&mut grid, board, &nets, &mut cong, chunk, &mut out)
+                        .await?;
+                }
+                for &k in chunk.iter().filter(|_| !lockstep) {
                     let id = nets[k].id;
                     cong.add(&mut grid, &nets[k], -1);
                     let wide = board.track_width_of(id) > board.rules.track_width;
@@ -432,7 +440,7 @@ impl<S: WavefrontSolver> Router<S> {
                     found.push(paths?);
                 }
                 for (&k, paths) in chunk.iter().zip(found) {
-                    if chunk.len() > 1 {
+                    if lockstep || chunk.len() > 1 {
                         cong.add(&mut grid, &nets[k], -1);
                     }
                     let net = &mut nets[k];
@@ -652,29 +660,14 @@ impl<S: WavefrontSolver> Router<S> {
         let mut paths = Vec::new();
 
         while !remaining.is_empty() {
-            let targets: Vec<CellIdx> = remaining.iter().flat_map(|t| t.iter().copied()).collect();
-            let mut req = WaveRequest {
-                net: net.0,
-                window: margin.map(|m| {
-                    if self.options.connection_window {
-                        connection_window(grid, &tree, &remaining, m)
-                    } else {
-                        window(grid, tree.iter().chain(&targets), m)
-                    }
-                }),
-                sources: tree.clone(),
-                via_cost: via_cost * SCALE as u32,
-                targets,
-                // `Congestion::update`: every passable cost is >= SCALE.
-                min_step: SCALE as u32,
-            };
+            let mut req = self.wave_request(grid, net, &tree, &remaining, via_cost, margin);
             let cells = |w: Option<Win>| match w {
                 Some((x0, y0, x1, y1)) => {
                     (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 * grid.nl as u64
                 }
                 None => grid.len() as u64,
             };
-            let mut field = self.solver.solve(grid, &req).await?;
+            let mut field = self.solve_one(grid, &req).await?;
             out.expansions += 1;
             if pathfinder {
                 out.pf_searches += 1;
@@ -682,7 +675,7 @@ impl<S: WavefrontSolver> Router<S> {
             }
             if req.window.is_some() && req.targets.iter().all(|&t| field.dist[t as usize] == INF) {
                 req.window = None;
-                field = self.solver.solve(grid, &req).await?;
+                field = self.solve_one(grid, &req).await?;
                 out.expansions += 1;
                 out.window_fallbacks += 1;
                 if pathfinder {
@@ -708,6 +701,190 @@ impl<S: WavefrontSolver> Router<S> {
             paths.push(path);
         }
         Ok(Some(paths))
+    }
+
+    /// One search; a batching solver gets it as a batch of one (its own path, e.g. GPU
+    /// sweeps instead of the per-call Bellman-Ford). Same field either way where the
+    /// router reads it.
+    async fn solve_one(
+        &mut self,
+        grid: &RoutingGrid,
+        req: &WaveRequest,
+    ) -> Result<DistanceField, RouteError> {
+        if !self.solver.batched() {
+            return self.solver.solve(grid, req).await;
+        }
+        let p = WindowProblem::extract(grid, req);
+        let local = self.solver.solve_batch(std::slice::from_ref(&p)).await?;
+        let mut dist = vec![INF; grid.len()];
+        for (i, &d) in local[0].iter().enumerate() {
+            dist[p.global(i as u32) as usize] = d;
+        }
+        Ok(DistanceField { dist })
+    }
+
+    /// The next search of a net: from its tree to every unconnected terminal, in its
+    /// window (see [`RouteOptions::window_margin`]).
+    fn wave_request(
+        &self,
+        grid: &RoutingGrid,
+        net: NetId,
+        tree: &[CellIdx],
+        remaining: &[&Vec<CellIdx>],
+        via_cost: u32,
+        margin: Option<u32>,
+    ) -> WaveRequest {
+        let targets: Vec<CellIdx> = remaining.iter().flat_map(|t| t.iter().copied()).collect();
+        WaveRequest {
+            net: net.0,
+            window: margin.map(|m| {
+                if self.options.connection_window {
+                    connection_window(grid, tree, remaining, m)
+                } else {
+                    window(grid, tree.iter().chain(&targets), m)
+                }
+            }),
+            sources: tree.to_vec(),
+            via_cost: via_cost * SCALE as u32,
+            targets,
+            // `Congestion::update`: every passable cost is >= SCALE.
+            min_step: SCALE as u32,
+        }
+    }
+
+    /// Route the nets of one batch in lockstep (ADR-0002): every round hands the
+    /// solver the next search of every unfinished net at once ([`WavefrontSolver::
+    /// solve_batch`]). Each net's problem is a snapshot of the board with only its *own*
+    /// old copper removed and its own pad bans lifted — the same state the sequential
+    /// batch loop gives it, so the result is identical to routing the batch one net at a
+    /// time. The nets' old copper is still in `cong` on return.
+    async fn route_lockstep(
+        &mut self,
+        grid: &mut RoutingGrid,
+        board: &Board,
+        nets: &[NetState],
+        cong: &mut Congestion,
+        chunk: &[usize],
+        out: &mut RouteResult,
+    ) -> Result<Vec<Option<Vec<Vec<CellIdx>>>>, RouteError> {
+        struct Run {
+            tree: Vec<CellIdx>,
+            remaining: Vec<Vec<CellIdx>>,
+            paths: Vec<Vec<CellIdx>>,
+            failed: bool,
+        }
+        let via_cost = self.options.via_cost;
+        let mut runs: Vec<Run> = chunk
+            .iter()
+            .map(|&k| Run {
+                tree: nets[k].terminals[0].clone(),
+                remaining: nets[k].terminals[1..].to_vec(),
+                paths: Vec::new(),
+                failed: false,
+            })
+            .collect();
+        // Problem of net `k` for `req`, on the board as net `k` sees it.
+        let snapshot =
+            |grid: &mut RoutingGrid, cong: &mut Congestion, k: usize, req: &WaveRequest| {
+                let net = &nets[k];
+                cong.add(grid, net, -1);
+                cong.begin(
+                    grid,
+                    net.id,
+                    board.track_width_of(net.id) > board.rules.track_width,
+                );
+                let p = WindowProblem::extract(grid, req);
+                cong.end(grid);
+                cong.add(grid, net, 1);
+                p
+            };
+        loop {
+            let active: Vec<usize> = (0..runs.len())
+                .filter(|&j| !runs[j].failed && !runs[j].remaining.is_empty())
+                .collect();
+            if active.is_empty() {
+                break;
+            }
+            let mut reqs = Vec::with_capacity(active.len());
+            let mut problems = Vec::with_capacity(active.len());
+            for &j in &active {
+                let k = chunk[j];
+                let rem: Vec<&Vec<CellIdx>> = runs[j].remaining.iter().collect();
+                let req = self.wave_request(
+                    grid,
+                    nets[k].id,
+                    &runs[j].tree,
+                    &rem,
+                    via_cost,
+                    nets[k].margin,
+                );
+                problems.push(snapshot(grid, cong, k, &req));
+                reqs.push(req);
+            }
+            let mut fields = self.solver.solve_batch(&problems).await?;
+            let count = |out: &mut RouteResult, ps: &[&WindowProblem]| {
+                out.expansions += ps.len() as u32;
+                out.pf_searches += ps.len() as u32;
+                out.pf_window_cells += ps.iter().map(|p| p.len() as u64).sum::<u64>();
+            };
+            count(out, &problems.iter().collect::<Vec<_>>());
+            let dist_of = |p: &WindowProblem, f: &[u32], c: CellIdx| {
+                p.local(c).map_or(INF, |i| f[i as usize])
+            };
+
+            // No terminal inside the window: repeat those searches on the whole grid.
+            let retry: Vec<usize> = (0..active.len())
+                .filter(|&i| {
+                    reqs[i].window.is_some()
+                        && reqs[i]
+                            .targets
+                            .iter()
+                            .all(|&t| dist_of(&problems[i], &fields[i], t) == INF)
+                })
+                .collect();
+            if !retry.is_empty() {
+                let mut again = Vec::with_capacity(retry.len());
+                for &i in &retry {
+                    reqs[i].window = None;
+                    again.push(snapshot(grid, cong, chunk[active[i]], &reqs[i]));
+                }
+                let new_fields = self.solver.solve_batch(&again).await?;
+                count(out, &again.iter().collect::<Vec<_>>());
+                out.window_fallbacks += retry.len() as u32;
+                for ((&i, p), f) in retry.iter().zip(again).zip(new_fields) {
+                    (problems[i], fields[i]) = (p, f);
+                }
+            }
+
+            for (i, &j) in active.iter().enumerate() {
+                let (p, f) = (&problems[i], &fields[i]);
+                let run = &mut runs[j];
+                // Nearest unconnected terminal; ties by cell index, as in `route_net`.
+                let best = run
+                    .remaining
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(k, cells)| cells.iter().map(move |&c| (k, c)))
+                    .min_by_key(|&(_, c)| (dist_of(p, f, c), c));
+                let Some((k, target)) = best else {
+                    run.remaining.clear();
+                    continue;
+                };
+                let Some(t) = p.local(target).filter(|&t| f[t as usize] != INF) else {
+                    run.failed = true;
+                    continue;
+                };
+                let path = p.backtrace(f, t);
+                run.tree.extend(path.iter().copied());
+                let done = run.remaining.swap_remove(k);
+                run.tree.extend(done);
+                run.paths.push(path);
+            }
+        }
+        Ok(runs
+            .into_iter()
+            .map(|r| (!r.failed).then_some(r.paths))
+            .collect())
     }
 }
 
@@ -1023,6 +1200,62 @@ mod tests {
             Rect::new(Point::new(0, 0), Point::new(mm(20.0), mm(20.0))),
             layers,
         )
+    }
+
+    /// Lockstep batches (a batching solver, here the CPU sweep reference) give exactly the
+    /// routing of the one-net-at-a-time loop with A*, for every batching and window mode.
+    #[test]
+    fn lockstep_batches_match_sequential_routing() {
+        let mut b = board(2);
+        let mut seed = 0x0dd_ba11_u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        b.nets = (1..=7)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        for n in 1..=7 {
+            for _ in 0..2 + rnd(3) {
+                let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+                if b.pads
+                    .iter()
+                    .all(|p| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6))
+                {
+                    b.pads.push(pad(x, y, n, rnd(2) as u8));
+                }
+            }
+        }
+        for (batch, overlap, margin, conn) in [
+            (1, false, None, false),
+            (4, false, None, false),
+            (8, true, None, false),
+            (8, true, Some(8), false),
+            (8, true, Some(8), true),
+        ] {
+            let options = RouteOptions {
+                batch,
+                batch_overlap: overlap,
+                window_margin: margin,
+                connection_window: conn,
+                ..Default::default()
+            };
+            let want =
+                pollster::block_on(Router::new(CpuSolver, options.clone()).route(&b)).unwrap();
+            let lockstep = crate::SweepSolver {
+                batched: true,
+                ..Default::default()
+            };
+            let got = pollster::block_on(Router::new(lockstep, options).route(&b)).unwrap();
+            let what = format!("batch {batch}, overlap {overlap}, margin {margin:?}, conn {conn}");
+            assert!(!want.routed.is_empty(), "{what}");
+            assert_eq!(got.tracks, want.tracks, "{what}");
+            assert_eq!(got.vias, want.vias, "{what}");
+            assert_eq!(got.failed, want.failed, "{what}");
+            assert_eq!(got.iterations, want.iterations, "{what}");
+        }
     }
 
     #[test]

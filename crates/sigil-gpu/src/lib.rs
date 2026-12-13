@@ -6,8 +6,12 @@
 //! back after each batch tells us when the field has converged.
 //!
 //! This is the simplest correct GPU formulation and the baseline we benchmark against.
-//! Faster variants (frontier lists, delta-stepping, many nets per dispatch) are in ROADMAP.
+//!
+//! The router's batched path (ADR-0002) uses [`sweep`] instead: directional sweeps over
+//! many search windows per dispatch (`WavefrontSolver::solve_batch`).
 
 mod solver;
+pub mod sweep;
 
 pub use solver::{GpuError, GpuSolver};
+pub use sweep::BatchStats;

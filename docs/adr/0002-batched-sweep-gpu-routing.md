@@ -147,3 +147,37 @@ batches of 32 with conflict pairs apart, all DRC 0 / 0:
   A* rarely leaves them. m68k sequential with margin 20: 230 vias vs 191, so windows do
   cost quality on 4 layers; batched (margin 20, 32, conflict pairs apart): 213 vias, as
   without windows. No search needed the full-grid fallback on either board.
+
+### Follow-up: the WGSL kernel (2026-12-13)
+- `sigil_router::WindowProblem` is the unit of work: a net's window with per-cell step
+  costs as that net sees the board (own old copper removed, own pad bans lifted), its
+  sources, a CPU reference `solve_sweep` and a local `backtrace` equal to the grid one.
+- `WavefrontSolver::solve_batch` takes many problems; `batched()` makes the router route
+  a batch in **lockstep**: round k hands the solver the k-th search of every unfinished
+  net. Because a net's snapshot does not change during its batch, this equals the
+  one-net-at-a-time loop exactly (`lockstep_batches_match_sequential_routing`).
+- `sweep.wgsl`: three entry points (rows, columns, layer stacks), one thread per line,
+  forward then backward, no atomics (lines of one pass are disjoint); the host reads a
+  `changed` flag after 24 rounds, then every 8. Parity test: 25 problems incl. a
+  48-round maze, equal to the CPU cell for cell.
+- The via clean-up also goes through `solve_batch` (batches of one) on a batching
+  solver; the old Bellman-Ford remained only for `GpuSolver::batched = false`.
+
+| z80 | CPU | GPU (Bellman-Ford) | GPU (batched sweeps) |
+|---|---|---|---|
+| default (whole grid, `batch 1`), 203 vias | 6.1 s | 248.9 s | **80.8 s** |
+| preset (margin 20, connection windows, ≤ 100, batch 32), 221 vias | 6.4 s | 149.6 s | 39.7 s |
+| preset, PathFinder only (no clean-up) | 4.4 s | — | 14.7 s |
+
+Identical routing in every column. Not yet faster than CPU A*, and the numbers say why:
+1 556 `solve_batch` calls for 3 667 searches — **2.4 problems per call** — because a
+net's connections are routed one after another (tree growth), so a batch runs as many
+rounds as its biggest net has connections, and late PathFinder iterations reroute few
+nets. Each call costs ~10 ms: ~33 rounds × 3 dispatches with a whole row or column per
+thread, plus host round-trips, buffer creation and the CPU snapshot (`Congestion` add /
+remove per net per round). Next, by expected gain:
+1. Connection-based routing (route all 2-pin connections of a batch's nets at once,
+   negotiate them as PathFinder does nets) — the parallelism the GPU needs.
+2. Rows and columns as parallel min-plus scans in workgroup memory (GAMER).
+3. Persistent device buffers, convergence without host reads (indirect dispatch),
+   backtrace on the GPU.

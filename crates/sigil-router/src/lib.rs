@@ -17,6 +17,7 @@ pub mod error;
 pub mod grid;
 pub mod solver;
 pub mod sweep;
+pub mod window;
 
 pub use cpu::CpuSolver;
 pub use engine::{RouteOptions, RouteResult, Router};
@@ -24,3 +25,4 @@ pub use error::RouteError;
 pub use grid::{CellIdx, RoutingGrid};
 pub use solver::{DistanceField, INF, WaveRequest, WavefrontSolver};
 pub use sweep::{SweepSolver, SweepStats};
+pub use window::WindowProblem;

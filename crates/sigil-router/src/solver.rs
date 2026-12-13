@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use crate::{CellIdx, RouteError, RoutingGrid};
+use crate::{CellIdx, RouteError, RoutingGrid, WindowProblem};
 
 /// "Unreached" distance.
 pub const INF: u32 = u32::MAX;
@@ -72,6 +72,23 @@ pub trait WavefrontSolver {
         grid: &RoutingGrid,
         req: &WaveRequest,
     ) -> impl Future<Output = Result<DistanceField, RouteError>>;
+
+    /// Whether the router should hand this solver whole batches of searches
+    /// ([`Self::solve_batch`]) instead of one [`Self::solve`] at a time (ADR-0002).
+    fn batched(&self) -> bool {
+        false
+    }
+
+    /// Exact distance fields of many independent window problems at once (one per net of
+    /// a batch), each in its problem's local indexing. Must equal
+    /// [`WindowProblem::solve_sweep`] cell for cell. Default: the CPU reference.
+    fn solve_batch(
+        &mut self,
+        problems: &[WindowProblem],
+    ) -> impl Future<Output = Result<Vec<Vec<u32>>, RouteError>> {
+        let out = problems.iter().map(|p| p.solve_sweep().0).collect();
+        async move { Ok(out) }
+    }
 }
 
 /// Kind of move between neighbouring cells.

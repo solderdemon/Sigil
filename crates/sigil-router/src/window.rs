@@ -1,0 +1,297 @@
+//! A search window as a self-contained problem (ADR-0002): the per-cell step costs of one
+//! [`WaveRequest`] inside its window, with nothing left that depends on the router's
+//! state. This is what a batched solver uploads — one problem per net of a batch, each
+//! with its own costs (every net sees the board with only its *own* copper removed) —
+//! and what the router backtraces afterwards.
+//!
+//! Local cell index: `l · w · h + y · w + x`, relative to the window origin.
+
+use crate::{
+    CellIdx, RoutingGrid, WaveRequest,
+    grid::{BLOCKED, NO_OWNER},
+    solver::{INF, Step},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowProblem {
+    /// Window origin in grid cells.
+    pub x0: u32,
+    pub y0: u32,
+    pub w: u32,
+    pub h: u32,
+    pub nl: u32,
+    /// Grid size (to map local cells back to grid cells).
+    pub nx: u32,
+    pub ny: u32,
+    /// Cost of stepping *into* each cell horizontally, vertically and by a via
+    /// (`step_cost`, [`INF`] = impassable).
+    pub ch: Vec<u32>,
+    pub cv: Vec<u32>,
+    pub cz: Vec<u32>,
+    /// Local start cells (distance 0): the request's passable sources inside the window.
+    pub sources: Vec<u32>,
+}
+
+impl WindowProblem {
+    /// Snapshot of `req` on `grid` (its window, or the whole grid without one).
+    pub fn extract(grid: &RoutingGrid, req: &WaveRequest) -> Self {
+        let (x0, y0, x1, y1) = req.window.unwrap_or((0, 0, grid.nx - 1, grid.ny - 1));
+        let (x1, y1) = (x1.min(grid.nx - 1), y1.min(grid.ny - 1));
+        let mut p = Self {
+            x0,
+            y0,
+            w: x1 - x0 + 1,
+            h: y1 - y0 + 1,
+            nl: grid.nl,
+            nx: grid.nx,
+            ny: grid.ny,
+            ch: Vec::new(),
+            cv: Vec::new(),
+            cz: Vec::new(),
+            sources: Vec::new(),
+        };
+        // `step_cost` for every cell and kind of step, unrolled (this runs for every net
+        // of every batch, so it is hot): impassable → INF, else cost + direction extra or
+        // + via cost + via penalty, all saturating.
+        let n = p.len();
+        let (mut ch, mut cv, mut cz) = (vec![INF; n], vec![INF; n], vec![INF; n]);
+        let mut i = 0;
+        for l in 0..grid.nl {
+            let (eh, ev) = (
+                grid.dir_extra[2 * l as usize],
+                grid.dir_extra[2 * l as usize + 1],
+            );
+            for y in y0..=y1 {
+                let row = grid.idx(x0, y, l) as usize;
+                for g in row..row + p.w as usize {
+                    let (c, o) = (grid.cost[g], grid.owner[g]);
+                    if c != BLOCKED && (o == NO_OWNER || o == req.net) {
+                        ch[i] = c.saturating_add(eh);
+                        cv[i] = c.saturating_add(ev);
+                        cz[i] = c
+                            .saturating_add(req.via_cost)
+                            .saturating_add(grid.via_penalty[g]);
+                    }
+                    i += 1;
+                }
+            }
+        }
+        (p.ch, p.cv, p.cz) = (ch, cv, cz);
+        p.sources = req
+            .sources
+            .iter()
+            .filter(|&&s| grid.passable(s, req.net))
+            .filter_map(|&s| p.local(s))
+            .collect();
+        p.sources.sort_unstable();
+        p.sources.dedup();
+        p
+    }
+
+    pub fn len(&self) -> usize {
+        (self.w * self.h * self.nl) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn plane(&self) -> u32 {
+        self.w * self.h
+    }
+
+    /// Grid cell of local cell `i`.
+    pub fn global(&self, i: u32) -> CellIdx {
+        let (l, r) = (i / self.plane(), i % self.plane());
+        let (x, y) = (self.x0 + r % self.w, self.y0 + r / self.w);
+        (l * self.ny + y) * self.nx + x
+    }
+
+    /// Local cell of grid cell `c`, if it is inside the window.
+    pub fn local(&self, c: CellIdx) -> Option<u32> {
+        let plane = self.nx * self.ny;
+        let (l, r) = (c / plane, c % plane);
+        let (x, y) = (r % self.nx, r / self.nx);
+        let inside =
+            (self.x0..self.x0 + self.w).contains(&x) && (self.y0..self.y0 + self.h).contains(&y);
+        inside.then(|| l * self.plane() + (y - self.y0) * self.w + (x - self.x0))
+    }
+
+    /// Exact distance field by directional sweeps (the CPU reference of the WGSL kernel;
+    /// see [`crate::sweep`]). Returns the field and the number of rounds.
+    pub fn solve_sweep(&self) -> (Vec<u32>, u32) {
+        let (w, h, nl) = (self.w as usize, self.h as usize, self.nl as usize);
+        let plane = w * h;
+        let mut d = vec![INF; self.len()];
+        for &s in &self.sources {
+            d[s as usize] = 0;
+        }
+        // `d[to] = min(d[to], d[from] + c[to])`, exactly like the CPU solver's relaxation.
+        let relax = |d: &mut [u32], from: usize, to: usize, c: &[u32]| -> bool {
+            let df = d[from];
+            if df == INF {
+                return false;
+            }
+            let nd = df.saturating_add(c[to]);
+            if nd < d[to] {
+                d[to] = nd;
+                true
+            } else {
+                false
+            }
+        };
+        let (ch, cv, cz) = (&self.ch, &self.cv, &self.cz);
+        let mut rounds = 0u32;
+        loop {
+            rounds += 1;
+            let mut changed = false;
+            for l in 0..nl {
+                for y in 0..h {
+                    let row = l * plane + y * w;
+                    for x in 1..w {
+                        changed |= relax(&mut d, row + x - 1, row + x, ch);
+                    }
+                    for x in (0..w - 1).rev() {
+                        changed |= relax(&mut d, row + x + 1, row + x, ch);
+                    }
+                }
+            }
+            for l in 0..nl {
+                for x in 0..w {
+                    let col = l * plane + x;
+                    for y in 1..h {
+                        changed |= relax(&mut d, col + (y - 1) * w, col + y * w, cv);
+                    }
+                    for y in (0..h - 1).rev() {
+                        changed |= relax(&mut d, col + (y + 1) * w, col + y * w, cv);
+                    }
+                }
+            }
+            for r in 0..plane {
+                for l in 1..nl {
+                    changed |= relax(&mut d, (l - 1) * plane + r, l * plane + r, cz);
+                }
+                for l in (0..nl - 1).rev() {
+                    changed |= relax(&mut d, (l + 1) * plane + r, l * plane + r, cz);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (d, rounds)
+    }
+
+    /// Walk downhill from local `target` to a source and return the path as grid cells,
+    /// source first — the same path as [`crate::engine::backtrace`] on the full grid
+    /// (same neighbour order, same preference for going straight).
+    pub fn backtrace(&self, dist: &[u32], target: u32) -> Vec<CellIdx> {
+        let (w, plane) = (self.w, self.plane());
+        let mut path = vec![target];
+        let mut cur = target;
+        let mut last: Option<(Step, bool)> = None;
+        while dist[cur as usize] != 0 {
+            let d_cur = dist[cur as usize];
+            let (l, r) = (cur / plane, cur % plane);
+            let (x, y) = (r % w, r / w);
+            // Neighbour order of `solver::neighbours`: x-1, x+1, y-1, y+1, l-1, l+1.
+            let cands = [
+                (x > 0).then(|| (cur - 1, Step::H, false)),
+                (x + 1 < w).then(|| (cur + 1, Step::H, true)),
+                (y > 0).then(|| (cur - w, Step::V, false)),
+                (y + 1 < self.h).then(|| (cur + w, Step::V, true)),
+                (l > 0).then(|| (cur - plane, Step::Via, false)),
+                (l + 1 < self.nl).then(|| (cur + plane, Step::Via, true)),
+            ];
+            let c_into = |step| match step {
+                Step::H => self.ch[cur as usize],
+                Step::V => self.cv[cur as usize],
+                Step::Via => self.cz[cur as usize],
+            };
+            let mut chosen: Option<(u32, (Step, bool))> = None;
+            for (n, step, up) in cands.into_iter().flatten() {
+                let dn = dist[n as usize];
+                if dn == INF {
+                    continue;
+                }
+                if dn.checked_add(c_into(step)) == Some(d_cur)
+                    && (chosen.is_none() || last == Some((step, up)))
+                {
+                    chosen = Some((n, (step, up)));
+                }
+            }
+            let Some((n, dir)) = chosen else {
+                debug_assert!(false, "local backtrace stuck at cell {cur}");
+                break;
+            };
+            last = Some(dir);
+            path.push(n);
+            cur = n;
+        }
+        path.reverse();
+        path.into_iter().map(|i| self.global(i)).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CpuSolver, engine::backtrace, grid::BLOCKED};
+    use sigil_core::{Point, Rect, mm};
+
+    /// Local field = CPU field inside the window; local backtrace = grid backtrace.
+    #[test]
+    fn local_problem_matches_the_grid() {
+        let mut seed = 0x5eed_1234_u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(3.0), mm(2.2)));
+        for case in 0..150 {
+            let mut grid = RoutingGrid::new(area, mm(0.1), 1 + case % 3).unwrap();
+            for c in grid.cost.iter_mut() {
+                *c = match rnd() % 9 {
+                    0 => BLOCKED,
+                    1 | 2 => 20,
+                    _ => 10,
+                };
+            }
+            for v in grid.via_penalty.iter_mut() {
+                *v = if rnd().is_multiple_of(7) { INF } else { 0 };
+            }
+            grid.dir_extra.iter_mut().for_each(|e| *e = rnd() % 2 * 5);
+            let window = if case % 4 == 0 {
+                None
+            } else {
+                let (a, b) = (rnd() % grid.nx, rnd() % grid.nx);
+                let (c, d) = (rnd() % grid.ny, rnd() % grid.ny);
+                Some((a.min(b), c.min(d), a.max(b), c.max(d)))
+            };
+            let req = WaveRequest {
+                net: 0,
+                sources: (0..2).map(|_| rnd() % grid.len() as u32).collect(),
+                via_cost: 40,
+                targets: vec![],
+                min_step: 0,
+                window,
+            };
+            let full = CpuSolver.solve_sync(&grid, &req);
+            let p = WindowProblem::extract(&grid, &req);
+            let (local, _) = p.solve_sweep();
+            for (i, &d) in local.iter().enumerate() {
+                assert_eq!(d, full.dist[p.global(i as u32) as usize], "case {case}");
+            }
+            for (i, &d) in local.iter().enumerate().filter(|(_, d)| **d != INF) {
+                let t = p.global(i as u32);
+                assert_eq!(
+                    p.backtrace(&local, i as u32),
+                    backtrace(&grid, &req, &full, t),
+                    "case {case}, target {t}, dist {d}"
+                );
+            }
+        }
+    }
+}

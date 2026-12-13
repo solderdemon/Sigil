@@ -88,7 +88,12 @@ Order matters: each step unblocks the next.
            grow the window of a net that stays in conflict (`--window-margin`)
      - [x] Smaller windows for big nets: per-connection window (`--connection-window`),
            growth cap (`--window-max-margin`), via clean-up on the whole grid
-     - [ ] WGSL: sweeps as min-plus scans, many windows per dispatch, backtrace on GPU
+     - [x] WGSL: sweeps over many windows per dispatch (`shaders/sweep.wgsl`,
+           `solve_batch`), router lockstep batches; identical to CPU, parity-tested
+     - [ ] More problems per dispatch: route a net's connections in parallel
+           (connection-based routing) — today 2.4 problems per GPU call on z80
+     - [ ] Row/column sweeps as parallel min-plus scans in workgroup memory (today one
+           thread walks a whole row); persistent buffers; backtrace on the GPU
      - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
    - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
 6. **Usable from day one**
@@ -213,3 +218,16 @@ Order matters: each step unblocks the next.
   grid). Recommended preset for the GPU path: `--window-margin 20 --connection-window
   --window-max-margin 100 --batch 32 --batch-overlap`. Defaults unchanged.
   Next: the WGSL sweep kernel over many windows (ADR-0002).
+- 2026-12-13 — WGSL batched sweep kernel (`sigil-gpu::sweep`, ADR-0002): one dispatch per
+  pass (rows, columns, layers) over every window problem of a batch; `WindowProblem`
+  (`sigil-router::window`) is the self-contained snapshot a net sees (own copper removed,
+  own bans lifted) plus a local backtrace equal to the grid one. The router routes a batch
+  in lockstep when the solver is `batched()` (GPU by default): identical routing to the
+  one-net-at-a-time loop (test with the CPU sweep reference), GPU field = CPU field
+  (parity test incl. a 48-round maze). z80 default on GPU **80.8 s (was 248.9 s)**, same
+  203 vias; with the window/batch preset GPU 39.7 s vs CPU 6.4 s, identical 221 vias.
+  Why still slower than CPU A*: **1 556 GPU calls for 3 667 searches (2.4 per call)** —
+  a net's connections are routed one after another, so a batch waits for its biggest
+  net; each call costs ~10 ms (rows walked by one thread each, ~33 rounds, host flag
+  reads). Next: connection-based routing for parallelism, parallel scans, persistent
+  buffers.

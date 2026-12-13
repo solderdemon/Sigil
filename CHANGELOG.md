@@ -17,6 +17,12 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   backends) grows a net's window while it stays in conflict and falls back to the whole
   grid when no terminal is inside; `RouteResult::window_fallbacks`. `SweepSolver` takes
   its window from the request (`SweepSolver::new` and `SweepStats::fallbacks` removed).
+- Batched GPU path (ADR-0002): `WindowProblem` (window snapshot, CPU `solve_sweep`,
+  local `backtrace`), `WavefrontSolver::batched` / `solve_batch` (default: CPU sweeps),
+  WGSL `sweep.wgsl` behind `GpuSolver::solve_batch`. `GpuSolver::batched` defaults to
+  **true**: `--backend gpu` now routes in lockstep batches with sweeps — same routing,
+  z80 80.8 s instead of 248.9 s; set it to false for the old Bellman-Ford path.
+  `GpuSolver::batch_stats`. `SweepSolver::batched`; CLI `--backend sweep` uses it.
 - `RouteOptions::connection_window` and `window_max_margin` (CLI `--connection-window`,
   `--window-max-margin`): per-connection search windows and a cap on their growth.
   `RouteResult::pf_searches`, `pf_window_cells`, `grid_cells`; `bench` prints

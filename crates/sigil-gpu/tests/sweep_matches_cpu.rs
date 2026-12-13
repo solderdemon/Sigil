@@ -1,0 +1,114 @@
+//! The batched GPU sweep must produce exactly the CPU reference field of every problem
+//! (`WindowProblem::solve_sweep`). Skips (passes) when the machine has no GPU adapter.
+
+use sigil_core::{LayerId, Point, Rect, mm};
+use sigil_gpu::GpuSolver;
+use sigil_router::{INF, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem};
+
+fn rng(mut seed: u32) -> impl FnMut() -> u32 {
+    move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed
+    }
+}
+
+#[test]
+fn batched_gpu_sweep_equals_cpu() {
+    let Ok(mut gpu) = pollster::block_on(GpuSolver::new()) else {
+        eprintln!("no GPU adapter — skipping");
+        return;
+    };
+    let mut rnd = rng(0xfeed_beef);
+    let mut problems = Vec::new();
+
+    // Random grids: 1–4 layers, walls, expensive cells, via bans, saturating costs,
+    // preferred directions, windows (some with no source inside).
+    for case in 0..24u32 {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(6.0), mm(4.5)));
+        let mut grid = RoutingGrid::new(area, mm(0.1), 1 + case % 4).unwrap();
+        for c in grid.cost.iter_mut() {
+            *c = match rnd() % 12 {
+                0 => u32::MAX,
+                1 => 1_000_000,
+                2 | 3 => 20 + rnd() % 40,
+                _ => 10,
+            };
+        }
+        for v in grid.via_penalty.iter_mut() {
+            *v = match rnd() % 9 {
+                0 => INF,
+                1 => INF - 3,
+                2 => 250,
+                _ => 0,
+            };
+        }
+        for e in grid.dir_extra.iter_mut() {
+            *e = [0, 5, 15, u32::MAX][(rnd() % 4) as usize];
+        }
+        grid.owner.iter_mut().for_each(|o| {
+            if rnd().is_multiple_of(30) {
+                *o = 9;
+            }
+        });
+        let window = (case % 3 != 0).then(|| {
+            let (a, b) = (rnd() % grid.nx, rnd() % grid.nx);
+            let (c, d) = (rnd() % grid.ny, rnd() % grid.ny);
+            (a.min(b), c.min(d), a.max(b), c.max(d))
+        });
+        let req = WaveRequest {
+            net: case % 11,
+            sources: (0..1 + rnd() % 4)
+                .map(|_| rnd() % grid.len() as u32)
+                .collect(),
+            via_cost: 20 + rnd() % 400,
+            targets: vec![],
+            min_step: 0,
+            window,
+        };
+        problems.push(WindowProblem::extract(&grid, &req));
+    }
+
+    // A serpentine on one layer: the path turns ~40 times, so it needs many more rounds
+    // than one submit block.
+    let area = Rect::new(Point::new(0, 0), Point::new(mm(8.0), mm(8.0)));
+    let mut maze = RoutingGrid::new(area, mm(0.1), 1).unwrap();
+    maze.cost.iter_mut().for_each(|c| *c = 10);
+    for k in 0..39u32 {
+        let y = 2 * k + 1;
+        let gap = if k % 2 == 0 { maze.nx - 1 } else { 0 };
+        for x in (0..maze.nx).filter(|&x| x != gap) {
+            let c = maze.idx(x, y, 0) as usize;
+            maze.cost[c] = u32::MAX;
+        }
+    }
+    let req = WaveRequest {
+        net: 0,
+        sources: vec![maze.cell_of(Point::new(mm(0.05), mm(0.05)), LayerId(0))],
+        via_cost: 10,
+        targets: vec![],
+        min_step: 0,
+        window: None,
+    };
+    problems.push(WindowProblem::extract(&maze, &req));
+
+    let got = pollster::block_on(gpu.solve_batch(&problems)).unwrap();
+    assert_eq!(got.len(), problems.len());
+    for (i, (p, g)) in problems.iter().zip(&got).enumerate() {
+        let (want, rounds) = p.solve_sweep();
+        let diffs = want.iter().zip(g).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            diffs, 0,
+            "problem {i} ({}×{}×{}, {rounds} CPU rounds)",
+            p.w, p.h, p.nl
+        );
+    }
+    let maze_rounds = problems.last().unwrap().solve_sweep().1;
+    assert!(
+        maze_rounds > 16,
+        "the maze should need several submits ({maze_rounds})"
+    );
+    assert!(gpu.batch_stats.submits > 2, "{:?}", gpu.batch_stats);
+    eprintln!("batched sweep: {:?}", gpu.batch_stats);
+}
