@@ -138,5 +138,14 @@ fn batched_gpu_sweep_equals_cpu() {
         "the maze should need several submits ({maze_rounds})"
     );
     assert!(gpu.batch_stats.submits > 2, "{:?}", gpu.batch_stats);
+
+    // The device buffers persist: a smaller, reordered batch after a big one must not
+    // see anything the previous call left behind, and must not reallocate.
+    let again: Vec<WindowProblem> = problems.iter().rev().step_by(3).cloned().collect();
+    let got = pollster::block_on(gpu.solve_batch(&again)).unwrap();
+    for (i, (p, g)) in again.iter().zip(&got).enumerate() {
+        assert_eq!(&p.solve_sweep().0, g, "second call, problem {i}");
+    }
+    assert_eq!(gpu.batch_stats.reallocs, 1, "{:?}", gpu.batch_stats);
     eprintln!("batched sweep: {:?}", gpu.batch_stats);
 }

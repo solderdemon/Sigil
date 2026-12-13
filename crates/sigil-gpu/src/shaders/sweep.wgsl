@@ -11,6 +11,8 @@
 // saturating addition, so a workgroup scans a line in O(log n) steps. One scan gives
 // exactly what the serial walk "d[k] = min(d[k], d[k-1] + c[k])" gives, so rounds — and
 // the field — are those of the CPU reference.
+// Step costs follow `WindowProblem::{ch, cv, cz}`: cost + direction extra of the layer
+// (rows, columns), cost + via cost + via penalty (stacks), all saturating.
 // Work items of one dispatch touch disjoint cells, so `dist` needs no atomics. Rounds
 // repeat until a whole block of rounds changes nothing (the host reads `changed`).
 //
@@ -38,7 +40,12 @@ struct Params {
     stride_rows: u32,
     stride_cols: u32,
     stride_xys: u32,
-    _pad: u32,
+    // Cells over all problems, and sources (init / seed passes).
+    total_cells: u32,
+    n_sources: u32,
+    stride_cells: u32,
+    _pad0: u32,
+    _pad1: u32,
 }
 
 struct Meta {
@@ -50,19 +57,26 @@ struct Meta {
     rows_start: u32,
     cols_start: u32,
     xys_start: u32,
-    _pad: u32,
+    via_cost: u32,
+    // First entry of this problem's per-layer (horizontal, vertical) extras.
+    extra_start: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> metas: array<Meta>;
-@group(0) @binding(2) var<storage, read> ch: array<u32>;
-@group(0) @binding(3) var<storage, read> cv: array<u32>;
-@group(0) @binding(4) var<storage, read> cz: array<u32>;
+@group(0) @binding(2) var<storage, read> cost: array<u32>;
+@group(0) @binding(3) var<storage, read> via_penalty: array<u32>;
+@group(0) @binding(4) var<storage, read> extras: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read_write> dist: array<u32>;
 @group(0) @binding(6) var<storage, read_write> changed: atomic<u32>;
 @group(0) @binding(7) var<storage, read_write> row_dirty: array<atomic<u32>>;
 @group(0) @binding(8) var<storage, read_write> col_dirty: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read_write> xy_dirty: array<atomic<u32>>;
+// Per source: cell, its row, column and stack (work item indices).
+@group(0) @binding(10) var<storage, read> sources: array<vec4<u32>>;
 
 // Cell (l, y, x) of problem `m` was lowered by a pass of `kind`: mark the other two lines
 // through it.
@@ -93,20 +107,13 @@ fn problem_of(t: u32, kind: u32) -> u32 {
     return lo;
 }
 
-fn cost(kind: u32, i: u32) -> u32 {
-    if (kind == 0u) { return ch[i]; }
-    if (kind == 1u) { return cv[i]; }
-    return cz[i];
-}
-
-// d[to] = min(d[to], d[from] + c[to]); returns whether d[to] dropped.
-fn relax(src: u32, dst: u32, kind: u32) -> bool {
+// d[to] = min(d[to], d[from] + c); returns whether d[to] dropped.
+fn relax(src: u32, dst: u32, c: u32) -> bool {
     let df = dist[src];
     if (df == INF) {
         return false;
     }
-    let c = cost(kind, dst);
-    let nd = select(df + c, INF, df > INF - c);
+    let nd = sadd(df, c);
     if (nd < dist[dst]) {
         dist[dst] = nd;
         return true;
@@ -114,18 +121,24 @@ fn relax(src: u32, dst: u32, kind: u32) -> bool {
     return false;
 }
 
+fn via_step(m: Meta, i: u32) -> u32 {
+    return sadd(sadd(cost[i], m.via_cost), via_penalty[i]);
+}
+
 // Layers up, then down, of the stack at (x, y) of problem `m` (`base` = its layer 0).
 fn sweep_stack(m: Meta, base: u32, y: u32, x: u32) {
     let stride = m.w * m.h;
     var hit = false;
     for (var k = 1u; k < m.nl; k++) {
-        if (relax(base + (k - 1u) * stride, base + k * stride, 2u)) {
+        let to = base + k * stride;
+        if (relax(base + (k - 1u) * stride, to, via_step(m, to))) {
             mark(m, 2u, k, y, x);
             hit = true;
         }
     }
     for (var k = m.nl - 1u; k > 0u; k--) {
-        if (relax(base + k * stride, base + (k - 1u) * stride, 2u)) {
+        let to = base + (k - 1u) * stride;
+        if (relax(base + k * stride, to, via_step(m, to))) {
             mark(m, 2u, k - 1u, y, x);
             hit = true;
         }
@@ -156,6 +169,8 @@ var<workgroup> line_hit: atomic<u32>;
 var<workgroup> line_go: u32;
 var<workgroup> line_meta: Meta;
 var<workgroup> line_fix: vec2<u32>;
+// Direction extra of the line's layer.
+var<workgroup> line_add: u32;
 
 // One direction over the line: position q of the walk is cell `base + pos·stride` with
 // pos = q, or len - 1 - q when `rev`. Returns whether this thread lowered a distance.
@@ -164,6 +179,7 @@ fn scan_line(lid: u32, info: vec4<u32>, rev: bool) -> bool {
     let stride = info.y;
     let len = info.z;
     let kind = info.w;
+    let add = line_add;
     var hit = false;
     var carry = INF; // distance of the cell before this tile
     for (var start = 0u; start < len; start += TILE) {
@@ -178,7 +194,7 @@ fn scan_line(lid: u32, info: vec4<u32>, rev: bool) -> bool {
             if (q < len) {
                 let pos = select(q, len - 1u - q, rev);
                 let i = base + pos * stride;
-                cs[k] = cost(kind, i);
+                cs[k] = sadd(cost[i], add);
                 ds[k] = dist[i];
             }
             f = then(f, vec2<u32>(cs[k], ds[k]));
@@ -263,6 +279,7 @@ fn relax_rows(
         line = vec4<u32>(m.off + l * m.w * m.h + y * m.w, 1u, m.w, 0u);
         line_meta = m;
         line_fix = vec2<u32>(l, y);
+        line_add = extras[m.extra_start + l].x;
         line_go = atomicExchange(&row_dirty[t], 0u);
         atomicStore(&line_hit, 0u);
     }
@@ -286,6 +303,7 @@ fn relax_cols(
         line = vec4<u32>(m.off + l * m.w * m.h + x, m.w, m.h, 1u);
         line_meta = m;
         line_fix = vec2<u32>(l, x);
+        line_add = extras[m.extra_start + l].y;
         line_go = atomicExchange(&col_dirty[t], 0u);
         atomicStore(&line_hit, 0u);
     }
@@ -304,4 +322,26 @@ fn relax_vias(@builtin(global_invocation_id) gid: vec3<u32>) {
     let m = metas[problem_of(t, 2u)];
     let r = t - m.xys_start;
     sweep_stack(m, m.off + r, r / m.w, r % m.w);
+}
+
+// Before the first round: every distance INF (the dirty flags are cleared by the host).
+@compute @workgroup_size(WG)
+fn init(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.y * p.stride_cells + gid.x;
+    if (t < p.total_cells) {
+        dist[t] = INF;
+    }
+}
+
+// Then: sources at 0, their lines dirty.
+@compute @workgroup_size(WG)
+fn seed(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let t = gid.x;
+    if (t < p.n_sources) {
+        let s = sources[t];
+        dist[s.x] = 0u;
+        atomicStore(&row_dirty[s.y], 1u);
+        atomicStore(&col_dirty[s.z], 1u);
+        atomicStore(&xy_dirty[s.w], 1u);
+    }
 }

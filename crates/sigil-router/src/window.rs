@@ -23,11 +23,16 @@ pub struct WindowProblem {
     /// Grid size (to map local cells back to grid cells).
     pub nx: u32,
     pub ny: u32,
-    /// Cost of stepping *into* each cell horizontally, vertically and by a via
-    /// (`step_cost`, [`INF`] = impassable).
-    pub ch: Vec<u32>,
-    pub cv: Vec<u32>,
-    pub cz: Vec<u32>,
+    /// Cost of entering each cell ([`INF`] = impassable for this request) and its via
+    /// penalty. The step costs of `step_cost` follow from these and the constants below
+    /// ([`Self::ch`], [`Self::cv`], [`Self::cz`]), so a batched solver uploads two arrays,
+    /// not three.
+    pub cost: Vec<u32>,
+    pub via_penalty: Vec<u32>,
+    /// Per layer: extra cost of a horizontal / vertical step (`RoutingGrid::dir_extra`).
+    pub dir_extra: Vec<[u32; 2]>,
+    /// Cost of a layer change (`WaveRequest::via_cost`).
+    pub via_cost: u32,
     /// Local start cells (distance 0): the request's passable sources inside the window.
     pub sources: Vec<u32>,
 }
@@ -45,38 +50,37 @@ impl WindowProblem {
             nl: grid.nl,
             nx: grid.nx,
             ny: grid.ny,
-            ch: Vec::new(),
-            cv: Vec::new(),
-            cz: Vec::new(),
+            cost: Vec::new(),
+            via_penalty: Vec::new(),
+            dir_extra: (0..grid.nl as usize)
+                .map(|l| [grid.dir_extra[2 * l], grid.dir_extra[2 * l + 1]])
+                .collect(),
+            via_cost: req.via_cost,
             sources: Vec::new(),
         };
-        // `step_cost` for every cell and kind of step, unrolled (this runs for every net
-        // of every batch, so it is hot): impassable → INF, else cost + direction extra or
-        // + via cost + via penalty, all saturating.
+        // Passability of `step_cost` (this runs for every problem of every batch, so it
+        // is hot): impassable → INF, else the grid cost.
         let n = p.len();
-        let (mut ch, mut cv, mut cz) = (vec![INF; n], vec![INF; n], vec![INF; n]);
-        let mut i = 0;
+        let (mut cost, mut vp) = (Vec::with_capacity(n), Vec::with_capacity(n));
         for l in 0..grid.nl {
-            let (eh, ev) = (
-                grid.dir_extra[2 * l as usize],
-                grid.dir_extra[2 * l as usize + 1],
-            );
             for y in y0..=y1 {
-                let row = grid.idx(x0, y, l) as usize;
-                for g in row..row + p.w as usize {
-                    let (c, o) = (grid.cost[g], grid.owner[g]);
-                    if c != BLOCKED && (o == NO_OWNER || o == req.net) {
-                        ch[i] = c.saturating_add(eh);
-                        cv[i] = c.saturating_add(ev);
-                        cz[i] = c
-                            .saturating_add(req.via_cost)
-                            .saturating_add(grid.via_penalty[g]);
-                    }
-                    i += 1;
-                }
+                let row = grid.idx(x0, y, l) as usize..grid.idx(x1, y, l) as usize + 1;
+                cost.extend(
+                    grid.cost[row.clone()]
+                        .iter()
+                        .zip(&grid.owner[row.clone()])
+                        .map(|(&c, &o)| {
+                            if c != BLOCKED && (o == NO_OWNER || o == req.net) {
+                                c
+                            } else {
+                                INF
+                            }
+                        }),
+                );
+                vp.extend_from_slice(&grid.via_penalty[row]);
             }
         }
-        (p.ch, p.cv, p.cz) = (ch, cv, cz);
+        (p.cost, p.via_penalty) = (cost, vp);
         p.sources = req
             .sources
             .iter()
@@ -86,6 +90,26 @@ impl WindowProblem {
         p.sources.sort_unstable();
         p.sources.dedup();
         p
+    }
+
+    /// Cost of entering local cell `i` by a horizontal step (`step_cost`, saturating).
+    #[inline]
+    pub fn ch(&self, i: usize) -> u32 {
+        self.cost[i].saturating_add(self.dir_extra[i / self.plane() as usize][0])
+    }
+
+    /// … by a vertical step.
+    #[inline]
+    pub fn cv(&self, i: usize) -> u32 {
+        self.cost[i].saturating_add(self.dir_extra[i / self.plane() as usize][1])
+    }
+
+    /// … by a via.
+    #[inline]
+    pub fn cz(&self, i: usize) -> u32 {
+        self.cost[i]
+            .saturating_add(self.via_cost)
+            .saturating_add(self.via_penalty[i])
     }
 
     pub fn len(&self) -> usize {
@@ -127,12 +151,12 @@ impl WindowProblem {
             d[s as usize] = 0;
         }
         // `d[to] = min(d[to], d[from] + c[to])`, exactly like the CPU solver's relaxation.
-        let relax = |d: &mut [u32], from: usize, to: usize, c: &[u32]| -> bool {
+        let relax = |d: &mut [u32], from: usize, to: usize, c: &dyn Fn(usize) -> u32| -> bool {
             let df = d[from];
             if df == INF {
                 return false;
             }
-            let nd = df.saturating_add(c[to]);
+            let nd = df.saturating_add(c(to));
             if nd < d[to] {
                 d[to] = nd;
                 true
@@ -140,7 +164,7 @@ impl WindowProblem {
                 false
             }
         };
-        let (ch, cv, cz) = (&self.ch, &self.cv, &self.cz);
+        let (ch, cv, cz) = (|i| self.ch(i), |i| self.cv(i), |i| self.cz(i));
         let mut rounds = 0u32;
         loop {
             rounds += 1;
@@ -149,10 +173,10 @@ impl WindowProblem {
                 for y in 0..h {
                     let row = l * plane + y * w;
                     for x in 1..w {
-                        changed |= relax(&mut d, row + x - 1, row + x, ch);
+                        changed |= relax(&mut d, row + x - 1, row + x, &ch);
                     }
                     for x in (0..w - 1).rev() {
-                        changed |= relax(&mut d, row + x + 1, row + x, ch);
+                        changed |= relax(&mut d, row + x + 1, row + x, &ch);
                     }
                 }
             }
@@ -160,19 +184,19 @@ impl WindowProblem {
                 for x in 0..w {
                     let col = l * plane + x;
                     for y in 1..h {
-                        changed |= relax(&mut d, col + (y - 1) * w, col + y * w, cv);
+                        changed |= relax(&mut d, col + (y - 1) * w, col + y * w, &cv);
                     }
                     for y in (0..h - 1).rev() {
-                        changed |= relax(&mut d, col + (y + 1) * w, col + y * w, cv);
+                        changed |= relax(&mut d, col + (y + 1) * w, col + y * w, &cv);
                     }
                 }
             }
             for r in 0..plane {
                 for l in 1..nl {
-                    changed |= relax(&mut d, (l - 1) * plane + r, l * plane + r, cz);
+                    changed |= relax(&mut d, (l - 1) * plane + r, l * plane + r, &cz);
                 }
                 for l in (0..nl - 1).rev() {
-                    changed |= relax(&mut d, (l + 1) * plane + r, l * plane + r, cz);
+                    changed |= relax(&mut d, (l + 1) * plane + r, l * plane + r, &cz);
                 }
             }
             if !changed {
@@ -204,9 +228,9 @@ impl WindowProblem {
                 (l + 1 < self.nl).then(|| (cur + plane, Step::Via, true)),
             ];
             let c_into = |step| match step {
-                Step::H => self.ch[cur as usize],
-                Step::V => self.cv[cur as usize],
-                Step::Via => self.cz[cur as usize],
+                Step::H => self.ch(cur as usize),
+                Step::V => self.cv(cur as usize),
+                Step::Via => self.cz(cur as usize),
             };
             let mut chosen: Option<(u32, (Step, bool))> = None;
             for (n, step, up) in cands.into_iter().flatten() {

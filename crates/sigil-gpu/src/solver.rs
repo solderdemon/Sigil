@@ -99,14 +99,6 @@ impl GpuSolver {
         &self.adapter_info
     }
 
-    pub(crate) fn device(&self) -> &wgpu::Device {
-        &self.device
-    }
-
-    pub(crate) fn queue(&self) -> &wgpu::Queue {
-        &self.queue
-    }
-
     pub(crate) async fn read_u32s(&self, buf: &wgpu::Buffer) -> Result<Vec<u32>, GpuError> {
         let (tx, rx) = futures_channel::oneshot::channel();
         buf.map_async(wgpu::MapMode::Read, .., move |r| {
@@ -291,7 +283,10 @@ impl WavefrontSolver for GpuSolver {
         problems: &[WindowProblem],
     ) -> Result<Vec<Vec<u32>>, RouteError> {
         let mut stats = std::mem::take(&mut self.batch_stats);
-        let out = self.sweep.solve(self, problems, &mut stats).await;
+        let out = self
+            .sweep
+            .solve(&self.device, &self.queue, problems, &mut stats)
+            .await;
         self.batch_stats = stats;
         Ok(out?)
     }

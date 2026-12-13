@@ -96,8 +96,12 @@ Order matters: each step unblocks the next.
            vs 221 with tree growth; m68k 219 vs 212)
      - [x] Row/column sweeps as parallel min-plus scans in workgroup memory, and dirty
            lines (only lines a cell of which another pass lowered are relaxed)
-     - [ ] Persistent device buffers, delta uploads, backtrace on the GPU — ~80 % of the
-           GPU time is now inside `solve_batch` creating buffers and moving fields
+     - [x] Persistent device buffers (grow-only), one cost array + via penalty per
+           problem instead of three step-cost arrays, distances/dirty flags set on the GPU
+     - [ ] Cut the per-round cost: the kernel loop is ~75 % of GPU time; an idle round
+           (all lines clean) still costs ~0.3 ms — worklists / indirect dispatch, fewer
+           host reads of `changed`
+     - [ ] Backtrace on the GPU — low priority: readback is ~5 % of GPU time
      - [ ] Pick serial walk vs scan per line length (serial wins on short windows)
      - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
    - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
@@ -259,3 +263,17 @@ Order matters: each step unblocks the next.
   8.2 of the 10 s are inside `solve_batch`, ~62 ms per call: per-call buffers and ~10 GB
   of cost/field traffic through the host. Next: persistent buffers + delta uploads,
   backtrace on the GPU, batched via clean-up. CPU A* is still 4.4–6.5 s.
+- 2026-12-13 — Persistent GPU buffers. A probe of `solve_batch` (z80, connections,
+  PathFinder only) showed prep/upload 2.0 s, kernel loop 6.0 s, readback 0.3 s — the
+  kernel dominates, not transfers, so the GPU backtrace was dropped for now. Done:
+  `WindowProblem` holds one cost array + via penalty (+ per-layer direction extras and the
+  via cost) instead of `ch`/`cv`/`cz` — step costs are computed on the fly, CPU and WGSL
+  alike; device buffers persist and only grow (power of two), problems are written
+  straight into them, distances and source dirty flags are set by two small kernels.
+  Parity test now also makes a second, smaller call on the same buffers. Routing
+  identical. GPU z80: default 38.0 → **28.9 s**, preset 21.3 → 17.3 s, preset +
+  connections 20.6 → **16.5 s** (PathFinder only 10.0 → 7.7 s; CPU 5.0 s); m68k preset +
+  connections 117.6 → 90.0 s. Learned: an idle round (nothing dirty) still costs ~0.28 ms
+  in dispatches over every line; with ~43 rounds per call that is ~25 % of the kernel
+  time. Next: per-round cost (worklists of dirty lines, indirect dispatch), batched via
+  clean-up, Steiner sharing for connections.

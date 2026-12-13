@@ -242,3 +242,29 @@ TODO. Of the 10 s of connection PathFinder, 8.2 s are inside `solve_batch` (~62 
 call): buffers created per call, three cost arrays uploaded and the whole field read back
 — ~10 GB through the host on z80. Next: persistent device buffers with delta uploads and
 a backtrace on the GPU (read back paths, not fields); batching the via clean-up.
+
+### Follow-up: persistent buffers (2026-12-13)
+Probe of `solve_batch` on z80 (connections, PathFinder only, 133 calls): prep and upload
+2.0 s, kernel loop 6.0 s, readback 0.3 s; default options (4 497 calls): 6.8 / 24.5 /
+1.6 s. Transfers were not the main cost, so:
+- `WindowProblem` stores the cell cost (INF when impassable for the request), the via
+  penalty, per-layer direction extras and the via cost; `ch`/`cv`/`cz` are computed on the
+  fly (CPU reference and WGSL, both saturating). One array less to extract, upload and read.
+- Device buffers persist in `SweepKernel` and grow to the next power of two when a batch
+  does not fit; each problem is written straight into them. Distances are set to INF and
+  the sources' lines marked dirty by two small kernels (`init`, `seed`). One explicit
+  bind-group layout serves all five pipelines.
+- A backtrace on the GPU (read back paths instead of fields) is postponed: readback is
+  ~5 % of the GPU time.
+
+| z80, GPU | before | persistent |
+|---|---|---|
+| default | 38.0 s | **28.9 s** |
+| preset | 21.3 s | 17.3 s |
+| preset + connections | 20.6 s | **16.5 s** |
+| preset + connections, PathFinder only (CPU 5.0 s) | 10.0 s | 7.7 s |
+
+m68k, preset + connections: 117.6 s → 90.0 s. Routing identical.
+Forcing 64 rounds in the first submit added 3 920 rounds and 1.1 s: an idle round (no
+dirty line) costs ~0.28 ms, because every dispatch still launches a workgroup per line.
+That fixed cost is next (dirty-line worklists with indirect dispatch, fewer host reads).
