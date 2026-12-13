@@ -177,7 +177,43 @@ nets. Each call costs ~10 ms: ~33 rounds × 3 dispatches with a whole row or col
 thread, plus host round-trips, buffer creation and the CPU snapshot (`Congestion` add /
 remove per net per round). Next, by expected gain:
 1. Connection-based routing (route all 2-pin connections of a batch's nets at once,
-   negotiate them as PathFinder does nets) — the parallelism the GPU needs.
+   negotiate them as PathFinder does nets) — the parallelism the GPU needs. Done, see below.
 2. Rows and columns as parallel min-plus scans in workgroup memory (GAMER).
 3. Persistent device buffers, convergence without host reads (indirect dispatch),
    backtrace on the GPU.
+
+### Follow-up: connection-based routing (2026-12-13)
+`RouteOptions::connections` (`--connections`): a net's terminals are split into 2-pin
+connections along a Manhattan minimum spanning tree between pads, and every connection of
+every net in a batch is searched at once, terminal to terminal, against the batch's
+snapshot. PathFinder still negotiates *nets* (footprints, conflicts, history are per net);
+only the search changes. Lockstep = sequential stays exact (the test covers both modes);
+the via clean-up still grows trees.
+
+z80, preset (margin 20, connection windows ≤ 100, batch 32, conflict pairs apart), DRC 0/0
+everywhere, CPU and GPU identical:
+
+| z80 | Iter. | Vias | Length | GPU calls (PathFinder) | Problems / call | Rounds | CPU | GPU |
+|---|---|---|---|---|---|---|---|---|
+| tree growth | 18 | 221 | 10 140 mm | 1 556 | 2.4 | 51 024 | 6.5 s | 40.1 s |
+| connections | 29 | 279 | 10 857 mm | **133** | **39** | **5 664** | 6.9 s | 34.7 s |
+| tree growth, no clean-up | 18 | 277 | 9 611 mm | | | | 4.4 s | 14.9 s |
+| connections, no clean-up | 29 | 351 | 10 402 mm | | | | 5.0 s | 13.6 s |
+
+m68k, same preset: tree growth 212 vias / 28 466 mm / 15 iterations; connections 219 vias /
+28 563 mm / 16 iterations (CPU 35.9 s, GPU 180.7 s, identical).
+
+Reading:
+- The parallelism is there: 12× fewer GPU calls, 9× fewer sweep rounds, 7× fewer host
+  round-trips. But GPU time barely moves (PathFinder 14.9 → 13.6 s): 11.8 s of it is
+  inside the kernel, 2.1 ms per round instead of 0.24 ms. Each round now walks 16× more
+  cells, one thread per row/column, so the **serial line walk is the bottleneck** — step 2
+  (parallel min-plus scans in workgroup memory) is next, and only now worth doing.
+- With connections the via clean-up dominates the GPU call count (~900 of 1 037 calls on
+  z80, one net per call): it needs batching too.
+- Quality: on z80 connections cost 26 % more vias and 7 % more length and 11 more
+  iterations — without Steiner sharing, connections of one net (power, buses) run side by
+  side or cross each other's way. On m68k the cost is small (+3 % vias). To fix before it
+  can become the GPU default: let a connection reuse its own net's copper (e.g. the net's
+  previous route as cheap cells, or a second round from the partial tree).
+

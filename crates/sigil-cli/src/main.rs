@@ -67,6 +67,10 @@ enum Cmd {
         /// Upper bound (cells) for a window margin grown by conflicts.
         #[arg(long)]
         window_max_margin: Option<u32>,
+        /// Route every 2-pin connection of a net at once (MST between pads) instead of
+        /// growing a tree one connection at a time (ADR-0002).
+        #[arg(long)]
+        connections: bool,
     },
     /// Print a summary of a board file.
     Info {
@@ -132,6 +136,10 @@ enum Cmd {
         /// Upper bound (cells) for a window margin grown by conflicts.
         #[arg(long)]
         window_max_margin: Option<u32>,
+        /// Route every 2-pin connection of a net at once (MST between pads) instead of
+        /// growing a tree one connection at a time (ADR-0002).
+        #[arg(long)]
+        connections: bool,
     },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
@@ -171,6 +179,7 @@ fn main() -> Result<()> {
             window_margin,
             connection_window,
             window_max_margin,
+            connections,
         } => {
             let mut board = load(&input)?;
             let options = RouteOptions {
@@ -185,6 +194,7 @@ fn main() -> Result<()> {
                 window_margin,
                 connection_window,
                 window_max_margin,
+                connections,
                 ..Default::default()
             };
             let t = Instant::now();
@@ -313,6 +323,7 @@ fn main() -> Result<()> {
             window_margin,
             connection_window,
             window_max_margin,
+            connections,
         } => {
             let total = Instant::now();
             let t = Instant::now();
@@ -331,6 +342,7 @@ fn main() -> Result<()> {
                 window_margin,
                 connection_window,
                 window_max_margin,
+                connections,
                 ..Default::default()
             };
             let t = Instant::now();

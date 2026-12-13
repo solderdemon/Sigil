@@ -90,8 +90,10 @@ Order matters: each step unblocks the next.
            growth cap (`--window-max-margin`), via clean-up on the whole grid
      - [x] WGSL: sweeps over many windows per dispatch (`shaders/sweep.wgsl`,
            `solve_batch`), router lockstep batches; identical to CPU, parity-tested
-     - [ ] More problems per dispatch: route a net's connections in parallel
-           (connection-based routing) — today 2.4 problems per GPU call on z80
+     - [x] More problems per dispatch: route a net's connections in parallel
+           (connection-based routing, `--connections`): 2.4 → 39 problems per GPU call on z80
+     - [ ] Connection routing keeps quality: Steiner sharing inside a net (z80 279 vias
+           vs 221 with tree growth; m68k 219 vs 212)
      - [ ] Row/column sweeps as parallel min-plus scans in workgroup memory (today one
            thread walks a whole row); persistent buffers; backtrace on the GPU
      - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
@@ -231,3 +233,13 @@ Order matters: each step unblocks the next.
   net; each call costs ~10 ms (rows walked by one thread each, ~33 rounds, host flag
   reads). Next: connection-based routing for parallelism, parallel scans, persistent
   buffers.
+- 2026-12-13 — Connection-based routing (`RouteOptions::connections`, `--connections`,
+  ADR-0002): a net's pads are split along a Manhattan MST and all 2-pin connections of a
+  batch are searched in one `solve_batch`; PathFinder still negotiates nets. Lockstep =
+  sequential stays exact (test covers it), CPU = GPU on both boards, DRC 0/0. z80 preset:
+  **133 GPU calls instead of 1 556 (39 problems per call)**, 9× fewer sweep rounds — but
+  GPU only 40.1 → 34.7 s, because the kernel is now the bottleneck (11.8 s of 13.6 s
+  PathFinder time, 2.1 ms per round: one thread walks a whole row). Quality cost: z80 279
+  vias / 10 857 mm / 29 iterations vs 221 / 10 140 / 18; m68k 219 vs 212. Default
+  unchanged. Next: parallel min-plus scans in the kernel (now worth it), batched via
+  clean-up (~900 of 1 037 GPU calls with connections), Steiner sharing for connections.
