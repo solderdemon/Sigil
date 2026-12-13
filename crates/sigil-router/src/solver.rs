@@ -57,7 +57,11 @@ pub struct DistanceField {
 /// `grid.dir_extra[2l]` for a horizontal step or `grid.dir_extra[2l + 1]` for a vertical
 /// one (preferred routing direction per layer); a layer change instead adds
 /// `via_cost + grid.via_penalty[c]`. All saturating, so `via_penalty == INF` bans layer
-/// changes into `c`. Neighbourhood: 4 in-plane + up/down layer. Cells outside
+/// changes into `c`. Neighbourhood: 4 in-plane + up/down layer; with `grid.diagonal` also
+/// the 4 diagonal neighbours: a 45° step costs [`diag_cost`]`(cost[c])` +
+/// `grid.diag_extra[l]` and is allowed only if both cells it cuts past, `(from.x, to.y)`
+/// and `(to.x, from.y)`, are passable (no corner cutting — that is what keeps diagonal
+/// segments clear of pads and of other nets, see `engine`). Cells outside
 /// `WaveRequest::window` are impassable.
 pub trait WavefrontSolver {
     fn name(&self) -> &str;
@@ -100,13 +104,25 @@ pub enum Step {
     V,
     /// Layer change (a via).
     Via,
+    /// 45° in-plane step (only with `RoutingGrid::diagonal`).
+    D,
+}
+
+/// Cost of a 45° step into a cell of cost `c`: `c + ⌊29c / 70⌋` ≈ `c·√2` (29/70 =
+/// 0.41429), saturating, in integer arithmetic that never overflows (also in WGSL).
+#[inline]
+pub fn diag_cost(c: u32) -> u32 {
+    if c == INF {
+        return INF;
+    }
+    c.saturating_add((c / 70) * 29 + (c % 70) * 29 / 70)
 }
 
 /// Neighbours of `i` (no passability check).
 pub fn neighbours(grid: &RoutingGrid, i: CellIdx) -> impl Iterator<Item = (CellIdx, Step)> {
     let (x, y, l) = grid.coords(i);
     let plane = grid.nx * grid.ny;
-    let mut out: [(CellIdx, Step); 6] = [(0, Step::H); 6];
+    let mut out: [(CellIdx, Step); 10] = [(0, Step::H); 10];
     let mut n = 0;
     let mut push = |c: CellIdx, s: Step| {
         out[n] = (c, s);
@@ -124,6 +140,22 @@ pub fn neighbours(grid: &RoutingGrid, i: CellIdx) -> impl Iterator<Item = (CellI
     if y + 1 < grid.ny {
         push(i + grid.nx, Step::V);
     }
+    if grid.diagonal {
+        // (-1, -1), (+1, -1), (-1, +1), (+1, +1).
+        let (w, e, n, s) = (x > 0, x + 1 < grid.nx, y > 0, y + 1 < grid.ny);
+        if w && n {
+            push(i - grid.nx - 1, Step::D);
+        }
+        if e && n {
+            push(i - grid.nx + 1, Step::D);
+        }
+        if w && s {
+            push(i + grid.nx - 1, Step::D);
+        }
+        if e && s {
+            push(i + grid.nx + 1, Step::D);
+        }
+    }
     if l > 0 {
         push(i - plane, Step::Via);
     }
@@ -133,9 +165,15 @@ pub fn neighbours(grid: &RoutingGrid, i: CellIdx) -> impl Iterator<Item = (CellI
     out.into_iter().take(n)
 }
 
-/// Cost of stepping into `to` by `step`. `None` if impassable.
+/// Cost of stepping from its neighbour `from` into `to` by `step`. `None` if impassable.
 #[inline]
-pub fn step_cost(grid: &RoutingGrid, req: &WaveRequest, to: CellIdx, step: Step) -> Option<u32> {
+pub fn step_cost(
+    grid: &RoutingGrid,
+    req: &WaveRequest,
+    from: CellIdx,
+    to: CellIdx,
+    step: Step,
+) -> Option<u32> {
     if !grid.passable(to, req.net) || !req.in_window(grid, to) {
         return None;
     }
@@ -147,5 +185,16 @@ pub fn step_cost(grid: &RoutingGrid, req: &WaveRequest, to: CellIdx, step: Step)
         Step::Via => c
             .saturating_add(req.via_cost)
             .saturating_add(grid.via_penalty[to as usize]),
+        Step::D => {
+            // The two cells the diagonal cuts past (same layer, inside any window that
+            // holds both ends).
+            let (fx, fy, _) = grid.coords(from);
+            let (tx, ty, _) = grid.coords(to);
+            let open = |x, y| grid.passable(grid.idx(x, y, l as u32), req.net);
+            if !open(fx, ty) || !open(tx, fy) {
+                return None;
+            }
+            diag_cost(c).saturating_add(grid.diag_extra[l])
+        }
     })
 }

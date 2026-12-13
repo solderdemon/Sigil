@@ -71,6 +71,12 @@ enum Cmd {
         /// growing a tree one connection at a time (ADR-0002).
         #[arg(long)]
         connections: bool,
+        /// 45° moves (8-neighbourhood in the plane). CPU backends only for now.
+        #[arg(long)]
+        diagonal: bool,
+        /// Extra cost of a 45° step, in free cells.
+        #[arg(long, default_value_t = RouteOptions::default().diagonal_cost)]
+        diagonal_cost: f32,
     },
     /// Print a summary of a board file.
     Info {
@@ -140,6 +146,12 @@ enum Cmd {
         /// growing a tree one connection at a time (ADR-0002).
         #[arg(long)]
         connections: bool,
+        /// 45° moves (8-neighbourhood in the plane). CPU backends only for now.
+        #[arg(long)]
+        diagonal: bool,
+        /// Extra cost of a 45° step, in free cells.
+        #[arg(long, default_value_t = RouteOptions::default().diagonal_cost)]
+        diagonal_cost: f32,
     },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
@@ -180,6 +192,8 @@ fn main() -> Result<()> {
             connection_window,
             window_max_margin,
             connections,
+            diagonal,
+            diagonal_cost,
         } => {
             let mut board = load(&input)?;
             let options = RouteOptions {
@@ -195,6 +209,8 @@ fn main() -> Result<()> {
                 connection_window,
                 window_max_margin,
                 connections,
+                diagonal,
+                diagonal_cost,
                 ..Default::default()
             };
             let t = Instant::now();
@@ -324,6 +340,8 @@ fn main() -> Result<()> {
             connection_window,
             window_max_margin,
             connections,
+            diagonal,
+            diagonal_cost,
         } => {
             let total = Instant::now();
             let t = Instant::now();
@@ -343,6 +361,8 @@ fn main() -> Result<()> {
                 connection_window,
                 window_max_margin,
                 connections,
+                diagonal,
+                diagonal_cost,
                 ..Default::default()
             };
             let t = Instant::now();

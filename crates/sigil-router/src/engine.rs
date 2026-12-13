@@ -109,6 +109,12 @@ pub struct RouteOptions {
     /// `window_margin` each connection's window is the box of its two terminals.
     /// The via clean-up still grows trees.
     pub connections: bool,
+    /// 45° steps (8-neighbourhood in the plane; see `solver::step_cost`). Diagonal
+    /// segments stay clear of pads because a step may not cut past an impassable cell,
+    /// and of other nets through wider footprints (see [`footprints`]).
+    pub diagonal: bool,
+    /// Extra cost of a 45° step, in free cells (on top of its `√2` length).
+    pub diagonal_cost: f32,
 }
 
 impl Default for RouteOptions {
@@ -129,6 +135,8 @@ impl Default for RouteOptions {
             connection_window: false,
             window_max_margin: None,
             connections: false,
+            diagonal: false,
+            diagonal_cost: 0.0,
         }
     }
 }
@@ -350,6 +358,28 @@ impl<S: WavefrontSolver> Router<S> {
         for l in 0..grid.nl as usize {
             let (h, v) = if l % 2 == 0 { (0, wrong) } else { (wrong, 0) };
             (grid.dir_extra[2 * l], grid.dir_extra[2 * l + 1]) = (h, v);
+        }
+        if self.options.diagonal {
+            // No corner cutting keeps a diagonal inside the square of four passable cells;
+            // that square is clear of a pad's keep-out only if the keep-out disc is wider
+            // than the square's diagonal (2d > p·√2): the pad's ring cannot hide inside it.
+            let d_min = board
+                .nets
+                .iter()
+                .map(|n| board.clearance_of(n.id))
+                .fold(rules.clearance, Nm::min)
+                + rules.track_width / 2;
+            if (d_min as f64) * 2.0 > pitch as f64 * std::f64::consts::SQRT_2 {
+                grid.diagonal = true;
+                let extra = (self.options.diagonal_cost * SCALE).round() as u32;
+                grid.diag_extra.iter_mut().for_each(|e| *e = extra);
+            } else {
+                tracing::warn!(
+                    pitch,
+                    d_min,
+                    "grid pitch too coarse for 45° steps; disabled"
+                );
+            }
         }
         info!(
             solver = self.solver.name(),
@@ -1186,8 +1216,8 @@ pub fn backtrace(
                 continue;
             }
             // Stepping n -> cur must explain d_cur exactly.
-            let Some(c) = step_cost(grid, req, cur, step) else {
-                break;
+            let Some(c) = step_cost(grid, req, n, cur, step) else {
+                continue;
             };
             if dn.checked_add(c) == Some(d_cur) {
                 let delta = n as i64 - cur as i64;
@@ -1232,19 +1262,41 @@ fn footprints(
     let track_via = w / 2 + clr + r.via_diameter / 2; // our track ↔ their via
     let via_via = r.via_diameter + clr;
 
+    // A 45° segment does not pass through cell centres: any point within `d` of it is
+    // within `√(d² + (p·√2/2)²)` of one of its ends (median formula), so its ends get
+    // footprints of that radius. Grid centres between `d` and that radius are rare (with
+    // default rules there are none), so this costs little.
+    let half_diag = grid.pitch as f64 / std::f64::consts::SQRT_2;
+    let widen = |d: Nm| ((d as f64).hypot(half_diag)).ceil() as Nm;
     let (mut fp, mut vfp, mut vias) = (Vec::new(), Vec::new(), Vec::new());
     for path in paths {
-        for &c in path {
+        for (k, &c) in path.iter().enumerate() {
             let (p, l) = grid.center_of(c);
-            fp.extend(grid.cells_within(p, track_track, l.0 as u32));
+            let (x, y, _) = grid.coords(c);
+            let diagonal_at = |o: Option<&CellIdx>| {
+                o.is_some_and(|&o| {
+                    let (ox, oy, ol) = grid.coords(o);
+                    ol == l.0 as u32 && ox != x && oy != y
+                })
+            };
+            let diag = diagonal_at(k.checked_sub(1).and_then(|j| path.get(j)))
+                || diagonal_at(path.get(k + 1));
+            let (tt, tv) = if diag {
+                (widen(track_track), widen(track_via))
+            } else {
+                (track_track, track_via)
+            };
+            fp.extend(grid.cells_within(p, tt, l.0 as u32));
             for layer in 0..grid.nl {
-                vfp.extend(grid.cells_within(p, track_via, layer));
+                vfp.extend(grid.cells_within(p, tv, layer));
             }
         }
         for s in path.windows(2) {
             let (p, l0) = grid.center_of(s[0]);
             let (_, l1) = grid.center_of(s[1]);
             if l0 != l1 {
+                // Another net's 45° segment near this via is caught by *its* widened via
+                // footprint (`track_via` is the same distance), so ours stays exact.
                 for layer in 0..grid.nl {
                     fp.extend(grid.cells_within(p, via_track, layer));
                     vfp.extend(grid.cells_within(p, via_via, layer));
@@ -1381,15 +1433,18 @@ mod tests {
                 }
             }
         }
-        for (batch, overlap, margin, conn, connections) in [
-            (1, false, None, false, false),
-            (4, false, None, false, false),
-            (8, true, None, false, false),
-            (8, true, Some(8), false, false),
-            (8, true, Some(8), true, false),
-            (1, false, None, false, true),
-            (8, true, None, false, true),
-            (8, true, Some(8), false, true),
+        for (batch, overlap, margin, conn, connections, diagonal) in [
+            (1, false, None, false, false, false),
+            (4, false, None, false, false, false),
+            (8, true, None, false, false, false),
+            (8, true, Some(8), false, false, false),
+            (8, true, Some(8), true, false, false),
+            (1, false, None, false, true, false),
+            (8, true, None, false, true, false),
+            (8, true, Some(8), false, true, false),
+            (1, false, None, false, false, true),
+            (8, true, Some(8), true, false, true),
+            (8, true, Some(8), false, true, true),
         ] {
             let options = RouteOptions {
                 batch,
@@ -1397,6 +1452,8 @@ mod tests {
                 window_margin: margin,
                 connection_window: conn,
                 connections,
+                diagonal,
+                diagonal_cost: 1.0,
                 ..Default::default()
             };
             let want =
@@ -1408,7 +1465,7 @@ mod tests {
             let got = pollster::block_on(Router::new(lockstep, options).route(&b)).unwrap();
             let what = format!(
                 "batch {batch}, overlap {overlap}, margin {margin:?}, conn {conn}, \
-                 connections {connections}"
+                 connections {connections}, diagonal {diagonal}"
             );
             assert!(!want.routed.is_empty(), "{what}");
             assert_eq!(got.tracks, want.tracks, "{what}");
@@ -1507,9 +1564,62 @@ mod tests {
             pad(8.0, 2.0, 2, 0),
             pad(12.0, 2.0, 2, 1),
         ];
-        let mut router = Router::new(CpuSolver, RouteOptions::default());
-        let res = pollster::block_on(router.route(&b)).unwrap();
+        // Also with 45° steps: diagonals must not cut past the pads' keep-outs.
+        for (diagonal, diagonal_cost) in [(false, 0.0), (true, 0.0), (true, 1.0)] {
+            let options = RouteOptions {
+                diagonal,
+                diagonal_cost,
+                ..Default::default()
+            };
+            let res = pollster::block_on(Router::new(CpuSolver, options).route(&b)).unwrap();
+            assert_eq!(
+                res.failed,
+                vec![],
+                "diagonal {diagonal}, iterations: {}",
+                res.iterations
+            );
+            assert_drc_clean(&b, &res);
+        }
+    }
+
+    /// 45° routing on a crowded random board: every net routed, real-geometry DRC clean,
+    /// and some copper actually diagonal.
+    #[test]
+    fn diagonal_routing_is_drc_clean() {
+        let mut b = board(2);
+        let mut seed = 0x0d1a_60a1_u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        b.nets = (1..=10)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        for n in 1..=10 {
+            for _ in 0..2 + rnd(2) {
+                let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+                if b.pads
+                    .iter()
+                    .all(|p| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6))
+                {
+                    b.pads.push(pad(x, y, n, rnd(2) as u8));
+                }
+            }
+        }
+        let options = RouteOptions {
+            diagonal: true,
+            ..Default::default()
+        };
+        let res = pollster::block_on(Router::new(CpuSolver, options).route(&b)).unwrap();
         assert_eq!(res.failed, vec![], "iterations: {}", res.iterations);
+        assert!(
+            res.tracks
+                .iter()
+                .any(|t| t.start.x != t.end.x && t.start.y != t.end.y),
+            "no diagonal track"
+        );
         assert_drc_clean(&b, &res);
     }
 

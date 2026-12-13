@@ -34,7 +34,9 @@ sigil-router  ←  sigil-gpu
 2. **CPU is the reference.** Every GPU solver must produce *exactly* the distance field of
    `CpuSolver` (`crates/sigil-gpu/tests/matches_cpu.rs`). Change the cost model in
    `sigil_router::solver::step_cost` and the WGSL shader **together** (grid arrays:
-   `cost`, `owner`, `via_penalty`). The parity test has already caught a CPU-side bug once.
+   `cost`, `owner`, `via_penalty`, `dir_extra`, `diag_extra`). A GPU solver that cannot
+   do part of the model must refuse the request (as with 45° steps today), never
+   approximate it. The parity test has already caught a CPU-side bug once.
 3. **Solver API is async** (`WavefrontSolver::solve`) because WebGPU cannot block.
    Native code uses `pollster::block_on`. Do not add blocking calls to `sigil-gpu`.
 4. **Everything must stay wasm-compatible** except `sigil-cli` and `apps/desktop`:

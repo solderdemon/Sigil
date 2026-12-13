@@ -9,7 +9,7 @@
 use crate::{
     CellIdx, RoutingGrid, WaveRequest,
     grid::{BLOCKED, NO_OWNER},
-    solver::{INF, Step},
+    solver::{INF, diag_cost},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +33,9 @@ pub struct WindowProblem {
     pub dir_extra: Vec<[u32; 2]>,
     /// Cost of a layer change (`WaveRequest::via_cost`).
     pub via_cost: u32,
+    /// 45° steps allowed, and their extra cost per layer (`RoutingGrid::diagonal`).
+    pub diagonal: bool,
+    pub diag_extra: Vec<u32>,
     /// Local start cells (distance 0): the request's passable sources inside the window.
     pub sources: Vec<u32>,
 }
@@ -56,6 +59,8 @@ impl WindowProblem {
                 .map(|l| [grid.dir_extra[2 * l], grid.dir_extra[2 * l + 1]])
                 .collect(),
             via_cost: req.via_cost,
+            diagonal: grid.diagonal,
+            diag_extra: grid.diag_extra.clone(),
             sources: Vec::new(),
         };
         // Passability of `step_cost` (this runs for every problem of every batch, so it
@@ -110,6 +115,20 @@ impl WindowProblem {
         self.cost[i]
             .saturating_add(self.via_cost)
             .saturating_add(self.via_penalty[i])
+    }
+
+    /// … by a 45° step from its diagonal neighbour `from` (`INF` if a cell it cuts past
+    /// is impassable).
+    #[inline]
+    pub fn cd(&self, from: usize, to: usize) -> u32 {
+        let (w, plane) = (self.w as usize, self.plane() as usize);
+        let (l, rf, rt) = (to / plane, from % plane, to % plane);
+        let (fx, fy, tx, ty) = (rf % w, rf / w, rt % w, rt / w);
+        let base = l * plane;
+        if self.cost[base + ty * w + fx] == INF || self.cost[base + fy * w + tx] == INF {
+            return INF;
+        }
+        diag_cost(self.cost[to]).saturating_add(self.diag_extra[l])
     }
 
     pub fn len(&self) -> usize {
@@ -191,6 +210,44 @@ impl WindowProblem {
                     }
                 }
             }
+            if self.diagonal {
+                // Diagonals (+1, +1) and anti-diagonals (+1, -1), both ways, per layer:
+                // each line from its start on the top or left (bottom or left) edge.
+                for l in 0..nl {
+                    for (dy, starts) in [
+                        (
+                            1i64,
+                            (0..w)
+                                .map(|x| (x, 0))
+                                .chain((1..h).map(|y| (0, y)))
+                                .collect::<Vec<_>>(),
+                        ),
+                        (
+                            -1i64,
+                            (0..w)
+                                .map(|x| (x, h - 1))
+                                .chain((0..h - 1).map(|y| (0, y)))
+                                .collect(),
+                        ),
+                    ] {
+                        for (x0, y0) in starts {
+                            let mut cells = Vec::new();
+                            let (mut x, mut y) = (x0 as i64, y0 as i64);
+                            while x < w as i64 && (0..h as i64).contains(&y) {
+                                cells.push(l * plane + y as usize * w + x as usize);
+                                x += 1;
+                                y += dy;
+                            }
+                            for k in 1..cells.len() {
+                                changed |= self.relax_d(&mut d, cells[k - 1], cells[k]);
+                            }
+                            for k in (1..cells.len()).rev() {
+                                changed |= self.relax_d(&mut d, cells[k], cells[k - 1]);
+                            }
+                        }
+                    }
+                }
+            }
             for r in 0..plane {
                 for l in 1..nl {
                     changed |= relax(&mut d, (l - 1) * plane + r, l * plane + r, &cz);
@@ -206,6 +263,21 @@ impl WindowProblem {
         (d, rounds)
     }
 
+    /// `d[to] = min(d[to], d[from] + cd(from, to))` for diagonal neighbours.
+    fn relax_d(&self, d: &mut [u32], from: usize, to: usize) -> bool {
+        let df = d[from];
+        if df == INF {
+            return false;
+        }
+        let nd = df.saturating_add(self.cd(from, to));
+        if nd < d[to] {
+            d[to] = nd;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Walk downhill from local `target` to a source and return the path as grid cells,
     /// source first — the same path as [`crate::engine::backtrace`] on the full grid
     /// (same neighbour order, same preference for going straight).
@@ -213,42 +285,46 @@ impl WindowProblem {
         let (w, plane) = (self.w, self.plane());
         let mut path = vec![target];
         let mut cur = target;
-        let mut last: Option<(Step, bool)> = None;
+        let mut last: i64 = 0;
         while dist[cur as usize] != 0 {
             let d_cur = dist[cur as usize];
             let (l, r) = (cur / plane, cur % plane);
             let (x, y) = (r % w, r / w);
-            // Neighbour order of `solver::neighbours`: x-1, x+1, y-1, y+1, l-1, l+1.
+            let (west, east, north, south) = (x > 0, x + 1 < w, y > 0, y + 1 < self.h);
+            let diag = self.diagonal;
+            // Neighbour order of `solver::neighbours`: x-1, x+1, y-1, y+1, the diagonals
+            // (-1,-1), (+1,-1), (-1,+1), (+1,+1), then l-1, l+1. Cost of stepping from the
+            // neighbour into `cur`.
+            let c = cur as usize;
             let cands = [
-                (x > 0).then(|| (cur - 1, Step::H, false)),
-                (x + 1 < w).then(|| (cur + 1, Step::H, true)),
-                (y > 0).then(|| (cur - w, Step::V, false)),
-                (y + 1 < self.h).then(|| (cur + w, Step::V, true)),
-                (l > 0).then(|| (cur - plane, Step::Via, false)),
-                (l + 1 < self.nl).then(|| (cur + plane, Step::Via, true)),
+                west.then(|| (cur - 1, self.ch(c))),
+                east.then(|| (cur + 1, self.ch(c))),
+                north.then(|| (cur - w, self.cv(c))),
+                south.then(|| (cur + w, self.cv(c))),
+                (diag && west && north).then(|| (cur - w - 1, self.cd(c - w as usize - 1, c))),
+                (diag && east && north).then(|| (cur - w + 1, self.cd(c - w as usize + 1, c))),
+                (diag && west && south).then(|| (cur + w - 1, self.cd(c + w as usize - 1, c))),
+                (diag && east && south).then(|| (cur + w + 1, self.cd(c + w as usize + 1, c))),
+                (l > 0).then(|| (cur - plane, self.cz(c))),
+                (l + 1 < self.nl).then(|| (cur + plane, self.cz(c))),
             ];
-            let c_into = |step| match step {
-                Step::H => self.ch(cur as usize),
-                Step::V => self.cv(cur as usize),
-                Step::Via => self.cz(cur as usize),
-            };
-            let mut chosen: Option<(u32, (Step, bool))> = None;
-            for (n, step, up) in cands.into_iter().flatten() {
+            // First match, or the one that keeps going straight (same index delta).
+            let mut chosen: Option<(u32, i64)> = None;
+            for (n, c_into) in cands.into_iter().flatten() {
                 let dn = dist[n as usize];
                 if dn == INF {
                     continue;
                 }
-                if dn.checked_add(c_into(step)) == Some(d_cur)
-                    && (chosen.is_none() || last == Some((step, up)))
-                {
-                    chosen = Some((n, (step, up)));
+                let delta = n as i64 - cur as i64;
+                if dn.checked_add(c_into) == Some(d_cur) && (chosen.is_none() || delta == last) {
+                    chosen = Some((n, delta));
                 }
             }
-            let Some((n, dir)) = chosen else {
+            let Some((n, delta)) = chosen else {
                 debug_assert!(false, "local backtrace stuck at cell {cur}");
                 break;
             };
-            last = Some(dir);
+            last = delta;
             path.push(n);
             cur = n;
         }
@@ -287,6 +363,8 @@ mod tests {
                 *v = if rnd().is_multiple_of(7) { INF } else { 0 };
             }
             grid.dir_extra.iter_mut().for_each(|e| *e = rnd() % 2 * 5);
+            grid.diagonal = case % 2 == 1;
+            grid.diag_extra.iter_mut().for_each(|e| *e = rnd() % 2 * 4);
             let window = if case % 4 == 0 {
                 None
             } else {

@@ -282,6 +282,9 @@ impl WavefrontSolver for GpuSolver {
         &mut self,
         problems: &[WindowProblem],
     ) -> Result<Vec<Vec<u32>>, RouteError> {
+        if problems.iter().any(|p| p.diagonal) {
+            return Err(no_diagonal());
+        }
         let mut stats = std::mem::take(&mut self.batch_stats);
         let out = self
             .sweep
@@ -296,6 +299,16 @@ impl WavefrontSolver for GpuSolver {
         grid: &RoutingGrid,
         req: &WaveRequest,
     ) -> Result<DistanceField, RouteError> {
+        if grid.diagonal {
+            return Err(no_diagonal());
+        }
         Ok(self.solve_inner(grid, req).await?)
     }
+}
+
+// TODO(phase 1): 45° steps in `wavefront.wgsl` and `sweep.wgsl` (two more sweep
+// directions per round). Until then the GPU refuses them rather than return a field that
+// differs from the CPU reference.
+fn no_diagonal() -> RouteError {
+    RouteError::Backend("45° steps (--diagonal) are not implemented on the GPU yet".into())
 }

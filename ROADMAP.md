@@ -61,14 +61,18 @@ Order matters: each step unblocks the next.
    - [x] Per-layer preferred direction (H on even layers, V on odd): grid `dir_extra`,
          `RouteOptions::wrong_way_cost` — in the shared cost model (CPU + WGSL)
    - [x] Overlapping pad clearance rings of different nets are blocked (z80 U8, 0.22 mm gaps)
-   - [ ] 8-neighbour moves (45°) + bend penalty (Freerouting: ~29% of length diagonal)
+   - [x] 8-neighbour moves (45°), opt-in `--diagonal` ([ADR-0003](docs/adr/0003-45-degree-steps.md)):
+         DRC-clean by construction (no corner cutting, widened footprints), CPU only
+   - [ ] Bend penalty / bend-aware search — without it 45° adds vias and staircases
+         (z80 cost 1.0: −6 % length but 216 vias vs 203); then make 45° the default
+   - [ ] 45° steps on the GPU (`wavefront.wgsl`; two diagonal passes in `sweep.wgsl`)
 4. **Negotiated congestion (PathFinder)** — the algorithm that gets dense boards to 0 unrouted
    - [x] Present-sharing + history costs, iterate until no conflicts (track + via footprints)
    - [x] Rip-up & reroute only the nets in conflict (both sides blamed)
    - [x] Exact centre-distance clearance on the grid (square/area tests made z80 infeasible)
    - [x] Via clean-up passes after convergence (reroute each net with expensive vias against
          fixed copper, keep if conflict-free with fewer vias) + retuned defaults
-   - [ ] Quality: bend cost, 45° moves; clean-up that may also move neighbours
+   - [ ] Quality: bend cost; clean-up that may also move neighbours
    - [ ] Post-pass: merge collinear segments across cells, remove staircases
    - [x] Quality metrics + gate: `sigil_core::quality`, `sigil bench --reference … --strict`
          (bends, splits, diagonal length, ratios and a score against Freerouting)
@@ -291,3 +295,15 @@ Order matters: each step unblocks the next.
   it was 10) — neutral in speed. Learned: run-to-run noise on these benches is up to
   ~10 %, so speed claims need back-to-back A/B runs. GPU time is now the relaxation work
   itself; next GPU lever is pruning it (bounded sweeps), not overhead.
+- 2026-12-13 — 45° steps (`--diagonal`, `--diagonal-cost`, ADR-0003). Cost model: an
+  8-neighbourhood with `c + ⌊29c/70⌋` per diagonal step, no corner cutting (proves pad
+  keep-outs hold for diagonals without bigger rings), footprints widened to
+  `√(d² + p²/2)` next to diagonal steps, octile A*. GPU solvers refuse diagonal requests
+  (tested) until the WGSL has them. Every z80/m68k run with diagonals is DRC 0/0 — the
+  geometry holds. Quality is mixed: z80 length −6…−10 % (down to 8 882 mm, below
+  Freerouting's 9 220) but vias +6…+80 % and more bends; best balance cost 1.0 with 80
+  iterations: 216 vias, 9 371 mm, score 1.065 vs 1.062 without; m68k −6 % length, +16 %
+  vias. Learned: widening *every* via footprint "to be safe" wrecked routing even without
+  diagonals — the diagonal side's own widened footprints already cover it; and without a
+  bend cost equal-cost paths become staircases. Default unchanged. Next: bend-aware
+  search, then 45° by default and on the GPU.

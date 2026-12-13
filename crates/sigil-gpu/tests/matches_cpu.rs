@@ -85,7 +85,7 @@ fn check(gpu: &mut GpuSolver, grid: &RoutingGrid, req: &WaveRequest) {
                     let best = neighbours(&grid, c)
                         .filter(|&(n, _)| f.dist[n as usize] != u32::MAX)
                         .filter_map(|(n, step)| {
-                            step_cost(&grid, &req, c, step)
+                            step_cost(&grid, &req, n, c, step)
                                 .map(|s| f.dist[n as usize].saturating_add(s))
                         })
                         .min()

@@ -31,6 +31,10 @@ pub struct RoutingGrid {
     /// Extra cost of an in-plane step, per layer: `[2l]` horizontal, `[2l + 1]` vertical.
     /// The router uses it for a preferred routing direction per layer.
     pub dir_extra: Vec<u32>,
+    /// 45° steps allowed (8-neighbourhood in the plane; see `solver::step_cost`).
+    pub diagonal: bool,
+    /// Extra cost of a 45° step, per layer.
+    pub diag_extra: Vec<u32>,
 }
 
 impl RoutingGrid {
@@ -65,6 +69,8 @@ impl RoutingGrid {
             owner: vec![NO_OWNER; cells],
             via_penalty: vec![0; cells],
             dir_extra: vec![0; 2 * layers as usize],
+            diagonal: false,
+            diag_extra: vec![0; layers as usize],
         })
     }
 

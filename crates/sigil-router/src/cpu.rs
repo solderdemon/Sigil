@@ -5,7 +5,7 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 
 use crate::{
     DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
-    solver::{INF, neighbours, step_cost},
+    solver::{INF, diag_cost, neighbours, step_cost},
 };
 
 #[derive(Debug, Default, Clone)]
@@ -15,8 +15,14 @@ pub struct CpuSolver;
 /// nearest target position, ignoring layers — exact per target when there are few
 /// distinct positions, else to the targets' bounding box. Zero on every target, and
 /// 1-Lipschitz per in-plane step (a minimum of such functions is too), hence consistent.
+/// With 45° steps: the octile distance, `unit · (max − min) + diag_cost(unit) · min` of
+/// `(dx, dy)` — a lower bound because every diagonal step costs at least
+/// `diag_cost(min_step)` (monotone), and still consistent (a metric on the 8-grid whose
+/// step weights are at most the real step costs).
 struct Heuristic {
     unit: u32,
+    /// Lower bound of a 45° step; `0` = no diagonal steps (Manhattan).
+    diag: u32,
     nx: u32,
     plane: u32,
     /// Distinct target (x, y); empty = use the bounding box.
@@ -47,6 +53,11 @@ impl Heuristic {
             } else {
                 req.min_step
             },
+            diag: if grid.diagonal && !req.targets.is_empty() {
+                diag_cost(req.min_step)
+            } else {
+                0
+            },
             nx: grid.nx,
             plane: grid.nx * grid.ny,
             points,
@@ -61,20 +72,29 @@ impl Heuristic {
         }
         let r = i % self.plane;
         let (x, y) = (r % self.nx, r / self.nx);
-        let cells = if self.points.is_empty() {
+        let cost = |dx: u32, dy: u32| -> u32 {
+            if self.diag == 0 {
+                (dx + dy).saturating_mul(self.unit)
+            } else {
+                let (lo, hi) = (dx.min(dy), dx.max(dy));
+                (hi - lo)
+                    .saturating_mul(self.unit)
+                    .saturating_add(lo.saturating_mul(self.diag))
+            }
+        };
+        if self.points.is_empty() {
             let (x0, y0, x1, y1) = self.bbox;
-            x0.saturating_sub(x)
-                + x.saturating_sub(x1)
-                + y0.saturating_sub(y)
-                + y.saturating_sub(y1)
+            cost(
+                x0.saturating_sub(x) + x.saturating_sub(x1),
+                y0.saturating_sub(y) + y.saturating_sub(y1),
+            )
         } else {
             self.points
                 .iter()
-                .map(|&(tx, ty)| tx.abs_diff(x) + ty.abs_diff(y))
+                .map(|&(tx, ty)| cost(tx.abs_diff(x), ty.abs_diff(y)))
                 .min()
                 .unwrap_or(0)
-        };
-        cells.saturating_mul(self.unit)
+        }
     }
 }
 
@@ -118,7 +138,7 @@ impl CpuSolver {
                 goal = Some(d);
             }
             for (n, step) in neighbours(grid, i) {
-                let Some(c) = step_cost(grid, req, n, step) else {
+                let Some(c) = step_cost(grid, req, i, n, step) else {
                     continue;
                 };
                 let nd = d.saturating_add(c);
@@ -192,6 +212,8 @@ mod tests {
             ),
         ];
         check(&grid, &cases);
+        grid.diagonal = true;
+        check(&grid, &cases);
 
         // Uniform costs: every cell of the rectangle between source and target has
         // f == g*, so ties decide everything. Targets above-left of the source have
@@ -210,6 +232,17 @@ mod tests {
                 (vec![at(5.0, 5.0)], vec![at(1.0, 1.0), at(9.0, 1.0)]),
             ],
         );
+        // The same plateaus with 45° steps: many more equal-cost paths.
+        let mut diag = flat.clone();
+        diag.diagonal = true;
+        check(
+            &diag,
+            &[
+                (vec![at(8.0, 7.0)], vec![at(2.0, 1.0)]),
+                (vec![at(8.0, 2.0)], vec![at(2.0, 5.0), at(4.0, 3.0)]),
+                (vec![at(5.0, 5.0)], vec![at(1.0, 1.0), at(9.0, 1.0)]),
+            ],
+        );
     }
 
     /// Many small random problems with few distinct costs (lots of ties).
@@ -223,8 +256,11 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
-        for _ in 0..400 {
+        for case in 0..800 {
             let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
+            // Half the cases with 45° steps (and sometimes an extra cost on them).
+            grid.diagonal = case % 2 == 1;
+            grid.diag_extra = vec![[0, 0, 3][case % 3], 0];
             for i in 0..grid.len() {
                 grid.cost[i] = match rnd() % 8 {
                     0 => crate::grid::BLOCKED,
