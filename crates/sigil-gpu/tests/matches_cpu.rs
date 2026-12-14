@@ -69,7 +69,7 @@ fn gpu_distance_field_equals_cpu() {
 fn check(gpu: &mut GpuSolver, grid: &RoutingGrid, req: &WaveRequest) {
     let grid = grid.clone();
     let req = req.clone();
-    let cpu = CpuSolver.solve_sync(&grid, &req);
+    let cpu = CpuSolver::default().solve_sync(&grid, &req);
     let got = pollster::block_on(gpu.solve(&grid, &req)).unwrap();
     let diffs: Vec<usize> = (0..grid.len())
         .filter(|&i| got.dist[i] != cpu.dist[i])

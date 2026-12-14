@@ -47,7 +47,7 @@ impl WaveRequest {
 }
 
 /// Distance from the nearest source to every cell ([`INF`] = unreachable).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct DistanceField {
     pub dist: Vec<u32>,
     /// With a bend cost (`RoutingGrid::bend_cost > 0`): distance of every search state
@@ -57,6 +57,17 @@ pub struct DistanceField {
     /// it with [`Self::state`]. `dist` is then the minimum over a cell's states. Empty
     /// without a bend cost.
     pub states: Vec<u32>,
+    /// Cells whose `dist` is not [`INF`], when the solver tracked them: such a field can
+    /// go back to its solver ([`WavefrontSolver::recycle`]), which resets only these
+    /// cells instead of filling a whole new grid-sized array for the next search.
+    pub touched: Option<Vec<u32>>,
+}
+
+/// Fields are equal if their distances are: `touched` is bookkeeping for reuse.
+impl PartialEq for DistanceField {
+    fn eq(&self, other: &Self) -> bool {
+        self.dist == other.dist && self.states == other.states
+    }
 }
 
 impl DistanceField {
@@ -65,6 +76,7 @@ impl DistanceField {
         Self {
             dist,
             states: Vec::new(),
+            touched: None,
         }
     }
 
@@ -101,6 +113,12 @@ pub trait WavefrontSolver {
         grid: &RoutingGrid,
         req: &WaveRequest,
     ) -> impl Future<Output = Result<DistanceField, RouteError>>;
+
+    /// Take back a field this solver returned, once the caller is done with it, to reuse
+    /// its memory. Default: drop it.
+    fn recycle(&mut self, field: DistanceField) {
+        drop(field);
+    }
 
     /// Whether the router should hand this solver whole batches of searches
     /// ([`Self::solve_batch`]) instead of one [`Self::solve`] at a time (ADR-0002).

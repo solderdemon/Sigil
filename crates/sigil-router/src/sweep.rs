@@ -174,7 +174,7 @@ mod tests {
                 min_step: 0,
                 window: None,
             };
-            let want = CpuSolver.solve_sync(&grid, &req);
+            let want = CpuSolver::default().solve_sync(&grid, &req);
             let got = SweepSolver::default().solve_sync(&grid, &req);
             assert_eq!(got, want, "case {case}");
         }
@@ -224,7 +224,7 @@ mod tests {
                 min_step: 0,
                 window: Some((a.min(b), c.min(d), a.max(b), c.max(d))),
             };
-            let want = CpuSolver.solve_sync(&grid, &req);
+            let want = CpuSolver::default().solve_sync(&grid, &req);
             let mut sw = SweepSolver::default();
             assert_eq!(sw.solve_sync(&grid, &req), want, "case {case}");
             assert!(sw.stats.window_fraction() <= 1.0);

@@ -76,7 +76,9 @@ pub async fn route_json(board_json: &str, options_json: Option<String>) -> Resul
         ));
     }
 
-    let res = Router::new(CpuSolver, options).route(&board).await?;
+    let res = Router::new(CpuSolver::default(), options)
+        .route(&board)
+        .await?;
     res.apply(&mut board);
     Ok(sigil_io::json::to_string(&board)?)
 }

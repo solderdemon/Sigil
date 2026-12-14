@@ -384,7 +384,7 @@ mod tests {
                 min_step: 0,
                 window,
             };
-            let full = CpuSolver.solve_sync(&grid, &req);
+            let full = CpuSolver::default().solve_sync(&grid, &req);
             let p = WindowProblem::extract(&grid, &req);
             let (local, _) = p.solve_sweep();
             for (i, &d) in local.iter().enumerate() {

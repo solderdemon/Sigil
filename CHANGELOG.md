@@ -8,7 +8,13 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - `routeJson` output (no signature change): routes now get 45° corners and diagonal
   runs from the octilinear post-pass (ADR-0005), on by default; z80 length −6 %.
 
+### Changed (Rust API)
+- `CpuSolver` now holds reusable buffers: write `CpuSolver::default()` instead of the
+  unit value `CpuSolver`. New `WavefrontSolver::recycle` (default: drop) and
+  `DistanceField::touched`; `DistanceField` equality compares distances only.
+
 ### Added
+- CLI `--present-factor`, `--present-growth`, `--history-factor`.
 - `RouteOptions::smooth` (default on; CLI `--no-smooth`) and `sigil_router::smooth`;
   `drc::ClearanceIndex` for incremental clearance queries.
 - `RouteOptions::cleanup_length` (default on; CLI `--no-cleanup-length`): the via

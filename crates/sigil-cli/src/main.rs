@@ -128,6 +128,15 @@ struct RouteArgs {
     /// Clean-up takes fewer vias only, not a shorter path with as many vias.
     #[arg(long)]
     no_cleanup_length: bool,
+    /// PathFinder: initial weight of present congestion.
+    #[arg(long, default_value_t = RouteOptions::default().present_factor)]
+    present_factor: f32,
+    /// PathFinder: growth of the present-congestion weight per iteration.
+    #[arg(long, default_value_t = RouteOptions::default().present_growth)]
+    present_growth: f32,
+    /// PathFinder: history added to a conflicted cell per iteration.
+    #[arg(long, default_value_t = RouteOptions::default().history_factor)]
+    history_factor: f32,
     /// Skip the post-pass that cuts 45° corners and straightens staircases.
     #[arg(long)]
     no_smooth: bool,
@@ -165,7 +174,9 @@ impl RouteArgs {
             seed: self.seed,
             smooth: !self.no_smooth,
             cleanup_length: !self.no_cleanup_length,
-            ..Default::default()
+            present_factor: self.present_factor,
+            present_growth: self.present_growth,
+            history_factor: self.history_factor,
         }
     }
 }
@@ -481,7 +492,9 @@ async fn route(board: &Board, backend: Backend, options: RouteOptions) -> Result
     if matches!(backend, Backend::Gpu) {
         bail!("built without the `gpu` feature");
     }
-    Ok(Router::new(CpuSolver, options).route(board).await?)
+    Ok(Router::new(CpuSolver::default(), options)
+        .route(board)
+        .await?)
 }
 
 /// A routed board: the copper applied, its DRC report, and (with `--attempts`) one summary

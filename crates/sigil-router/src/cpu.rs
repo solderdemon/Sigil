@@ -9,7 +9,14 @@ use crate::{
 };
 
 #[derive(Debug, Default, Clone)]
-pub struct CpuSolver;
+pub struct CpuSolver {
+    /// Distance arrays given back by the router ([`WavefrontSolver::recycle`]), all
+    /// [`INF`]: a grid-sized fill per search (8 MB on m68k, ~9 500 searches) cost more
+    /// memory bandwidth than the search itself, and parallel attempts fought over it.
+    pool: Vec<Vec<u32>>,
+    /// Target flags, all `false` between searches.
+    is_target: Vec<bool>,
+}
 
 /// Admissible, consistent A* heuristic: `min_step` × Manhattan distance (in cells) to the
 /// nearest target position, ignoring layers — exact per target when there are few
@@ -72,28 +79,29 @@ impl Heuristic {
         }
         let r = i % self.plane;
         let (x, y) = (r % self.nx, r / self.nx);
-        let cost = |dx: u32, dy: u32| -> u32 {
-            if self.diag == 0 {
-                (dx + dy).saturating_mul(self.unit)
-            } else {
-                let (lo, hi) = (dx.min(dy), dx.max(dy));
-                (hi - lo)
-                    .saturating_mul(self.unit)
-                    .saturating_add(lo.saturating_mul(self.diag))
-            }
-        };
         if self.points.is_empty() {
             let (x0, y0, x1, y1) = self.bbox;
-            cost(
+            return self.cost(
                 x0.saturating_sub(x) + x.saturating_sub(x1),
                 y0.saturating_sub(y) + y.saturating_sub(y1),
-            )
+            );
+        }
+        self.points
+            .iter()
+            .map(|&(tx, ty)| self.cost(tx.abs_diff(x), ty.abs_diff(y)))
+            .min()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn cost(&self, dx: u32, dy: u32) -> u32 {
+        if self.diag == 0 {
+            (dx + dy).saturating_mul(self.unit)
         } else {
-            self.points
-                .iter()
-                .map(|&(tx, ty)| cost(tx.abs_diff(x), ty.abs_diff(y)))
-                .min()
-                .unwrap_or(0)
+            let (lo, hi) = (dx.min(dy), dx.max(dy));
+            (hi - lo)
+                .saturating_mul(self.unit)
+                .saturating_add(lo.saturating_mul(self.diag))
         }
     }
 }
@@ -155,31 +163,51 @@ impl<V: Copy> RadixHeap<V> {
 }
 
 impl CpuSolver {
-    pub fn solve_sync(&self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
+    /// An all-[`INF`] distance array for `grid`, from the pool if possible.
+    fn fresh(&mut self, grid: &RoutingGrid) -> Vec<u32> {
+        match self.pool.pop() {
+            Some(d) if d.len() == grid.len() => d,
+            _ => vec![INF; grid.len()],
+        }
+    }
+
+    /// Mark `req.targets` in `is_target` (sized to the grid); undo with [`Self::unmark`].
+    fn mark(&mut self, grid: &RoutingGrid, req: &WaveRequest) {
+        if self.is_target.len() != grid.len() {
+            self.is_target = vec![false; grid.len()];
+        }
+        for &t in &req.targets {
+            self.is_target[t as usize] = true;
+        }
+    }
+
+    fn unmark(&mut self, req: &WaveRequest) {
+        for &t in &req.targets {
+            self.is_target[t as usize] = false;
+        }
+    }
+
+    pub fn solve_sync(&mut self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
         if grid.bend_cost > 0 {
             return self.solve_bends(grid, req);
         }
-        let mut dist = vec![INF; grid.len()];
+        let mut dist = self.fresh(grid);
+        let mut touched = Vec::new();
         let heur = Heuristic::new(grid, req);
         // Key f = g + h per cell; g lives in `dist`.
         let mut heap = RadixHeap::new();
         for &s in &req.sources {
             if grid.passable(s, req.net) && req.in_window(grid, s) {
+                if dist[s as usize] == INF {
+                    touched.push(s);
+                }
                 dist[s as usize] = 0;
                 heap.push(heur.h(s), s);
             }
         }
-        let mut is_target = vec![
-            false;
-            if req.targets.is_empty() {
-                0
-            } else {
-                grid.len()
-            }
-        ];
-        for &t in &req.targets {
-            is_target[t as usize] = true;
-        }
+        self.mark(grid, req);
+        let is_target = &self.is_target;
+        let has_targets = !req.targets.is_empty();
         // g of the first target popped. With a consistent heuristic it is the minimum over
         // all targets; we keep going while f <= that value, which finalises every target at
         // the same distance and every cell on a shortest path to them — exactly the cells
@@ -193,7 +221,7 @@ impl CpuSolver {
             if d > dist[i as usize] {
                 continue;
             }
-            if goal.is_none() && !is_target.is_empty() && is_target[i as usize] {
+            if goal.is_none() && has_targets && is_target[i as usize] {
                 goal = Some(d);
             }
             for (n, step) in neighbours(grid, i) {
@@ -202,12 +230,20 @@ impl CpuSolver {
                 };
                 let nd = d.saturating_add(c);
                 if nd < dist[n as usize] {
+                    if dist[n as usize] == INF {
+                        touched.push(n);
+                    }
                     dist[n as usize] = nd;
                     heap.push(nd.saturating_add(heur.h(n)), n);
                 }
             }
         }
-        DistanceField::new(dist)
+        self.unmark(req);
+        DistanceField {
+            dist,
+            states: Vec::new(),
+            touched: Some(touched),
+        }
     }
 
     /// The same A* on (cell, direction) states (`RoutingGrid::bend_cost > 0`, ADR-0004):
@@ -216,9 +252,10 @@ impl CpuSolver {
     /// turns cost ≥ 0, so it stays consistent, and the stopping rule (finish every state
     /// with `f ≤ g*` of the first target) keeps the chosen target and the state
     /// backtrace exact, as above.
-    fn solve_bends(&self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
+    fn solve_bends(&mut self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
         let k = dir_states(grid);
-        let mut dist = vec![INF; grid.len()];
+        let mut dist = self.fresh(grid);
+        let mut touched = Vec::new();
         // Bit-inverted distances (see `DistanceField::states`): zeroed memory is "all
         // unreached" and the OS hands it out lazily, so a search pays only for the
         // states it touches, not for 3–9 words per cell of the grid.
@@ -228,22 +265,17 @@ impl CpuSolver {
         let src = dir_slot(grid, NO_DIR);
         for &s in &req.sources {
             if grid.passable(s, req.net) && req.in_window(grid, s) {
+                if dist[s as usize] == INF {
+                    touched.push(s);
+                }
                 dist[s as usize] = 0;
                 states[(s * k + src) as usize] = !0;
                 heap.push(heur.h(s), (s * k + src, 0));
             }
         }
-        let mut is_target = vec![
-            false;
-            if req.targets.is_empty() {
-                0
-            } else {
-                grid.len()
-            }
-        ];
-        for &t in &req.targets {
-            is_target[t as usize] = true;
-        }
+        self.mark(grid, req);
+        let is_target = &self.is_target;
+        let has_targets = !req.targets.is_empty();
         let mut goal: Option<u32> = None;
         // Entries carry g (saves a heuristic per pop).
         while let Some((f, (st, d))) = heap.pop() {
@@ -254,7 +286,7 @@ impl CpuSolver {
                 continue;
             }
             let (i, slot) = (st / k, st % k);
-            if goal.is_none() && !is_target.is_empty() && is_target[i as usize] {
+            if goal.is_none() && has_targets && is_target[i as usize] {
                 goal = Some(d);
             }
             for (n, step) in neighbours(grid, i) {
@@ -275,12 +307,20 @@ impl CpuSolver {
                     };
                 if nd < !states[ns as usize] {
                     states[ns as usize] = !nd;
+                    if dist[n as usize] == INF {
+                        touched.push(n);
+                    }
                     dist[n as usize] = dist[n as usize].min(nd);
                     heap.push(nd.saturating_add(heur.h(n)), (ns, nd));
                 }
             }
         }
-        DistanceField { dist, states }
+        self.unmark(req);
+        DistanceField {
+            dist,
+            states,
+            touched: Some(touched),
+        }
     }
 }
 
@@ -295,6 +335,18 @@ impl WavefrontSolver for CpuSolver {
         req: &WaveRequest,
     ) -> Result<DistanceField, RouteError> {
         Ok(self.solve_sync(grid, req))
+    }
+
+    fn recycle(&mut self, field: DistanceField) {
+        let Some(touched) = field.touched else { return };
+        let mut dist = field.dist;
+        for c in touched {
+            dist[c as usize] = INF;
+        }
+        // One or two fields are alive at a time (a window search and its fallback).
+        if self.pool.len() < 2 {
+            self.pool.push(dist);
+        }
     }
 }
 
@@ -451,7 +503,7 @@ mod tests {
                 min_step: 0,
                 window: None,
             };
-            let got = CpuSolver.solve_sync(&grid, &req);
+            let got = CpuSolver::default().solve_sync(&grid, &req);
             assert_eq!(got.dist, reference_bends(&grid, &req), "case {case}");
             // Backtraced paths cost exactly their distance, turns included.
             for _ in 0..4 {
@@ -496,7 +548,7 @@ mod tests {
                 window: None,
             };
             let turns = |grid: &RoutingGrid| {
-                let f = CpuSolver.solve_sync(grid, &req);
+                let f = CpuSolver::default().solve_sync(grid, &req);
                 let path = backtrace(grid, &req, &f, req.targets[0]);
                 let dirs: Vec<u8> = path
                     .windows(2)
@@ -616,8 +668,8 @@ mod tests {
                 ..full.clone()
             };
             let (f_full, f_astar) = (
-                CpuSolver.solve_sync(grid, &full),
-                CpuSolver.solve_sync(grid, &astar),
+                CpuSolver::default().solve_sync(grid, &full),
+                CpuSolver::default().solve_sync(grid, &astar),
             );
             let pick = |f: &DistanceField| {
                 *targets

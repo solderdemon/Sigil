@@ -44,7 +44,7 @@ fn route_blocking(board_json: &str, backend: &str) -> Result<RouteResponse, Stri
                 Err(e) => tracing::warn!("GPU unavailable ({e}), using CPU"),
             }
         }
-        Router::new(CpuSolver, options)
+        Router::new(CpuSolver::default(), options)
             .route(&board)
             .await
             .map(|r| (r, "cpu"))

@@ -368,3 +368,18 @@ Order matters: each step unblocks the next.
   Default z80: 199 vias, 9 359 mm, score 1.020, 3.9 s CPU, 30.2 s GPU, identical.
   Learned: the remaining spread is PathFinder's order sensitivity; a clean-up that can
   move neighbours is the next structural lever for vias.
+- 2026-12-14 — Speed on m68k (19–20 s per run). Breakdown: PathFinder 14.8 s (iterations
+  1–8 reroute nearly every net: 130 → 82), via clean-up 5.4 s, smoothing 0.06 s; a
+  profile puts ~80 % in the CPU A* itself (`solve_sync`, `step_cost`, heuristic,
+  neighbours). Kept: the CPU solver reuses its distance arrays (`WavefrontSolver::recycle`,
+  `DistanceField::touched`) instead of filling 8 MB per search — identical routes, ~3–5 %
+  faster alone, parallel attempts m68k 6×: 60 → 52–54 s. Also CLI `--present-factor`,
+  `--present-growth`, `--history-factor`. Tried and dropped: faster congestion growth
+  (growth 2 / factor 1: −30 % time but +6 % vias over 6 seeds); g stored in heap entries
+  and a sorted nearest-target scan in the heuristic (both identical output but *slower*
+  on Apple M5: the plain loop over ≤ 256 points vectorises, wider heap entries cost more
+  than the saved heuristic); revisiting only nets near changes in the clean-up (0.3 s:
+  m68k buses span the board). Learned: parallel attempts are slower each mostly because
+  6 of the M5's 10 cores are efficiency cores, not memory. Single-run speed is now bound
+  by the number of A* pops; next levers are parallel PathFinder within a run (threads
+  over conflict-free batches) or fewer pops (tighter heuristic), not micro-tuning.

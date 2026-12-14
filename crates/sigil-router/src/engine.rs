@@ -767,12 +767,15 @@ impl<S: WavefrontSolver> Router<S> {
                     .iter()
                     .min_by_key(|&&c| (field.dist[c as usize], c))
                 else {
+                    self.solver.recycle(field);
                     continue;
                 };
                 if field.dist[target as usize] == INF {
+                    self.solver.recycle(field);
                     return Ok(None);
                 }
                 paths.push(backtrace(grid, &req, &field, target));
+                self.solver.recycle(field);
             }
             return Ok(Some(paths));
         }
@@ -791,11 +794,16 @@ impl<S: WavefrontSolver> Router<S> {
                 .enumerate()
                 .flat_map(|(k, cells)| cells.iter().map(move |&c| (k, c)))
                 .min_by_key(|&(_, c)| (field.dist[c as usize], c));
-            let Some((k, target)) = best else { break };
+            let Some((k, target)) = best else {
+                self.solver.recycle(field);
+                break;
+            };
             if field.dist[target as usize] == INF {
+                self.solver.recycle(field);
                 return Ok(None);
             }
             let path = backtrace(grid, &req, &field, target);
+            self.solver.recycle(field);
             tree.extend(path.iter().copied());
             tree.extend(remaining[k].iter().copied());
             remaining.swap_remove(k);
@@ -825,7 +833,8 @@ impl<S: WavefrontSolver> Router<S> {
         }
         if req.window.is_some() && req.targets.iter().all(|&t| field.dist[t as usize] == INF) {
             req.window = None;
-            field = self.solve_one(grid, &req).await?;
+            let windowed = std::mem::replace(&mut field, self.solve_one(grid, &req).await?);
+            self.solver.recycle(windowed);
             out.expansions += 1;
             out.window_fallbacks += 1;
             if pathfinder {
@@ -1603,7 +1612,8 @@ mod tests {
                 ..Default::default()
             };
             let want =
-                pollster::block_on(Router::new(CpuSolver, options.clone()).route(&b)).unwrap();
+                pollster::block_on(Router::new(CpuSolver::default(), options.clone()).route(&b))
+                    .unwrap();
             let lockstep = crate::SweepSolver {
                 batched: true,
                 ..Default::default()
@@ -1648,7 +1658,7 @@ mod tests {
             connections: true,
             ..Default::default()
         };
-        let res = pollster::block_on(Router::new(CpuSolver, options).route(&b)).unwrap();
+        let res = pollster::block_on(Router::new(CpuSolver::default(), options).route(&b)).unwrap();
         assert_eq!(res.failed, vec![]);
         assert_drc_clean(&b, &res);
     }
@@ -1664,7 +1674,7 @@ mod tests {
             pad(10.0, 18.0, 2, 1),
         ];
 
-        let mut router = Router::new(CpuSolver, RouteOptions::default());
+        let mut router = Router::new(CpuSolver::default(), RouteOptions::default());
         let res = pollster::block_on(router.route(&b)).unwrap();
         assert_eq!(res.failed, vec![]);
         assert_eq!(res.routed.len(), 2);
@@ -1717,7 +1727,8 @@ mod tests {
                 diagonal_cost,
                 ..Default::default()
             };
-            let res = pollster::block_on(Router::new(CpuSolver, options).route(&b)).unwrap();
+            let res =
+                pollster::block_on(Router::new(CpuSolver::default(), options).route(&b)).unwrap();
             assert_eq!(
                 res.failed,
                 vec![],
@@ -1758,7 +1769,7 @@ mod tests {
             diagonal: true,
             ..Default::default()
         };
-        let res = pollster::block_on(Router::new(CpuSolver, options).route(&b)).unwrap();
+        let res = pollster::block_on(Router::new(CpuSolver::default(), options).route(&b)).unwrap();
         assert_eq!(res.failed, vec![], "iterations: {}", res.iterations);
         assert!(
             res.tracks
@@ -1802,7 +1813,8 @@ mod tests {
                 bend_cost: 2.0,
                 ..Default::default()
             };
-            let res = pollster::block_on(Router::new(CpuSolver, options).route(&b)).unwrap();
+            let res =
+                pollster::block_on(Router::new(CpuSolver::default(), options).route(&b)).unwrap();
             assert_eq!(res.failed, vec![], "diagonal {diagonal}");
             assert_drc_clean(&b, &res);
         }
@@ -1843,7 +1855,7 @@ mod tests {
             if sweep {
                 pollster::block_on(Router::new(crate::SweepSolver::default(), options).route(&b))
             } else {
-                pollster::block_on(Router::new(CpuSolver, options).route(&b))
+                pollster::block_on(Router::new(CpuSolver::default(), options).route(&b))
             }
             .unwrap()
         };
