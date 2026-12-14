@@ -11,6 +11,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ### Added
 - `RouteOptions::smooth` (default on; CLI `--no-smooth`) and `sigil_router::smooth`;
   `drc::ClearanceIndex` for incremental clearance queries.
+- `RouteOptions::cleanup_length` (default on; CLI `--no-cleanup-length`): the via
+  clean-up also takes shorter paths with as many vias. Attempts also vary the via cost.
 - Restarts: `RouteOptions::seed`, `sigil_router::optimize::variants`,
   `quality::best`; CLI `--seed`, `--attempts/-a`, `--jobs/-j`, `bench` reports `attempts`.
 - ADR-0002 prototype (Rust API and CLI only, no JS change): `SweepSolver` (exact

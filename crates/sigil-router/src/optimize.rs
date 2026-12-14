@@ -9,11 +9,16 @@
 
 use crate::RouteOptions;
 
+/// Via cost of later attempts, as a multiple of the base: on z80 the mean result barely
+/// depends on it (30…70 all within the seed noise, 2026-12-14), but different via costs
+/// spread the attempts wider, and the best of a wider spread is better.
+const VIA_COST_FACTORS: [f32; 4] = [1.0, 4.0 / 3.0, 1.5, 11.0 / 6.0];
+
 /// Options of `n` attempts starting from `base`. Attempt 0 is `base` itself, so an
 /// optimised run is never worse than a plain one. Later attempts use seeds `1, 2, …`
 /// (offset by `base.seed`); with `bend` (the solver supports a bend cost — CPU A*) and no
 /// bend cost in `base`, every other attempt adds a bend cost of 1 (ADR-0004: fewer bends,
-/// vias within the same noise).
+/// vias within the same noise). Pairs of attempts cycle through [`VIA_COST_FACTORS`].
 pub fn variants(base: &RouteOptions, n: usize, bend: bool) -> Vec<RouteOptions> {
     (0..n.max(1))
         .map(|i| {
@@ -23,6 +28,8 @@ pub fn variants(base: &RouteOptions, n: usize, bend: bool) -> Vec<RouteOptions> 
                 if bend && base.bend_cost == 0.0 && i % 2 == 1 {
                     o.bend_cost = 1.0;
                 }
+                let f = VIA_COST_FACTORS[(i / 2) % VIA_COST_FACTORS.len()];
+                o.via_cost = (base.via_cost as f32 * f).round() as u32;
             }
             o
         })
@@ -41,6 +48,7 @@ mod tests {
         assert_eq!((v[0].seed, v[0].bend_cost), (0, 0.0));
         assert_eq!((v[1].seed, v[1].bend_cost), (1, 1.0));
         assert_eq!((v[2].seed, v[2].bend_cost), (2, 0.0));
+        assert_eq!((v[1].via_cost, v[2].via_cost, v[3].via_cost), (30, 40, 40));
         assert!(variants(&base, 3, false).iter().all(|o| o.bend_cost == 0.0));
     }
 }

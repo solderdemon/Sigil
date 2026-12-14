@@ -128,6 +128,9 @@ pub struct RouteOptions {
     /// Geometric post-pass on the emitted copper ([`crate::smooth`]): 45° corners and
     /// straightened staircases where they are shorter and keep clearance.
     pub smooth: bool,
+    /// Clean-up also takes a reroute with as many vias and a shorter path, and visits
+    /// nets without vias: Freerouting-style optimisation against fixed copper.
+    pub cleanup_length: bool,
 }
 
 impl Default for RouteOptions {
@@ -153,6 +156,7 @@ impl Default for RouteOptions {
             bend_cost: 0.0,
             seed: 0,
             smooth: true,
+            cleanup_length: true,
         }
     }
 }
@@ -671,10 +675,10 @@ impl<S: WavefrontSolver> Router<S> {
         let via_cost = self.options.cleanup_via_cost;
         for pass in 0..self.options.cleanup_passes {
             let mut order: Vec<usize> = (0..nets.len())
-                .filter(|&k| !nets[k].vias.is_empty())
+                .filter(|&k| self.options.cleanup_length || !nets[k].vias.is_empty())
                 .collect();
             order.sort_by_key(|&k| std::cmp::Reverse(nets[k].vias.len()));
-            let mut saved = 0;
+            let (mut saved, mut improved) = (0, 0);
             for k in order {
                 cong.add(grid, &nets[k], -1);
                 count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), -1);
@@ -698,12 +702,18 @@ impl<S: WavefrontSolver> Router<S> {
                 cong.end(grid);
                 if let Some(paths) = found? {
                     let (fp, vfp, new_vias) = footprints(grid, board, id, &paths);
-                    let clean = new_vias.len() < nets[k].vias.len()
+                    let (old_v, new_v) = (nets[k].vias.len(), new_vias.len());
+                    let better = new_v < old_v
+                        || (self.options.cleanup_length
+                            && new_v == old_v
+                            && path_length(grid, &paths) + 0.5 < path_length(grid, &nets[k].paths));
+                    let clean = better
                         && paths.iter().flatten().all(|&c| cong.occ[c as usize] == 0)
                         && new_vias.iter().all(|&c| cong.vocc[c as usize] == 0)
                         && fp.iter().all(|&c| lines[c as usize] == 0)
                         && vfp.iter().all(|&c| vias[c as usize] == 0);
                     if clean {
+                        improved += 1;
                         saved += (nets[k].vias.len() - new_vias.len()) / grid.nl as usize;
                         let net = &mut nets[k];
                         (net.fp, net.vfp, net.vias, net.paths) = (fp, vfp, new_vias, paths);
@@ -713,8 +723,13 @@ impl<S: WavefrontSolver> Router<S> {
                 count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), 1);
                 count(&mut vias, &mut nets[k].vias.iter().copied(), 1);
             }
-            info!(pass, vias_removed = saved, "via clean-up");
-            if saved == 0 {
+            info!(
+                pass,
+                vias_removed = saved,
+                nets_improved = improved,
+                "via clean-up"
+            );
+            if improved == 0 {
                 break;
             }
         }
@@ -1236,6 +1251,22 @@ fn unit(seed: u64, key: u64) -> f64 {
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^= z >> 31;
     (z >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// In-plane length of `paths` in cells (45° steps count √2).
+fn path_length(grid: &RoutingGrid, paths: &[Vec<CellIdx>]) -> f64 {
+    paths
+        .iter()
+        .flat_map(|p| p.windows(2))
+        .map(|w| {
+            let (a, b) = (grid.coords(w[0]), grid.coords(w[1]));
+            match (a.0 != b.0, a.1 != b.1) {
+                (true, true) => std::f64::consts::SQRT_2,
+                (false, false) => 0.0,
+                _ => 1.0,
+            }
+        })
+        .sum()
 }
 
 fn half_perimeter(board: &Board, net: NetId) -> Nm {

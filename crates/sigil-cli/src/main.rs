@@ -125,6 +125,9 @@ struct RouteArgs {
     /// Cost of a 90° bend, in free cells (45° costs half). CPU backend only.
     #[arg(long, default_value_t = RouteOptions::default().bend_cost)]
     bend_cost: f32,
+    /// Clean-up takes fewer vias only, not a shorter path with as many vias.
+    #[arg(long)]
+    no_cleanup_length: bool,
     /// Skip the post-pass that cuts 45° corners and straightens staircases.
     #[arg(long)]
     no_smooth: bool,
@@ -161,6 +164,7 @@ impl RouteArgs {
             bend_cost: self.bend_cost,
             seed: self.seed,
             smooth: !self.no_smooth,
+            cleanup_length: !self.no_cleanup_length,
             ..Default::default()
         }
     }
@@ -526,8 +530,9 @@ fn route_best(board: Board, args: &RouteArgs) -> Result<Routed> {
         let m = quality::measure(&b, &report);
         if n > 1 {
             eprintln!(
-                "attempt {i}: seed {}, bend cost {}: {} vias, {:.1} mm, {} bends, {} ({route_s:.1} s)",
+                "attempt {i}: seed {}, via cost {}, bend cost {}: {} vias, {:.1} mm, {} bends, {} ({route_s:.1} s)",
                 variants[i].seed,
+                variants[i].via_cost,
                 variants[i].bend_cost,
                 m.vias,
                 to_mm(m.length),
@@ -537,6 +542,7 @@ fn route_best(board: Board, args: &RouteArgs) -> Result<Routed> {
         }
         let summary = json!({
             "seed": variants[i].seed,
+            "via_cost": variants[i].via_cost,
             "bend_cost": variants[i].bend_cost,
             "seconds": round3(route_s),
             "vias": m.vias,

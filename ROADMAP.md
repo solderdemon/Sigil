@@ -77,6 +77,8 @@ Order matters: each step unblocks the next.
    - [x] Via clean-up passes after convergence (reroute each net with expensive vias against
          fixed copper, keep if conflict-free with fewer vias) + retuned defaults
    - [x] Quality: bend cost (opt-in, ADR-0004)
+   - [x] Clean-up also takes shorter paths with as many vias, on every net (default;
+         `--no-cleanup-length`)
    - [ ] Quality: clean-up that may also move neighbours
    - [x] Via counts swing ±15 % with any change of tie-breaking: restarts with seeded net
          orders (`--seed`, `--attempts N`, `sigil_router::optimize`), best by
@@ -354,3 +356,15 @@ Order matters: each step unblocks the next.
   vias, 9 358 mm, score **0.992** — better than Freerouting on the score — in 11.9 s.
   m68k: 26 664 mm (−4.7 %), 191 vias, DRC 0/0. Next for quality: the length left is
   PathFinder's detours; via count is where the score moves most.
+- 2026-12-14 — Vias, re-tuned with the post-pass on. Via cost 20…70 with 10 seeds each:
+  the *mean* score barely moves (1.016–1.042; 20 is worse), only the best-of spread does
+  — so the knob is seed noise, not a lever. Wrong-way 0.25/1.0 is clearly worse than 0.5.
+  Kept: (1) clean-up also accepts the same vias with a shorter grid path and visits nets
+  without vias (`RouteOptions::cleanup_length`, default on): z80 mean score over 10 seeds
+  1.027 → 1.020, default run 203 → 199 vias; m68k neutral (192 vs 191), +1 s. (2)
+  Attempts cycle the via cost ×1, 4/3, 3/2, 11/6 in pairs (wider spread). z80 `-a 10`:
+  **182 vias, 9 441 mm, score 0.981** (was 0.992), 14.4 s; `-a 20`: 181 vias, 9 286 mm,
+  **0.970**, 29 s. m68k `-a 10`: **183 vias, 26 147 mm** (was 191 / 26 664), 79 s.
+  Default z80: 199 vias, 9 359 mm, score 1.020, 3.9 s CPU, 30.2 s GPU, identical.
+  Learned: the remaining spread is PathFinder's order sensitivity; a clean-up that can
+  move neighbours is the next structural lever for vias.
