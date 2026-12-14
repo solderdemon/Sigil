@@ -72,7 +72,3 @@ cargo run --release -p sigil-cli -- info examples/boards/solderdemon/z80.dsn --s
 
 **Target for Sigil:** z80 at 0 unconnected / 0 DRC in **≤ 10 s** (≥ 20× faster), with
 via count and length no worse than ~10% of the baseline.
-
-Source paths (on the author's machine):
-`SolderDemon-Ecosystem/SolderDeonHardware/solderdemon_z80/design/` and
-`.../solderdemon_m68k-030-cpu/design/`.

@@ -4,3 +4,8 @@ node_modules/
 apps/desktop/src-tauri/gen/
 *.sigil.out.json
 .DS_Store
+
+# router outputs written next to the example boards
+examples/boards/**/*.routed.json
+examples/boards/solderdemon/z80.ses
+examples/boards/solderdemon/m68k-030-cpu.ses
