@@ -173,6 +173,26 @@ pub fn compare(result: &Metrics, reference: &Metrics, limits: Thresholds) -> Com
     }
 }
 
+/// Index of the best of several results of the same board (e.g. restarts with different
+/// net orders). A clean result beats any unclean one; unclean ones rank by unconnected
+/// connections, then DRC violations; clean ones by [`compare`]'s score against the first
+/// clean result (the mean of the via and length ratios — the same trade-off the
+/// Freerouting comparison uses), then by bends. `None` for an empty slice.
+pub fn best(results: &[Metrics]) -> Option<usize> {
+    let base = results.iter().find(|m| m.is_clean());
+    let key = |m: &Metrics| match base {
+        Some(b) if m.is_clean() => {
+            let c = compare(m, b, Thresholds::default());
+            (0, 0, c.score.unwrap_or(f64::INFINITY), m.bends)
+        }
+        _ => (1, m.unconnected, m.drc_violations as f64, m.bends),
+    };
+    (0..results.len()).min_by(|&a, &b| {
+        let (ka, kb) = (key(&results[a]), key(&results[b]));
+        ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +278,24 @@ mod tests {
         };
         let c = compare(&broken, &reference, Thresholds::default());
         assert!(!c.pass && c.score.is_none());
+    }
+
+    #[test]
+    fn best_prefers_clean_then_fewer_vias_and_shorter() {
+        let m = |vias, length, unconnected| Metrics {
+            vias,
+            length: mm(length),
+            unconnected,
+            ..Default::default()
+        };
+        let results = [
+            m(100, 1000.0, 1), // fewest vias, but broken
+            m(200, 1000.0, 0),
+            m(180, 1050.0, 0), // (0.9 + 1.05) / 2 = 0.975 < 1
+            m(190, 990.0, 0),  // (0.95 + 0.99) / 2 = 0.97: best
+        ];
+        assert_eq!(best(&results), Some(3));
+        assert_eq!(best(&results[..1]), Some(0));
+        assert_eq!(best(&[]), None);
     }
 }

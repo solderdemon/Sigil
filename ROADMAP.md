@@ -77,8 +77,10 @@ Order matters: each step unblocks the next.
          fixed copper, keep if conflict-free with fewer vias) + retuned defaults
    - [x] Quality: bend cost (opt-in, ADR-0004)
    - [ ] Quality: clean-up that may also move neighbours
-   - [ ] Via counts swing ±15 % with any change of tie-breaking (z80 177…233 at bend
-         costs 0.8–1.2): several orders/seeds per run and keep the best, or damp it
+   - [x] Via counts swing ±15 % with any change of tie-breaking: restarts with seeded net
+         orders (`--seed`, `--attempts N`, `sigil_router::optimize`), best by
+         `quality::best`, attempts in parallel threads in the CLI
+   - [ ] Restarts in the WASM API (sequential) and the desktop app
    - [ ] Post-pass: merge collinear segments across cells, remove staircases
    - [x] Quality metrics + gate: `sigil_core::quality`, `sigil bench --reference … --strict`
          (bends, splits, diagonal length, ratios and a score against Freerouting)
@@ -325,3 +327,17 @@ Order matters: each step unblocks the next.
   alone — single-run via comparisons with Freerouting (203 vs 194) are inside that
   noise; a direction-aware heuristic pruned nothing (turns are cheap next to paths).
   Next: reduce via noise (multi-order runs), a geometric post-pass for 45°.
+- 2026-12-14 — Priority set by the owner: routing quality and speed first (beat
+  Freerouting on both); integration (KiCad import check, SolderDemon hook) can wait.
+  Optimisation by restarts: `RouteOptions::seed` scales each net's half-perimeter by a
+  seeded factor in [1/√2, √2] before ordering (0 = old order, output unchanged);
+  `optimize::variants` gives attempt 0 = the base options, then seeds 1, 2, … with a bend
+  cost of 1 on every other one (CPU only); `quality::best` keeps clean results first,
+  then the lowest score against the first clean one. CLI `--attempts/-a N`, `--jobs/-j`
+  (threads; `--backend auto` means CPU there). z80, 10 attempts on 10 cores: **188 vias
+  (Freerouting 194), 9 984 mm (+8.3 %), score 1.026 (was 1.062), DRC 0/0, 11.8 s**; 20
+  attempts found nothing better (23 s). m68k, 10 attempts: the default order was already
+  best (191 vias), 70 s. Learned: parallel attempts run ~1.5× slower each (5.7 vs 3.9 s:
+  shared memory bandwidth / efficiency cores); restarts lower vias but not length — the
+  remaining gap is length (+8 %) and bends, i.e. Freerouting's 30 % diagonals. Next: a
+  geometric post-pass (45° corners, straighten staircases, merge segments).

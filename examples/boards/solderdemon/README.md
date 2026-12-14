@@ -43,6 +43,7 @@ against (via count, total length, DRC).
 | 2026-12-13 | 0.1 persistent GPU buffers | **95/95** | **0 / 0** | **203** | 9 934 mm | 6.1 s | **28.9 s** | default options; grow-only device buffers, one cost array per problem, init on the GPU; preset 17.3 s, preset + `--connections` 16.5 s; identical CPU/GPU; m68k preset + connections 90.0 s |
 | 2026-12-13 | 0.1 45° (opt-in) | **95/95** | **0 / 0** | 216 | 9 371 mm | 17.2 s | — | `--diagonal --diagonal-cost 1 --max-iterations 80` (ADR-0003): 1 746 mm diagonal, 63 iterations; lengths down to 8 882 mm at other settings but more vias/bends; GPU refuses 45° for now; default unchanged (203 vias) |
 | 2026-12-13 | 0.1 radix heap + bend cost (opt-in) | **95/95** | **0 / 0** | **203** | 9 934 mm | **3.9 s** | — | default options: radix heap in CPU A*, identical routes (was 6.1 s; m68k 31.6 → 19.3 s). `--bend-cost 1` (ADR-0004): 177 vias, 10 064 mm, 1 533 bends (Freerouting 2 144), score 1.002, 7.8 s — but neighbouring costs give 189–233 vias: via counts are noisy; GPU refuses bend cost |
+| 2026-12-14 | 0.1 restarts | **95/95** | **0 / 0** | **188** | 9 984 mm | 11.8 s | — | `--attempts 10` (10 threads): best of seeded net orders ± bend cost by `quality::best`; score 1.026 vs Freerouting (vias 0.969, length 1.083); default (1 attempt) unchanged, 203 vias in 3.9 s; m68k 10 attempts: default order already best (191 vias), 70 s |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

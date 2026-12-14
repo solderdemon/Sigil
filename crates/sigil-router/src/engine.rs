@@ -119,6 +119,12 @@ pub struct RouteOptions {
     /// costs half, a 135° one 1.5×). `0` = off. The search then runs on
     /// (cell, direction) states (ADR-0004): CPU A* only.
     pub bend_cost: f32,
+    /// Variation of the net order (see [`crate::optimize`]). `0` = nets by increasing
+    /// terminal half-perimeter (the deterministic default); any other value scales each
+    /// net's half-perimeter by a pseudo-random factor in `[1/√2, √2]` before sorting, so
+    /// nets of similar size swap places. Results move by ±15 % in vias with the order
+    /// alone, which is what [`crate::optimize`] searches over.
+    pub seed: u64,
 }
 
 impl Default for RouteOptions {
@@ -142,6 +148,7 @@ impl Default for RouteOptions {
             diagonal: false,
             diagonal_cost: 0.0,
             bend_cost: 0.0,
+            seed: 0,
         }
     }
 }
@@ -398,7 +405,14 @@ impl<S: WavefrontSolver> Router<S> {
         );
 
         let mut order: Vec<NetId> = board.nets.iter().map(|n| n.id).collect();
-        order.sort_by_key(|&n| half_perimeter(board, n));
+        let seed = self.options.seed;
+        order.sort_by_cached_key(|&n| {
+            let hp = half_perimeter(board, n) as f64;
+            if seed == 0 {
+                return hp as i64;
+            }
+            (hp * (unit(seed, n.0 as u64) - 0.5).exp2()) as i64
+        });
         let mut nets: Vec<NetState> = order
             .into_iter()
             .map(|id| NetState {
@@ -1191,6 +1205,18 @@ fn batches(
         }
     }
     out.into_iter().map(|(ks, _)| ks).collect()
+}
+
+/// Pseudo-random number in `[0, 1)` from `(seed, key)` (SplitMix64): the same on every
+/// platform, so a seed names one result.
+fn unit(seed: u64, key: u64) -> f64 {
+    let mut z = seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(key.wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64
 }
 
 fn half_perimeter(board: &Board, net: NetId) -> Nm {

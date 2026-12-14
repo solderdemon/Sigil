@@ -15,6 +15,7 @@ pub mod cpu;
 pub mod engine;
 pub mod error;
 pub mod grid;
+pub mod optimize;
 pub mod solver;
 pub mod sweep;
 pub mod window;

@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sigil_core::{
     Board,
@@ -31,55 +31,8 @@ enum Cmd {
         /// Default: <input>.ses for DSN input, <input>.routed.json otherwise.
         #[arg(short, long)]
         output: Option<PathBuf>,
-        #[arg(short, long, value_enum, default_value_t = Backend::Auto)]
-        backend: Backend,
-        /// Grid pitch in mm (default: derived from design rules).
-        #[arg(long)]
-        pitch_mm: Option<f64>,
-        /// Layer-change cost in grid cells.
-        #[arg(long, default_value_t = RouteOptions::default().via_cost)]
-        via_cost: u32,
-        /// PathFinder iteration budget.
-        #[arg(long, default_value_t = 40)]
-        max_iterations: u32,
-        /// Extra cost (in grid cells) of a step against a layer's preferred direction.
-        #[arg(long, default_value_t = RouteOptions::default().wrong_way_cost)]
-        wrong_way_cost: f32,
-        /// Via clean-up passes after convergence (0 = off).
-        #[arg(long, default_value_t = RouteOptions::default().cleanup_passes)]
-        cleanup_passes: u32,
-        /// Layer-change cost (in grid cells) during via clean-up.
-        #[arg(long, default_value_t = RouteOptions::default().cleanup_via_cost)]
-        cleanup_via_cost: u32,
-        /// Nets routed per congestion snapshot (1 = sequential PathFinder; ADR-0002).
-        #[arg(long, default_value_t = RouteOptions::default().batch)]
-        batch: u32,
-        /// Batches may overlap; only nets that conflicted with each other stay apart.
-        #[arg(long)]
-        batch_overlap: bool,
-        /// Search window: margin in cells around a net's tree and terminals, grown by the
-        /// same amount while the net stays in conflict (default: whole grid; ADR-0002).
-        #[arg(long)]
-        window_margin: Option<u32>,
-        /// With --window-margin: window around one connection, not the whole net.
-        #[arg(long)]
-        connection_window: bool,
-        /// Upper bound (cells) for a window margin grown by conflicts.
-        #[arg(long)]
-        window_max_margin: Option<u32>,
-        /// Route every 2-pin connection of a net at once (MST between pads) instead of
-        /// growing a tree one connection at a time (ADR-0002).
-        #[arg(long)]
-        connections: bool,
-        /// 45° moves (8-neighbourhood in the plane). CPU backends only for now.
-        #[arg(long)]
-        diagonal: bool,
-        /// Extra cost of a 45° step, in free cells.
-        #[arg(long, default_value_t = RouteOptions::default().diagonal_cost)]
-        diagonal_cost: f32,
-        /// Cost of a 90° bend, in free cells (45° costs half). CPU backend only.
-        #[arg(long, default_value_t = RouteOptions::default().bend_cost)]
-        bend_cost: f32,
+        #[command(flatten)]
+        args: RouteArgs,
     },
     /// Print a summary of a board file.
     Info {
@@ -101,22 +54,8 @@ enum Cmd {
     /// Route a board and print stage timings and quality metrics as JSON (stdout).
     Bench {
         input: PathBuf,
-        #[arg(short, long, value_enum, default_value_t = Backend::Auto)]
-        backend: Backend,
-        #[arg(long)]
-        pitch_mm: Option<f64>,
-        #[arg(long, default_value_t = RouteOptions::default().via_cost)]
-        via_cost: u32,
-        #[arg(long, default_value_t = 40)]
-        max_iterations: u32,
-        #[arg(long, default_value_t = RouteOptions::default().wrong_way_cost)]
-        wrong_way_cost: f32,
-        /// Via clean-up passes after convergence (0 = off).
-        #[arg(long, default_value_t = RouteOptions::default().cleanup_passes)]
-        cleanup_passes: u32,
-        /// Layer-change cost (in grid cells) during via clean-up.
-        #[arg(long, default_value_t = RouteOptions::default().cleanup_via_cost)]
-        cleanup_via_cost: u32,
+        #[command(flatten)]
+        args: RouteArgs,
         /// Reference session (e.g. Freerouting's) measured with the same metrics and DRC.
         #[arg(long)]
         reference: Option<PathBuf>,
@@ -129,38 +68,98 @@ enum Cmd {
         /// Exit with status 1 if the result is not DRC-clean or fails the quality gate.
         #[arg(long)]
         strict: bool,
-        /// Nets routed per congestion snapshot (1 = sequential PathFinder; ADR-0002).
-        #[arg(long, default_value_t = RouteOptions::default().batch)]
-        batch: u32,
-        /// Batches may overlap; only nets that conflicted with each other stay apart.
-        #[arg(long)]
-        batch_overlap: bool,
-        /// Search window: margin in cells around a net's tree and terminals, grown by the
-        /// same amount while the net stays in conflict (default: whole grid; ADR-0002).
-        #[arg(long)]
-        window_margin: Option<u32>,
-        /// With --window-margin: window around one connection, not the whole net.
-        #[arg(long)]
-        connection_window: bool,
-        /// Upper bound (cells) for a window margin grown by conflicts.
-        #[arg(long)]
-        window_max_margin: Option<u32>,
-        /// Route every 2-pin connection of a net at once (MST between pads) instead of
-        /// growing a tree one connection at a time (ADR-0002).
-        #[arg(long)]
-        connections: bool,
-        /// 45° moves (8-neighbourhood in the plane). CPU backends only for now.
-        #[arg(long)]
-        diagonal: bool,
-        /// Extra cost of a 45° step, in free cells.
-        #[arg(long, default_value_t = RouteOptions::default().diagonal_cost)]
-        diagonal_cost: f32,
-        /// Cost of a 90° bend, in free cells (45° costs half). CPU backend only.
-        #[arg(long, default_value_t = RouteOptions::default().bend_cost)]
-        bend_cost: f32,
     },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
+}
+
+/// Routing options shared by `route` and `bench`.
+#[derive(Args)]
+struct RouteArgs {
+    #[arg(short, long, value_enum, default_value_t = Backend::Auto)]
+    backend: Backend,
+    /// Grid pitch in mm (default: derived from design rules).
+    #[arg(long)]
+    pitch_mm: Option<f64>,
+    /// Layer-change cost in grid cells.
+    #[arg(long, default_value_t = RouteOptions::default().via_cost)]
+    via_cost: u32,
+    /// PathFinder iteration budget.
+    #[arg(long, default_value_t = 40)]
+    max_iterations: u32,
+    /// Extra cost (in grid cells) of a step against a layer's preferred direction.
+    #[arg(long, default_value_t = RouteOptions::default().wrong_way_cost)]
+    wrong_way_cost: f32,
+    /// Via clean-up passes after convergence (0 = off).
+    #[arg(long, default_value_t = RouteOptions::default().cleanup_passes)]
+    cleanup_passes: u32,
+    /// Layer-change cost (in grid cells) during via clean-up.
+    #[arg(long, default_value_t = RouteOptions::default().cleanup_via_cost)]
+    cleanup_via_cost: u32,
+    /// Nets routed per congestion snapshot (1 = sequential PathFinder; ADR-0002).
+    #[arg(long, default_value_t = RouteOptions::default().batch)]
+    batch: u32,
+    /// Batches may overlap; only nets that conflicted with each other stay apart.
+    #[arg(long)]
+    batch_overlap: bool,
+    /// Search window: margin in cells around a net's tree and terminals, grown by the
+    /// same amount while the net stays in conflict (default: whole grid; ADR-0002).
+    #[arg(long)]
+    window_margin: Option<u32>,
+    /// With --window-margin: window around one connection, not the whole net.
+    #[arg(long)]
+    connection_window: bool,
+    /// Upper bound (cells) for a window margin grown by conflicts.
+    #[arg(long)]
+    window_max_margin: Option<u32>,
+    /// Route every 2-pin connection of a net at once (MST between pads) instead of
+    /// growing a tree one connection at a time (ADR-0002).
+    #[arg(long)]
+    connections: bool,
+    /// 45° moves (8-neighbourhood in the plane). CPU backends only for now.
+    #[arg(long)]
+    diagonal: bool,
+    /// Extra cost of a 45° step, in free cells.
+    #[arg(long, default_value_t = RouteOptions::default().diagonal_cost)]
+    diagonal_cost: f32,
+    /// Cost of a 90° bend, in free cells (45° costs half). CPU backend only.
+    #[arg(long, default_value_t = RouteOptions::default().bend_cost)]
+    bend_cost: f32,
+    /// Variation of the net order (0 = default order).
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// Optimise by restarts: route this many times with different net orders (and, on
+    /// the CPU, with and without a bend cost) and keep the best DRC-clean result. More
+    /// attempts = better result for more time. `--backend auto` uses the CPU here.
+    #[arg(short, long, default_value_t = 1)]
+    attempts: usize,
+    /// Attempts run in parallel on the CPU (default: all cores).
+    #[arg(short, long)]
+    jobs: Option<usize>,
+}
+
+impl RouteArgs {
+    fn options(&self) -> RouteOptions {
+        RouteOptions {
+            pitch: self.pitch_mm.map(mm),
+            via_cost: self.via_cost,
+            max_iterations: self.max_iterations,
+            wrong_way_cost: self.wrong_way_cost,
+            cleanup_passes: self.cleanup_passes,
+            cleanup_via_cost: self.cleanup_via_cost,
+            batch: self.batch,
+            batch_overlap: self.batch_overlap,
+            window_margin: self.window_margin,
+            connection_window: self.connection_window,
+            window_max_margin: self.window_max_margin,
+            connections: self.connections,
+            diagonal: self.diagonal,
+            diagonal_cost: self.diagonal_cost,
+            bend_cost: self.bend_cost,
+            seed: self.seed,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -185,44 +184,12 @@ fn main() -> Result<()> {
         Cmd::Route {
             input,
             output,
-            backend,
-            pitch_mm,
-            via_cost,
-            max_iterations,
-            wrong_way_cost,
-            cleanup_passes,
-            cleanup_via_cost,
-            batch,
-            batch_overlap,
-            window_margin,
-            connection_window,
-            window_max_margin,
-            connections,
-            diagonal,
-            diagonal_cost,
-            bend_cost,
+            args,
         } => {
-            let mut board = load(&input)?;
-            let options = RouteOptions {
-                pitch: pitch_mm.map(mm),
-                via_cost,
-                max_iterations,
-                wrong_way_cost,
-                cleanup_passes,
-                cleanup_via_cost,
-                batch,
-                batch_overlap,
-                window_margin,
-                connection_window,
-                window_max_margin,
-                connections,
-                diagonal,
-                diagonal_cost,
-                bend_cost,
-                ..Default::default()
-            };
             let t = Instant::now();
-            let res = pollster::block_on(route(&board, backend, options))?;
+            let Routed {
+                board, res, report, ..
+            } = route_best(load(&input)?, &args)?;
             let length = sigil_core::board::tracks_length(&res.tracks);
             eprintln!(
                 "routed {}/{} nets ({} in conflict), {} tracks, {} vias, {:.1} mm, {} iterations, {} expansions in {:.2?}",
@@ -236,10 +203,7 @@ fn main() -> Result<()> {
                 res.expansions,
                 t.elapsed()
             );
-            res.apply(&mut board);
-            let t = Instant::now();
-            let report = drc::check(&board);
-            eprintln!("{} ({:.2?})", drc_summary(&report), t.elapsed());
+            eprintln!("{}", drc_summary(&report));
             if !res.failed.is_empty() {
                 let names: Vec<&str> = res
                     .failed
@@ -331,57 +295,27 @@ fn main() -> Result<()> {
         }
         Cmd::Bench {
             input,
-            backend,
-            pitch_mm,
-            via_cost,
-            max_iterations,
-            wrong_way_cost,
-            cleanup_passes,
-            cleanup_via_cost,
+            args,
             reference,
             max_vias_ratio,
             max_length_ratio,
             strict,
-            batch,
-            batch_overlap,
-            window_margin,
-            connection_window,
-            window_max_margin,
-            connections,
-            diagonal,
-            diagonal_cost,
-            bend_cost,
         } => {
             let total = Instant::now();
             let t = Instant::now();
-            let mut board = load(&input)?;
+            let board = load(&input)?;
             let load_s = t.elapsed().as_secs_f64();
             let pristine = board.clone();
-            let options = RouteOptions {
-                pitch: pitch_mm.map(mm),
-                via_cost,
-                max_iterations,
-                wrong_way_cost,
-                cleanup_passes,
-                cleanup_via_cost,
-                batch,
-                batch_overlap,
-                window_margin,
-                connection_window,
-                window_max_margin,
-                connections,
-                diagonal,
-                diagonal_cost,
-                bend_cost,
-                ..Default::default()
-            };
             let t = Instant::now();
-            let res = pollster::block_on(route(&board, backend, options))?;
-            let route_s = t.elapsed().as_secs_f64();
-            res.apply(&mut board);
-            let t = Instant::now();
-            let report = drc::check(&board);
-            let drc_s = t.elapsed().as_secs_f64();
+            let Routed {
+                board,
+                res,
+                report,
+                drc_s,
+                attempts,
+            } = route_best(board, &args)?;
+            let route_s = t.elapsed().as_secs_f64() - drc_s;
+            let backend = args.backend;
             let mut out = json!({
                 "board": input.display().to_string(),
                 "backend": format!("{backend:?}").to_lowercase(),
@@ -411,6 +345,9 @@ fn main() -> Result<()> {
                 },
                 "result": metrics(&board, &report),
             });
+            if args.attempts > 1 {
+                out["attempts"] = json!(attempts);
+            }
             let result = quality::measure(&board, &report);
             let mut failures = Vec::new();
             if let Some(r) = reference {
@@ -537,6 +474,114 @@ async fn route(board: &Board, backend: Backend, options: RouteOptions) -> Result
         bail!("built without the `gpu` feature");
     }
     Ok(Router::new(CpuSolver, options).route(board).await?)
+}
+
+/// A routed board: the copper applied, its DRC report, and (with `--attempts`) one summary
+/// per attempt.
+struct Routed {
+    board: Board,
+    res: RouteResult,
+    report: DrcReport,
+    /// Seconds of the DRC of this result (with several attempts, the other attempts'
+    /// DRC runs count as routing time: they are part of choosing the best).
+    drc_s: f64,
+    attempts: Vec<Value>,
+}
+
+/// Route `board` with `args`; with `--attempts N > 1`, N independent attempts
+/// ([`sigil_router::optimize::variants`]) run on CPU threads (`--jobs`) and the best one by
+/// [`quality::best`] wins. GPU attempts run one after another (one device).
+fn route_best(board: Board, args: &RouteArgs) -> Result<Routed> {
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let n = args.attempts.max(1);
+    let backend = match args.backend {
+        Backend::Auto if n > 1 => Backend::Cpu,
+        b => b,
+    };
+    let cpu = matches!(backend, Backend::Cpu);
+    let variants = sigil_router::optimize::variants(&args.options(), n, cpu);
+    let jobs = if cpu || matches!(backend, Backend::Sweep) {
+        args.jobs
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |p| p.get()))
+            .clamp(1, n)
+    } else {
+        1
+    };
+    let attempt = |i: usize| -> Result<Routed> {
+        let t = Instant::now();
+        let res = pollster::block_on(route(&board, backend, variants[i].clone()))?;
+        let route_s = t.elapsed().as_secs_f64();
+        let mut b = board.clone();
+        res.apply(&mut b);
+        let t = Instant::now();
+        let report = drc::check(&b);
+        let drc_s = t.elapsed().as_secs_f64();
+        let m = quality::measure(&b, &report);
+        if n > 1 {
+            eprintln!(
+                "attempt {i}: seed {}, bend cost {}: {} vias, {:.1} mm, {} bends, {} ({route_s:.1} s)",
+                variants[i].seed,
+                variants[i].bend_cost,
+                m.vias,
+                to_mm(m.length),
+                m.bends,
+                drc_summary(&report),
+            );
+        }
+        let summary = json!({
+            "seed": variants[i].seed,
+            "bend_cost": variants[i].bend_cost,
+            "seconds": round3(route_s),
+            "vias": m.vias,
+            "length_mm": round3(to_mm(m.length)),
+            "bends": m.bends,
+            "clean": m.is_clean(),
+        });
+        Ok(Routed {
+            board: b,
+            res,
+            report,
+            drc_s,
+            attempts: vec![summary],
+        })
+    };
+    let next = AtomicUsize::new(0);
+    let done: Mutex<Vec<Option<Result<Routed>>>> = Mutex::new((0..n).map(|_| None).collect());
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    let r = attempt(i);
+                    done.lock().unwrap()[i] = Some(r);
+                }
+            });
+        }
+    });
+    let done: Vec<Routed> = done
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.expect("every attempt ran"))
+        .collect::<Result<_>>()?;
+    let metrics: Vec<_> = done
+        .iter()
+        .map(|r| quality::measure(&r.board, &r.report))
+        .collect();
+    let best = quality::best(&metrics).unwrap_or(0);
+    let mut attempts: Vec<Value> = done.iter().map(|r| r.attempts[0].clone()).collect();
+    if n > 1 {
+        attempts[best]["best"] = json!(true);
+        eprintln!("best: attempt {best}");
+    }
+    let win = done.into_iter().nth(best).expect("best is an index");
+    Ok(Routed { attempts, ..win })
 }
 
 fn gpu_info() -> Result<()> {
