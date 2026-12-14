@@ -148,5 +148,8 @@ Router changes come with a benchmark row on the real boards
 
 ## License
 
-Dual-licensed under MIT OR Apache-2.0 (to be confirmed before the first release).
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT),
+at your option. Unless you state otherwise, any contribution you submit is dual-licensed
+the same way, without additional terms.
+
 Reference boards in `examples/boards/solderdemon` are open hardware (MIT / CERN-OHL v1.2).
