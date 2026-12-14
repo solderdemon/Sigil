@@ -35,6 +35,7 @@ It reads Specctra **DSN** (what KiCad exports for Freerouting) and writes a Spec
 - **Negotiated congestion (PathFinder)** with rip-up & reroute, via and length clean-up passes
 - **Built-in DRC** on the real copper shapes — the judge of every router change
 - **45° copper** through an octilinear post-pass; opt-in 45° search steps and bend cost
+- **Parallel PathFinder batches** on all CPU cores, with output independent of the thread count
 - **Batched GPU search**: many connections per dispatch, persistent device buffers
 - **Restarts** with seeded net orders (`--attempts N`), the best result picked by a quality score
 - **Lengths in integer nanometres** throughout the model — no floating-point drift
@@ -47,11 +48,14 @@ Benchmark: the real 2-layer [SolderDemon Z80 mainboard](examples/boards/solderde
 | Router | Unconnected | DRC | Vias | Length | Time |
 |---|:-:|:-:|--:|--:|--:|
 | Freerouting 2.4.1 (`-mp 40`) | 0 | 0 | 194 | 9 220 mm | 210.8 s |
-| **Sigil**, CPU, default | 0 | 0 | 199 | 9 359 mm | **3.9 s** |
-| **Sigil**, CPU, `--attempts 10` | 0 | 0 | **182** | 9 441 mm | 14.4 s |
-| **Sigil**, GPU, default | 0 | 0 | 199 | 9 359 mm | 30.2 s |
+| **Sigil**, CPU, default | 0 | 0 | 213 | 9 371 mm | **2.2 s** |
+| **Sigil**, CPU, `--attempts 10` | 0 | 0 | **181** | **9 203 mm** | 14.9 s |
 
-The 4-layer `m68k-030-cpu` board routes completely too (139/139 nets, DRC clean).
+With 10 attempts Sigil beats Freerouting on both vias and length (quality score 0.966,
+where 1.0 = as good as Freerouting). The default run uses all CPU cores; the GPU backend
+(`-b gpu`) takes 34.4 s for now. The 4-layer `m68k-030-cpu` board routes completely too
+(139/139 nets, DRC clean) in 9.3 s.
+
 Full history: [progress table](examples/boards/solderdemon/README.md#sigil-progress).
 
 ## Quick start
