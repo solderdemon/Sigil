@@ -125,6 +125,9 @@ pub struct RouteOptions {
     /// nets of similar size swap places. Results move by ±15 % in vias with the order
     /// alone, which is what [`crate::optimize`] searches over.
     pub seed: u64,
+    /// Geometric post-pass on the emitted copper ([`crate::smooth`]): 45° corners and
+    /// straightened staircases where they are shorter and keep clearance.
+    pub smooth: bool,
 }
 
 impl Default for RouteOptions {
@@ -149,6 +152,7 @@ impl Default for RouteOptions {
             diagonal_cost: 0.0,
             bend_cost: 0.0,
             seed: 0,
+            smooth: true,
         }
     }
 }
@@ -605,6 +609,21 @@ impl<S: WavefrontSolver> Router<S> {
                 }
                 debug!(net = ?net.id, routed = net.routed, "net failed");
                 out.failed.push(net.id);
+            }
+        }
+        // Repeated while it gains: moved copper frees room for its neighbours.
+        for pass in 0..if self.options.smooth { 4 } else { 0 } {
+            let st = crate::smooth::smooth(board, &mut out.tracks, &out.vias);
+            info!(
+                pass,
+                chains = st.chains,
+                rewritten = st.rewritten,
+                before_mm = sigil_core::to_mm(st.length_before),
+                after_mm = sigil_core::to_mm(st.length_after),
+                "smoothing"
+            );
+            if st.rewritten == 0 || st.length_before - st.length_after < sigil_core::mm(1.0) {
+                break;
             }
         }
         info!(

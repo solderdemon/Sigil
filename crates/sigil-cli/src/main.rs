@@ -125,6 +125,9 @@ struct RouteArgs {
     /// Cost of a 90° bend, in free cells (45° costs half). CPU backend only.
     #[arg(long, default_value_t = RouteOptions::default().bend_cost)]
     bend_cost: f32,
+    /// Skip the post-pass that cuts 45° corners and straightens staircases.
+    #[arg(long)]
+    no_smooth: bool,
     /// Variation of the net order (0 = default order).
     #[arg(long, default_value_t = 0)]
     seed: u64,
@@ -157,6 +160,7 @@ impl RouteArgs {
             diagonal_cost: self.diagonal_cost,
             bend_cost: self.bend_cost,
             seed: self.seed,
+            smooth: !self.no_smooth,
             ..Default::default()
         }
     }

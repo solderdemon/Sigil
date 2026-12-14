@@ -21,7 +21,7 @@
 //! TODO(phase 1): board-edge clearance, hole-to-hole spacing, typed (smd_smd) clearances.
 
 use crate::{
-    board::{Board, LayerId, NetId, PadShape},
+    board::{Board, LayerId, NetId, PadShape, Track, Via},
     geom::{Point, Rect},
     units::Nm,
 };
@@ -211,37 +211,9 @@ fn collect(board: &Board) -> Vec<Item> {
         });
     }
     for t in &board.tracks {
-        let r = t.width / 2;
-        items.push(Item {
-            kind: ItemKind::Track,
-            net: Some(t.net),
-            layers: 1u64 << t.layer.0,
-            shape: Shape::Capsule {
-                a: t.start,
-                b: t.end,
-                r: t.width as f64 / 2.0,
-            },
-            bbox: Rect::new(
-                Point::new(t.start.x.min(t.end.x), t.start.y.min(t.end.y)),
-                Point::new(t.start.x.max(t.end.x), t.start.y.max(t.end.y)),
-            )
-            .inflate(r + 1),
-        });
+        items.push(track_item(t));
     }
-    for v in &board.vias {
-        let r = v.diameter / 2;
-        items.push(Item {
-            kind: ItemKind::Via,
-            net: Some(v.net),
-            layers: layer_bits(v.from, v.to),
-            shape: Shape::Capsule {
-                a: v.at,
-                b: v.at,
-                r: v.diameter as f64 / 2.0,
-            },
-            bbox: Rect::from_center(v.at, 0, 0).inflate(r + 1),
-        });
-    }
+    items.extend(board.vias.iter().map(via_item));
     items
 }
 
@@ -383,6 +355,198 @@ fn seg_rect(a: Point, b: Point, r: Rect) -> f64 {
     (0..4)
         .map(|i| seg_seg(a, b, c[i], c[(i + 1) % 4]))
         .fold(f64::INFINITY, f64::min)
+}
+
+/// Clearance queries for copper that is being edited (e.g. a router's post-pass): an
+/// index of the pads, tracks and vias of a board, to which tracks can be added and from
+/// which they can be removed, and that answers "may this track go here?" with exactly the
+/// distances and tolerances of [`check`]. Only items of *other* nets are obstacles.
+pub struct ClearanceIndex<'a> {
+    board: &'a Board,
+    items: Vec<Option<Item>>,
+    buckets: std::collections::HashMap<(Nm, Nm), Vec<u32>>,
+    max_clear: Nm,
+    /// Board edge as closed polygon edges.
+    edges: Vec<(Point, Point)>,
+}
+
+impl<'a> ClearanceIndex<'a> {
+    /// Index of everything on `board` (pads, tracks, vias).
+    pub fn new(board: &'a Board) -> Self {
+        let max_clear = board
+            .nets
+            .iter()
+            .map(|n| board.clearance_of(n.id))
+            .chain([board.rules.clearance])
+            .max()
+            .unwrap_or(0);
+        let poly: Vec<Point> = if board.boundary.len() >= 3 {
+            board.boundary.clone()
+        } else {
+            let o = board.outline;
+            vec![
+                o.min,
+                Point::new(o.max.x, o.min.y),
+                o.max,
+                Point::new(o.min.x, o.max.y),
+            ]
+        };
+        let edges = (0..poly.len())
+            .map(|i| (poly[i], poly[(i + 1) % poly.len()]))
+            .collect();
+        let mut index = Self {
+            board,
+            items: Vec::new(),
+            buckets: Default::default(),
+            max_clear,
+            edges,
+        };
+        for item in collect(board) {
+            index.push(item);
+        }
+        index
+    }
+
+    fn push(&mut self, item: Item) -> usize {
+        let id = self.items.len();
+        for key in Self::keys(item.bbox) {
+            self.buckets.entry(key).or_default().push(id as u32);
+        }
+        self.items.push(Some(item));
+        id
+    }
+
+    fn keys(b: Rect) -> impl Iterator<Item = (Nm, Nm)> {
+        let (x0, y0) = (b.min.x.div_euclid(BUCKET), b.min.y.div_euclid(BUCKET));
+        let (x1, y1) = (b.max.x.div_euclid(BUCKET), b.max.y.div_euclid(BUCKET));
+        (y0..=y1).flat_map(move |y| (x0..=x1).map(move |x| (x, y)))
+    }
+
+    /// Add a track; returns its id for [`Self::remove`].
+    pub fn insert_track(&mut self, t: &Track) -> usize {
+        self.push(track_item(t))
+    }
+
+    /// Add a via (on every layer it spans).
+    pub fn insert_via(&mut self, v: &Via) -> usize {
+        self.push(via_item(v))
+    }
+
+    /// Remove an item added by [`Self::insert_track`].
+    pub fn remove(&mut self, id: usize) {
+        if let Some(item) = self.items[id].take() {
+            for key in Self::keys(item.bbox) {
+                if let Some(v) = self.buckets.get_mut(&key) {
+                    v.retain(|&i| i as usize != id);
+                }
+            }
+        }
+    }
+
+    /// Indices (into `board.pads`) of the pads of `t`'s net on its layer that `t` touches,
+    /// as the DRC's connectivity counts touching.
+    pub fn own_pads_touched(&self, t: &Track) -> Vec<usize> {
+        let item = track_item(t);
+        let mut out = Vec::new();
+        for key in Self::keys(item.bbox) {
+            for &id in self.buckets.get(&key).into_iter().flatten() {
+                let id = id as usize;
+                // Pads are collected first: ids below the pad count are pads.
+                if id >= self.board.pads.len() || out.contains(&id) {
+                    continue;
+                }
+                let Some(o) = &self.items[id] else { continue };
+                if o.net == Some(t.net)
+                    && o.layers & item.layers != 0
+                    && distance(item.shape, o.shape) <= TOUCH_TOL
+                {
+                    out.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Would `t` keep its clearance from every item of another net on its layer, and
+    /// `clearance + width / 2` from the board edge (inside it)?
+    pub fn track_fits(&self, t: &Track) -> bool {
+        let item = track_item(t);
+        let own = self.board.clearance_of(t.net);
+        let r = t.width as f64 / 2.0;
+        let inside = |p: Point| {
+            if self.board.boundary.len() >= 3 {
+                crate::geom::point_in_polygon(p, &self.board.boundary)
+            } else {
+                self.board.outline.contains(p)
+            }
+        };
+        if !inside(t.start) || !inside(t.end) {
+            return false;
+        }
+        if self
+            .edges
+            .iter()
+            .any(|&(a, b)| seg_seg(t.start, t.end, a, b) - r < own as f64 - GAP_TOL)
+        {
+            return false;
+        }
+        let reach = item.bbox.inflate(self.max_clear + 1);
+        let mut seen = std::collections::HashSet::new();
+        for key in Self::keys(reach) {
+            for &id in self.buckets.get(&key).into_iter().flatten() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                let Some(o) = &self.items[id as usize] else {
+                    continue;
+                };
+                if o.layers & item.layers == 0 || o.net == Some(t.net) {
+                    continue;
+                }
+                let required = match o.net {
+                    Some(n) => self.board.clearance_of(n),
+                    None => self.board.rules.clearance,
+                }
+                .max(own);
+                if distance(item.shape, o.shape) < required as f64 - GAP_TOL {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn via_item(v: &Via) -> Item {
+    Item {
+        kind: ItemKind::Via,
+        net: Some(v.net),
+        layers: layer_bits(v.from, v.to),
+        shape: Shape::Capsule {
+            a: v.at,
+            b: v.at,
+            r: v.diameter as f64 / 2.0,
+        },
+        bbox: Rect::from_center(v.at, 0, 0).inflate(v.diameter / 2 + 1),
+    }
+}
+
+fn track_item(t: &Track) -> Item {
+    Item {
+        kind: ItemKind::Track,
+        net: Some(t.net),
+        layers: 1u64 << t.layer.0,
+        shape: Shape::Capsule {
+            a: t.start,
+            b: t.end,
+            r: t.width as f64 / 2.0,
+        },
+        bbox: Rect::new(
+            Point::new(t.start.x.min(t.end.x), t.start.y.min(t.end.y)),
+            Point::new(t.start.x.max(t.end.x), t.start.y.max(t.end.y)),
+        )
+        .inflate(t.width / 2 + 1),
+    }
 }
 
 struct Dsu(Vec<usize>);

@@ -65,8 +65,9 @@ Order matters: each step unblocks the next.
          DRC-clean by construction (no corner cutting, widened footprints), CPU only
    - [x] Bend cost, opt-in `--bend-cost` ([ADR-0004](docs/adr/0004-bend-cost.md)):
          A* on (cell, direction) states, CPU only. Bends −30…−50 %, vias noisy, ~2× time
-   - [ ] Make 45° the default — the 9-state bend search with 45° is ~60 s on z80 and no
-         better; try a geometric post-pass (chamfer corners, straighten staircases)
+   - [x] 45° copper by default through a geometric post-pass (`sigil_router::smooth`,
+         [ADR-0005](docs/adr/0005-octilinear-post-pass.md)): chamfers, staircases → diagonals;
+         45° steps in the search stay opt-in
    - [ ] Bend cost in the sweep/GPU solvers (direction states in `WindowProblem` + WGSL)
    - [ ] 45° steps on the GPU (`wavefront.wgsl`; two diagonal passes in `sweep.wgsl`)
 4. **Negotiated congestion (PathFinder)** — the algorithm that gets dense boards to 0 unrouted
@@ -81,7 +82,9 @@ Order matters: each step unblocks the next.
          orders (`--seed`, `--attempts N`, `sigil_router::optimize`), best by
          `quality::best`, attempts in parallel threads in the CLI
    - [ ] Restarts in the WASM API (sequential) and the desktop app
-   - [ ] Post-pass: merge collinear segments across cells, remove staircases
+   - [x] Post-pass: merge collinear segments, remove staircases (ADR-0005)
+   - [ ] Post-pass: move vias and chain ends, shove neighbours; merge collinear segments
+         across points inside pads
    - [x] Quality metrics + gate: `sigil_core::quality`, `sigil bench --reference … --strict`
          (bends, splits, diagonal length, ratios and a score against Freerouting)
    - [ ] Every iteration reroutes many nets → this is where the GPU pays off
@@ -341,3 +344,13 @@ Order matters: each step unblocks the next.
   shared memory bandwidth / efficiency cores); restarts lower vias but not length — the
   remaining gap is length (+8 %) and bends, i.e. Freerouting's 30 % diagonals. Next: a
   geometric post-pass (45° corners, straighten staircases, merge segments).
+- 2026-12-14 — Octilinear post-pass (`sigil_router::smooth`, ADR-0005, default on,
+  `--no-smooth`): chains of a net between fixed points are rewritten with 45° shortcuts
+  and chamfers, checked on real shapes by the new `drc::ClearanceIndex` (same distances
+  as the DRC). First version broke 18 connections on z80: paths that cross an own pad
+  off its centre; now points inside own pads are fixed and a chain must keep touching
+  the same pads (tested). z80 default: **9 340 mm (+1.3 %), 1 404 bends (Freerouting
+  2 144), 203 vias, DRC 0/0, 4.0 s CPU / 30.8 s GPU, identical**; `--attempts 10`: 188
+  vias, 9 358 mm, score **0.992** — better than Freerouting on the score — in 11.9 s.
+  m68k: 26 664 mm (−4.7 %), 191 vias, DRC 0/0. Next for quality: the length left is
+  PathFinder's detours; via count is where the score moves most.

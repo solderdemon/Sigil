@@ -4,7 +4,15 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+### Changed
+- `routeJson` output (no signature change): routes now get 45° corners and diagonal
+  runs from the octilinear post-pass (ADR-0005), on by default; z80 length −6 %.
+
 ### Added
+- `RouteOptions::smooth` (default on; CLI `--no-smooth`) and `sigil_router::smooth`;
+  `drc::ClearanceIndex` for incremental clearance queries.
+- Restarts: `RouteOptions::seed`, `sigil_router::optimize::variants`,
+  `quality::best`; CLI `--seed`, `--attempts/-a`, `--jobs/-j`, `bench` reports `attempts`.
 - ADR-0002 prototype (Rust API and CLI only, no JS change): `SweepSolver` (exact
   directional sweeps, optional search window, `SweepStats`), `RouteOptions::batch` /
   `batch_overlap` (Jacobi PathFinder in batches; default `1` = unchanged output),
