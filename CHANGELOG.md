@@ -8,7 +8,15 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - `routeJson` output (no signature change): routes now get 45° corners and diagonal
   runs from the octilinear post-pass (ADR-0005), on by default; z80 length −6 %.
 
+### Changed
+- Default routing: `RouteOptions::batch` 16 and `batch_overlap` on (ADR-0006) — also
+  for `routeJson`; same mean quality, different single results. CLI: `--batch-overlap`
+  replaced by `--no-batch-overlap`; `--backend auto` (CLI, desktop) now means CPU.
+
 ### Changed (Rust API)
+- `Router` has a public `executor` field (`Router::with_executor`); new module
+  `sigil_router::parallel` (`Executor`, `Sequential`, `SyncSolver`),
+  `WavefrontSolver::fork`, `RouteResult::parallel_nets`. CLI `--threads/-t`.
 - `CpuSolver` now holds reusable buffers: write `CpuSolver::default()` instead of the
   unit value `CpuSolver`. New `WavefrontSolver::recycle` (default: drop) and
   `DistanceField::touched`; `DistanceField` equality compares distances only.

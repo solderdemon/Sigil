@@ -16,6 +16,7 @@ pub mod engine;
 pub mod error;
 pub mod grid;
 pub mod optimize;
+pub mod parallel;
 pub mod smooth;
 pub mod solver;
 pub mod sweep;

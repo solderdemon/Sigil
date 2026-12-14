@@ -124,7 +124,10 @@ Order matters: each step unblocks the next.
      - [ ] Backtrace on the GPU — low priority: readback is ~5 % of GPU time
      - [ ] Pick serial walk vs scan per line length (serial wins on short windows)
      - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
-   - [ ] CPU fallback stays multi-threaded (rayon over independent windows) for no-GPU machines
+   - [x] CPU multi-threaded: nets of a PathFinder batch and via clean-up candidates on
+         worker threads via an `Executor` from the front-end ([ADR-0006](docs/adr/0006-parallel-pathfinder-batches.md));
+         default batch 16 + overlap, `auto` = CPU
+   - [ ] Parallel restarts *and* threads per attempt without oversubscribing cores
 6. **Usable from day one**
    - [ ] Desktop: open `.dsn`, live progress per PathFinder iteration, cancel, layer toggles, zoom/pan, save `.ses`
    - [x] CLI: `sigil route board.dsn -o board.ses`
@@ -383,3 +386,17 @@ Order matters: each step unblocks the next.
   6 of the M5's 10 cores are efficiency cores, not memory. Single-run speed is now bound
   by the number of A* pops; next levers are parallel PathFinder within a run (threads
   over conflict-free batches) or fewer pops (tighter heuristic), not micro-tuning.
+- 2026-12-14 — Parallel PathFinder (ADR-0006). First tried exact speculation in the
+  classic order (route the next W nets at once, keep a result only if its A* touched no
+  cell changed by the nets committed before it — exact, a mutation test proves the check
+  matters): correct but 33–85 % rejected and slower than one thread, because a search
+  touches ~10 % of the grid. Kept instead: Jacobi batches on worker threads (each with
+  its own grid/congestion copy, synced by replaying committed footprints), exactly equal
+  to the one-thread batch loop, plus grouped via clean-up (8 candidates against one
+  state, accepted in order with the usual checks; thread-count independent). Defaults
+  now batch 16 + overlap: same mean quality over 8 seeds as one net at a time (z80 199.6
+  vs 196.8 vias, m68k 193.4 vs 194.6). `auto` backend = CPU (GPU: z80 34 s, m68k 203 s,
+  identical output). z80 default **2.2 s**, m68k **9.3 s** (was 3.9 / 19.6), DRC 0/0;
+  `-a 10`: z80 **181 vias, 9 203 mm, score 0.966** (14.9 s), m68k **162 vias** (84 s).
+  Seed 0 happens to be a weaker draw now (z80 213 vias) — single-run via counts are
+  noise; use `-a` for quality.

@@ -337,7 +337,27 @@ impl WavefrontSolver for CpuSolver {
         Ok(self.solve_sync(grid, req))
     }
 
+    fn fork(&self) -> Option<Box<dyn crate::parallel::SyncSolver>> {
+        Some(Box::new(CpuSolver::default()))
+    }
+
     fn recycle(&mut self, field: DistanceField) {
+        self.recycle_field(field);
+    }
+}
+
+impl crate::parallel::SyncSolver for CpuSolver {
+    fn solve_sync(&mut self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
+        CpuSolver::solve_sync(self, grid, req)
+    }
+
+    fn recycle(&mut self, field: DistanceField) {
+        self.recycle_field(field);
+    }
+}
+
+impl CpuSolver {
+    fn recycle_field(&mut self, field: DistanceField) {
         let Some(touched) = field.touched else { return };
         let mut dist = field.dist;
         for c in touched {

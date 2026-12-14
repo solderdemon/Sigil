@@ -18,7 +18,7 @@ struct RouteResponse {
     millis: u128,
 }
 
-/// Route a board (Sigil JSON). `backend`: "auto" | "cpu" | "gpu".
+/// Route a board (Sigil JSON). `backend`: "auto" (= CPU) | "cpu" | "gpu".
 #[tauri::command]
 async fn route_board(board_json: String, backend: String) -> Result<RouteResponse, String> {
     tauri::async_runtime::spawn_blocking(move || route_blocking(&board_json, &backend))
@@ -32,7 +32,8 @@ fn route_blocking(board_json: &str, backend: &str) -> Result<RouteResponse, Stri
     let t = std::time::Instant::now();
 
     let (res, used): (RouteResult, &str) = pollster::block_on(async {
-        if backend != "cpu" {
+        // "auto" = CPU: faster than the GPU path today (ROADMAP log, 2026-12-14).
+        if backend == "gpu" {
             match sigil_gpu::GpuSolver::new().await {
                 Ok(gpu) => {
                     return Router::new(gpu, options.clone())
@@ -44,7 +45,9 @@ fn route_blocking(board_json: &str, backend: &str) -> Result<RouteResponse, Stri
                 Err(e) => tracing::warn!("GPU unavailable ({e}), using CPU"),
             }
         }
+        let cores = std::thread::available_parallelism().map_or(1, |p| p.get());
         Router::new(CpuSolver::default(), options)
+            .with_executor(std::sync::Arc::new(Threads(cores)))
             .route(&board)
             .await
             .map(|r| (r, "cpu"))
@@ -104,4 +107,21 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sigil");
+}
+
+/// Scoped threads for the router's parallel PathFinder batches (ADR-0006).
+struct Threads(usize);
+
+impl sigil_router::parallel::Executor for Threads {
+    fn threads(&self) -> usize {
+        self.0
+    }
+
+    fn run<'a>(&self, tasks: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+        std::thread::scope(|s| {
+            for t in tasks {
+                s.spawn(t);
+            }
+        });
+    }
 }

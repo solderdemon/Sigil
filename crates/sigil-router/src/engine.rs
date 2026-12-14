@@ -35,6 +35,10 @@
 //! whole tree and connects the nearest unconnected pad.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use sigil_core::{Board, LayerId, NetId, Nm, Point, Track, Via};
 use tracing::{debug, info};
@@ -42,6 +46,7 @@ use tracing::{debug, info};
 use crate::{
     CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
     grid::{BLOCKED, NO_OWNER},
+    parallel::{Executor, Fork, SyncSolver, block_ready},
     solver::{INF, NO_DIR, dir_slot, dir_states, neighbours, step_cost, step_dir, turn_cost},
 };
 
@@ -51,6 +56,8 @@ const SCALE: f32 = 10.0;
 const MAX_CELL_COST: f32 = 1_000_000.0;
 /// Margin (cells) around a net's terminals when grouping nets into batches.
 pub const BATCH_MARGIN: u32 = 10;
+/// Via clean-up with batches: nets whose candidates are searched against one state.
+const CLEANUP_GROUP: usize = 8;
 /// Pad keep-out shared by pads of several nets (or a net-less pad): banned for everyone.
 const MULTI: u32 = u32::MAX - 1;
 
@@ -145,8 +152,11 @@ impl Default for RouteOptions {
             wrong_way_cost: 0.5,
             cleanup_passes: 4,
             cleanup_via_cost: 200,
-            batch: 1,
-            batch_overlap: false,
+            // Jacobi batches of 16 with conflict pairs apart: on z80/m68k the same mean
+            // quality as one net at a time (2026-12-14, 8 seeds), and their nets can be
+            // routed in parallel (ADR-0006).
+            batch: 16,
+            batch_overlap: true,
             window_margin: None,
             connection_window: false,
             window_max_margin: None,
@@ -185,6 +195,8 @@ pub struct RouteResult {
     pub iterations: u32,
     /// Nets in conflict after the last iteration (subset of `failed`).
     pub conflicts: usize,
+    /// Nets routed on parallel workers (ADR-0006).
+    pub parallel_nets: u32,
     /// Counters of the sweep prototype, when it was the solver.
     pub sweep: Option<crate::SweepStats>,
 }
@@ -213,6 +225,7 @@ struct NetState {
 }
 
 /// Congestion state + the effective costs written into `grid.cost` / `grid.via_penalty`.
+#[derive(Clone)]
 struct Congestion {
     base: Vec<u32>,
     history: Vec<f32>,
@@ -228,6 +241,7 @@ struct Congestion {
 
 /// Per-cell pad keep-outs for vias and wide tracks: the net whose pad it is (only that
 /// net may use the cell), [`MULTI`], or `NO_OWNER`.
+#[derive(Clone)]
 struct PadBans {
     via: Vec<u32>,
     /// Empty when no net is wider than the default track.
@@ -343,12 +357,16 @@ impl Congestion {
     }
 
     fn add(&mut self, grid: &mut RoutingGrid, net: &NetState, delta: i32) {
-        for &c in &net.fp {
+        self.add_cells(grid, &net.fp, &net.vfp, delta);
+    }
+
+    fn add_cells(&mut self, grid: &mut RoutingGrid, fp: &[CellIdx], vfp: &[CellIdx], delta: i32) {
+        for &c in fp {
             let c = c as usize;
             self.occ[c] = (self.occ[c] as i32 + delta).max(0) as u16;
             self.update(grid, c);
         }
-        for &c in &net.vfp {
+        for &c in vfp {
             let c = c as usize;
             self.vocc[c] = (self.vocc[c] as i32 + delta).max(0) as u16;
             self.update(grid, c);
@@ -359,11 +377,24 @@ impl Congestion {
 pub struct Router<S: WavefrontSolver> {
     pub solver: S,
     pub options: RouteOptions,
+    /// Runs the nets of a PathFinder batch at once (same output as without; ADR-0006).
+    /// Used with `batch > 1` and a solver that can [`WavefrontSolver::fork`].
+    pub executor: Option<Arc<dyn Executor>>,
 }
 
 impl<S: WavefrontSolver> Router<S> {
     pub fn new(solver: S, options: RouteOptions) -> Self {
-        Self { solver, options }
+        Self {
+            solver,
+            options,
+            executor: None,
+        }
+    }
+
+    /// Route the nets of each batch in parallel on `executor` (ADR-0006).
+    pub fn with_executor(mut self, executor: Arc<dyn Executor>) -> Self {
+        self.executor = Some(executor);
+        self
     }
 
     pub async fn route(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
@@ -455,6 +486,24 @@ impl<S: WavefrontSolver> Router<S> {
             grid_cells: grid.len() as u64,
             ..Default::default()
         };
+        // Speculative workers (ADR-0006): own copies of grid costs and congestion.
+        let threads = self.executor.as_ref().map_or(1, |e| e.threads());
+        let mut workers: Vec<Worker> = Vec::new();
+        if threads > 1 && self.options.batch > 1 && !self.solver.batched() {
+            for _ in 0..threads {
+                let Some(solver) = self.solver.fork() else {
+                    workers.clear();
+                    break;
+                };
+                workers.push(Worker {
+                    grid: grid.clone(),
+                    cong: cong.clone(),
+                    solver,
+                    applied: 0,
+                    done: Vec::new(),
+                });
+            }
+        }
         let mut conflicted: Vec<bool> = vec![true; nets.len()];
         // Pairs `(a, b)`, `a < b`, that conflicted with each other in the last iteration.
         let mut pairs: HashSet<(usize, usize)> = HashSet::new();
@@ -471,9 +520,33 @@ impl<S: WavefrontSolver> Router<S> {
             // previous routes but none of their new ones; the batch's new copper replaces
             // the old at the end. With `batch == 1` this is classic PathFinder.
             let apart = self.options.batch_overlap.then_some(&pairs);
+            // Workers start the iteration at the main state (history and present changed).
+            let mut log: Vec<[Vec<CellIdx>; 4]> = Vec::new();
+            sync_workers(&mut workers, &grid, &cong);
             for chunk in batches(&grid, &nets, &todo, self.options.batch, apart) {
                 let chunk = &chunk[..];
                 out.batches += 1;
+                if chunk.len() > 1 && !workers.is_empty() {
+                    self.route_batch_parallel(
+                        &mut grid,
+                        board,
+                        &mut nets,
+                        &mut cong,
+                        chunk,
+                        &mut workers,
+                        &mut log,
+                        &mut out,
+                    )?;
+                    continue;
+                }
+                let before: Vec<[Vec<CellIdx>; 2]> = if workers.is_empty() {
+                    Vec::new()
+                } else {
+                    chunk
+                        .iter()
+                        .map(|&k| [nets[k].fp.clone(), nets[k].vfp.clone()])
+                        .collect()
+                };
                 // A batching solver (GPU) gets every net's next search at once; the old
                 // copper stays in place meanwhile (see `route_lockstep`).
                 let lockstep = self.solver.batched();
@@ -511,15 +584,10 @@ impl<S: WavefrontSolver> Router<S> {
                     if lockstep || chunk.len() > 1 {
                         cong.add(&mut grid, &nets[k], -1);
                     }
-                    let net = &mut nets[k];
-                    (net.fp, net.vfp, net.vias, net.paths, net.routed) =
-                        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
-                    if let Some(paths) = paths {
-                        let (fp, vfp, vias) = footprints(&grid, board, net.id, &paths);
-                        (net.fp, net.vfp, net.vias, net.paths, net.routed) =
-                            (fp, vfp, vias, paths, true);
-                        cong.add(&mut grid, &nets[k], 1);
-                    }
+                    install(&mut grid, board, &mut cong, &mut nets[k], paths);
+                }
+                for ([ofp, ovfp], &k) in before.into_iter().zip(chunk) {
+                    log.push([ofp, ovfp, nets[k].fp.clone(), nets[k].vfp.clone()]);
                 }
             }
 
@@ -597,8 +665,15 @@ impl<S: WavefrontSolver> Router<S> {
         }
 
         if conflicted.iter().all(|&c| !c) && nets.iter().all(|n| n.routed) {
-            self.cleanup_vias(&mut grid, board, &mut nets, &mut cong, &mut out)
-                .await?;
+            self.cleanup_vias(
+                &mut grid,
+                board,
+                &mut nets,
+                &mut cong,
+                &mut workers,
+                &mut out,
+            )
+            .await?;
         }
 
         for (k, net) in nets.iter().enumerate() {
@@ -640,15 +715,111 @@ impl<S: WavefrontSolver> Router<S> {
         Ok(out)
     }
 
+    /// Route one Jacobi batch (`chunk`, every net against the same snapshot minus its own
+    /// copper) on `workers` in parallel and commit it in order (ADR-0006). Leaves `grid`,
+    /// `cong` and `nets` exactly as the sequential batch loop does.
+    #[allow(clippy::too_many_arguments)]
+    fn route_batch_parallel(
+        &self,
+        grid: &mut RoutingGrid,
+        board: &Board,
+        nets: &mut [NetState],
+        cong: &mut Congestion,
+        chunk: &[usize],
+        workers: &mut [Worker],
+        log: &mut Vec<[Vec<CellIdx>; 4]>,
+        out: &mut RouteResult,
+    ) -> Result<(), RouteError> {
+        let search = Search {
+            via_cost: self.options.via_cost,
+            margin: None,
+            pathfinder: true,
+        };
+        let results = self.run_workers(board, nets, chunk, workers, log, search, true);
+        for (i, spec) in results.into_iter().enumerate() {
+            let k = chunk[i];
+            out.expansions += spec.out.expansions;
+            out.pf_searches += spec.out.pf_searches;
+            out.pf_window_cells += spec.out.pf_window_cells;
+            out.window_fallbacks += spec.out.window_fallbacks;
+            out.parallel_nets += 1;
+            let old = [
+                std::mem::take(&mut nets[k].fp),
+                std::mem::take(&mut nets[k].vfp),
+            ];
+            cong.add_cells(grid, &old[0], &old[1], -1);
+            install(grid, board, cong, &mut nets[k], spec.paths?);
+            let [ofp, ovfp] = old;
+            log.push([ofp, ovfp, nets[k].fp.clone(), nets[k].vfp.clone()]);
+        }
+        Ok(())
+    }
+
+    /// Search every net of `chunk` on `workers` (each against its copy, brought up to
+    /// `log`, minus the net's own copper); results in `chunk` order. With `own_margin`
+    /// a net uses its PathFinder window margin instead of `search.margin`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_workers(
+        &self,
+        board: &Board,
+        nets: &[NetState],
+        chunk: &[usize],
+        workers: &mut [Worker],
+        log: &[[Vec<CellIdx>; 4]],
+        search: Search,
+        own_margin: bool,
+    ) -> Vec<Spec> {
+        let exec = self
+            .executor
+            .clone()
+            .expect("workers exist only with an executor");
+        {
+            let next = AtomicUsize::new(0);
+            let (opts, next) = (&self.options, &next);
+            let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = workers
+                .iter_mut()
+                .take(chunk.len())
+                .map(|w| {
+                    Box::new(move || {
+                        w.replay(log);
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&k) = chunk.get(i) else { break };
+                            let net = &nets[k];
+                            let wide = board.track_width_of(net.id) > board.rules.track_width;
+                            let mut search = search;
+                            if own_margin {
+                                search.margin = net.margin;
+                            }
+                            let spec = w.route(opts, net, wide, search);
+                            w.done.push((i, spec));
+                        }
+                    }) as Box<dyn FnOnce() + Send + '_>
+                })
+                .collect();
+            exec.run(tasks);
+        }
+        let mut results: Vec<(usize, Spec)> =
+            workers.iter_mut().flat_map(|w| w.done.drain(..)).collect();
+        results.sort_unstable_by_key(|r| r.0);
+        results.into_iter().map(|(_, spec)| spec).collect()
+    }
+
     /// Via clean-up on a converged, conflict-free routing (see
     /// [`RouteOptions::cleanup_passes`]). Every other net's copper is effectively fixed:
     /// `present` is raised so that entering a foreign footprint costs the cell cap.
+    ///
+    /// With batches (`batch > 1`, ADR-0006) the candidates of [`CLEANUP_GROUP`] nets are
+    /// searched against the same state — on the workers in parallel, if any — and
+    /// accepted one by one with the same checks against the state as it is then, so the
+    /// result stays conflict-free and does not depend on the thread count.
     async fn cleanup_vias(
         &mut self,
         grid: &mut RoutingGrid,
         board: &Board,
         nets: &mut [NetState],
         cong: &mut Congestion,
+        workers: &mut [Worker],
         out: &mut RouteResult,
     ) -> Result<(), RouteError> {
         if self.options.cleanup_passes == 0 {
@@ -672,56 +843,101 @@ impl<S: WavefrontSolver> Router<S> {
         }
         cong.present = 1e6;
         cong.refresh_all(grid);
+        sync_workers(workers, grid, cong);
+        let mut log: Vec<[Vec<CellIdx>; 4]> = Vec::new();
         let via_cost = self.options.cleanup_via_cost;
+        let search = Search {
+            via_cost,
+            margin: None,
+            pathfinder: false,
+        };
         for pass in 0..self.options.cleanup_passes {
             let mut order: Vec<usize> = (0..nets.len())
                 .filter(|&k| self.options.cleanup_length || !nets[k].vias.is_empty())
                 .collect();
             order.sort_by_key(|&k| std::cmp::Reverse(nets[k].vias.len()));
             let (mut saved, mut improved) = (0, 0);
-            for k in order {
-                cong.add(grid, &nets[k], -1);
-                count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), -1);
-                count(&mut vias, &mut nets[k].vias.iter().copied(), -1);
-                let id = nets[k].id;
-                let wide = board.track_width_of(id) > board.rules.track_width;
-                cong.begin(grid, id, wide);
-                let found = self
-                    .route_net(
-                        grid,
-                        id,
-                        &nets[k].terminals,
-                        Search {
-                            via_cost,
-                            margin: None,
-                            pathfinder: false,
-                        },
-                        out,
-                    )
-                    .await;
-                cong.end(grid);
-                if let Some(paths) = found? {
-                    let (fp, vfp, new_vias) = footprints(grid, board, id, &paths);
-                    let (old_v, new_v) = (nets[k].vias.len(), new_vias.len());
-                    let better = new_v < old_v
-                        || (self.options.cleanup_length
-                            && new_v == old_v
-                            && path_length(grid, &paths) + 0.5 < path_length(grid, &nets[k].paths));
-                    let clean = better
-                        && paths.iter().flatten().all(|&c| cong.occ[c as usize] == 0)
-                        && new_vias.iter().all(|&c| cong.vocc[c as usize] == 0)
-                        && fp.iter().all(|&c| lines[c as usize] == 0)
-                        && vfp.iter().all(|&c| vias[c as usize] == 0);
-                    if clean {
-                        improved += 1;
-                        saved += (nets[k].vias.len() - new_vias.len()) / grid.nl as usize;
-                        let net = &mut nets[k];
-                        (net.fp, net.vfp, net.vias, net.paths) = (fp, vfp, new_vias, paths);
+            // With batches, candidates are searched in fixed groups against one state
+            // (in parallel when there are workers): the same result for any thread count.
+            let group = if self.options.batch > 1 {
+                CLEANUP_GROUP
+            } else {
+                1
+            };
+            for chunk in order.chunks(group) {
+                let mut pre: Vec<Option<Spec>> = if group == 1 {
+                    vec![None]
+                } else if !workers.is_empty() {
+                    self.run_workers(board, nets, chunk, workers, &log, search, false)
+                        .into_iter()
+                        .map(Some)
+                        .collect()
+                } else {
+                    let mut pre = Vec::with_capacity(chunk.len());
+                    for &k in chunk {
+                        let id = nets[k].id;
+                        let wide = board.track_width_of(id) > board.rules.track_width;
+                        cong.add(grid, &nets[k], -1);
+                        cong.begin(grid, id, wide);
+                        let mut o = RouteResult::default();
+                        let paths = self
+                            .route_net(grid, id, &nets[k].terminals, search, &mut o)
+                            .await;
+                        cong.end(grid);
+                        cong.add(grid, &nets[k], 1);
+                        pre.push(Some(Spec { paths, out: o }));
+                    }
+                    pre
+                };
+                for (&k, spec) in chunk.iter().zip(pre.iter_mut()) {
+                    let old = [nets[k].fp.clone(), nets[k].vfp.clone()];
+                    cong.add(grid, &nets[k], -1);
+                    count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), -1);
+                    count(&mut vias, &mut nets[k].vias.iter().copied(), -1);
+                    let id = nets[k].id;
+                    let found = match spec.take() {
+                        Some(spec) => {
+                            out.expansions += spec.out.expansions;
+                            spec.paths
+                        }
+                        None => {
+                            let wide = board.track_width_of(id) > board.rules.track_width;
+                            cong.begin(grid, id, wide);
+                            let found = self
+                                .route_net(grid, id, &nets[k].terminals, search, out)
+                                .await;
+                            cong.end(grid);
+                            found
+                        }
+                    };
+                    if let Some(paths) = found? {
+                        let (fp, vfp, new_vias) = footprints(grid, board, id, &paths);
+                        let (old_v, new_v) = (nets[k].vias.len(), new_vias.len());
+                        let better = new_v < old_v
+                            || (self.options.cleanup_length
+                                && new_v == old_v
+                                && path_length(grid, &paths) + 0.5
+                                    < path_length(grid, &nets[k].paths));
+                        let clean = better
+                            && paths.iter().flatten().all(|&c| cong.occ[c as usize] == 0)
+                            && new_vias.iter().all(|&c| cong.vocc[c as usize] == 0)
+                            && fp.iter().all(|&c| lines[c as usize] == 0)
+                            && vfp.iter().all(|&c| vias[c as usize] == 0);
+                        if clean {
+                            improved += 1;
+                            saved += (nets[k].vias.len() - new_vias.len()) / grid.nl as usize;
+                            let net = &mut nets[k];
+                            (net.fp, net.vfp, net.vias, net.paths) = (fp, vfp, new_vias, paths);
+                        }
+                    }
+                    cong.add(grid, &nets[k], 1);
+                    count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), 1);
+                    count(&mut vias, &mut nets[k].vias.iter().copied(), 1);
+                    if !workers.is_empty() && (old[0] != nets[k].fp || old[1] != nets[k].vfp) {
+                        let [ofp, ovfp] = old;
+                        log.push([ofp, ovfp, nets[k].fp.clone(), nets[k].vfp.clone()]);
                     }
                 }
-                cong.add(grid, &nets[k], 1);
-                count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), 1);
-                count(&mut vias, &mut nets[k].vias.iter().copied(), 1);
             }
             info!(
                 pass,
@@ -1099,6 +1315,85 @@ impl<S: WavefrontSolver> Router<S> {
     }
 }
 
+/// Replace `net`'s copper with `paths` (`None` = unrouted) and count the new footprints.
+/// The old ones must already be removed from `cong`.
+fn install(
+    grid: &mut RoutingGrid,
+    board: &Board,
+    cong: &mut Congestion,
+    net: &mut NetState,
+    paths: Option<Vec<Vec<CellIdx>>>,
+) {
+    (net.fp, net.vfp, net.vias, net.paths, net.routed) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
+    if let Some(paths) = paths {
+        let (fp, vfp, vias) = footprints(grid, board, net.id, &paths);
+        (net.fp, net.vfp, net.vias, net.paths, net.routed) = (fp, vfp, vias, paths, true);
+        cong.add(grid, net, 1);
+    }
+}
+
+/// A parallel PathFinder worker (ADR-0006): its own copy of the grid costs and the
+/// congestion state, brought up to date by replaying the iteration's committed changes.
+struct Worker {
+    grid: RoutingGrid,
+    cong: Congestion,
+    solver: Box<dyn SyncSolver>,
+    /// Entries of the iteration's commit log already replayed.
+    applied: usize,
+    /// Results of the current batch: (position in the batch, result).
+    done: Vec<(usize, Spec)>,
+}
+
+/// Copy the main state into every worker and reset their commit-log position.
+fn sync_workers(workers: &mut [Worker], grid: &RoutingGrid, cong: &Congestion) {
+    for w in workers {
+        w.grid.cost.clone_from(&grid.cost);
+        w.grid.via_penalty.clone_from(&grid.via_penalty);
+        w.cong.history.clone_from(&cong.history);
+        w.cong.occ.clone_from(&cong.occ);
+        w.cong.vocc.clone_from(&cong.vocc);
+        w.cong.present = cong.present;
+        w.applied = 0;
+    }
+}
+
+/// Result of one net's search on a worker, and its counters.
+struct Spec {
+    paths: Result<Option<Vec<Vec<CellIdx>>>, RouteError>,
+    out: RouteResult,
+}
+
+impl Worker {
+    /// Bring the copy up to the main state: apply commits it has not seen.
+    fn replay(&mut self, log: &[[Vec<CellIdx>; 4]]) {
+        for [ofp, ovfp, nfp, nvfp] in &log[self.applied..] {
+            self.cong.add_cells(&mut self.grid, ofp, ovfp, -1);
+            self.cong.add_cells(&mut self.grid, nfp, nvfp, 1);
+        }
+        self.applied = log.len();
+    }
+
+    /// Route `net` against the copy minus its own copper; the copy is restored after.
+    fn route(&mut self, opts: &RouteOptions, net: &NetState, wide: bool, search: Search) -> Spec {
+        self.cong.add(&mut self.grid, net, -1);
+        self.cong.begin(&mut self.grid, net.id, wide);
+        let mut router = Router {
+            solver: Fork {
+                inner: &mut *self.solver,
+            },
+            options: opts.clone(),
+            executor: None,
+        };
+        let mut out = RouteResult::default();
+        let paths =
+            block_ready(router.route_net(&self.grid, net.id, &net.terminals, search, &mut out));
+        self.cong.end(&mut self.grid);
+        self.cong.add(&mut self.grid, net, 1);
+        Spec { paths, out }
+    }
+}
+
 fn max_track_width(board: &Board) -> Nm {
     board
         .nets
@@ -1111,6 +1406,7 @@ fn max_track_width(board: &Board) -> Nm {
 type Win = crate::solver::CellBox;
 
 /// How [`Router::route_net`] searches.
+#[derive(Clone, Copy)]
 struct Search {
     /// Layer-change cost in free cells.
     via_cost: u32,
@@ -1628,6 +1924,99 @@ mod tests {
             assert_eq!(got.vias, want.vias, "{what}");
             assert_eq!(got.failed, want.failed, "{what}");
             assert_eq!(got.iterations, want.iterations, "{what}");
+        }
+    }
+
+    /// Scoped threads, as the CLI runs them.
+    struct Threads(usize);
+
+    impl Executor for Threads {
+        fn threads(&self) -> usize {
+            self.0
+        }
+
+        fn run<'a>(&self, tasks: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+            std::thread::scope(|s| {
+                for t in tasks {
+                    s.spawn(t);
+                }
+            });
+        }
+    }
+
+    /// Parallel batches (ADR-0006) give exactly the one-thread batch routing, for any
+    /// number of workers and every search mode the CPU solver has, via clean-up
+    /// included (grouped, so independent of the thread count), and stay DRC-clean.
+    #[test]
+    fn parallel_batches_match_sequential_batches() {
+        let mut b = board(2);
+        let mut seed = 0x5eed_1234_u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        b.nets = (1..=14)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        for n in 1..=14 {
+            for _ in 0..2 + rnd(3) {
+                let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+                if b.pads
+                    .iter()
+                    .all(|p| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6))
+                {
+                    b.pads.push(pad(x, y, n, rnd(2) as u8));
+                }
+            }
+        }
+        for (batch, overlap, margin, connections, diagonal, bend_cost) in [
+            (8, true, None, false, false, 0.0),
+            (4, false, None, false, false, 0.0),
+            (8, true, Some(6), false, false, 0.0),
+            (8, true, None, true, false, 0.0),
+            (8, true, None, false, true, 0.0),
+            (8, true, None, false, false, 1.0),
+        ] {
+            let options = RouteOptions {
+                batch,
+                batch_overlap: overlap,
+                window_margin: margin,
+                connections,
+                diagonal,
+                diagonal_cost: 1.0,
+                bend_cost,
+                ..Default::default()
+            };
+            let want =
+                pollster::block_on(Router::new(CpuSolver::default(), options.clone()).route(&b))
+                    .unwrap();
+            assert!(!want.routed.is_empty());
+            assert_drc_clean(&b, &want);
+            let executors: [Arc<dyn Executor>; 3] = [
+                Arc::new(crate::parallel::Sequential(2)),
+                Arc::new(crate::parallel::Sequential(5)),
+                Arc::new(Threads(4)),
+            ];
+            for exec in executors {
+                let n = exec.threads();
+                let got = pollster::block_on(
+                    Router::new(CpuSolver::default(), options.clone())
+                        .with_executor(exec)
+                        .route(&b),
+                )
+                .unwrap();
+                let what = format!(
+                    "{n} workers, batch {batch}, overlap {overlap}, margin {margin:?}, \
+                     connections {connections}, diagonal {diagonal}, bend {bend_cost}"
+                );
+                assert!(got.parallel_nets > 0, "{what}");
+                assert_eq!(got.tracks, want.tracks, "{what}");
+                assert_eq!(got.vias, want.vias, "{what}");
+                assert_eq!(got.failed, want.failed, "{what}");
+                assert_eq!(got.iterations, want.iterations, "{what}");
+            }
         }
     }
 

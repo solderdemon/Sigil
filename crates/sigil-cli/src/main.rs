@@ -99,9 +99,10 @@ struct RouteArgs {
     /// Nets routed per congestion snapshot (1 = sequential PathFinder; ADR-0002).
     #[arg(long, default_value_t = RouteOptions::default().batch)]
     batch: u32,
-    /// Batches may overlap; only nets that conflicted with each other stay apart.
+    /// Batches only of nets with disjoint boxes, instead of keeping apart only nets that
+    /// conflicted with each other.
     #[arg(long)]
-    batch_overlap: bool,
+    no_batch_overlap: bool,
     /// Search window: margin in cells around a net's tree and terminals, grown by the
     /// same amount while the net stays in conflict (default: whole grid; ADR-0002).
     #[arg(long)]
@@ -151,6 +152,11 @@ struct RouteArgs {
     /// Attempts run in parallel on the CPU (default: all cores).
     #[arg(short, long)]
     jobs: Option<usize>,
+    /// Threads of one CPU route: with `--batch > 1` the nets of a batch are routed in
+    /// parallel, with exactly the result of one thread (ADR-0006). Default: all cores
+    /// for a single attempt, 1 per attempt with `--attempts`.
+    #[arg(short, long)]
+    threads: Option<usize>,
 }
 
 impl RouteArgs {
@@ -163,7 +169,7 @@ impl RouteArgs {
             cleanup_passes: self.cleanup_passes,
             cleanup_via_cost: self.cleanup_via_cost,
             batch: self.batch,
-            batch_overlap: self.batch_overlap,
+            batch_overlap: !self.no_batch_overlap,
             window_margin: self.window_margin,
             connection_window: self.connection_window,
             window_max_margin: self.window_max_margin,
@@ -183,7 +189,7 @@ impl RouteArgs {
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Backend {
-    /// GPU if available, else CPU.
+    /// The fastest backend: the CPU today (multi-threaded A*; the GPU path is slower).
     Auto,
     Cpu,
     Gpu,
@@ -352,6 +358,7 @@ fn main() -> Result<()> {
                     "expansions": res.expansions,
                     "batches": res.batches,
                     "window_fallbacks": res.window_fallbacks,
+                    "parallel_nets": res.parallel_nets,
                     // Mean PathFinder search window as a share of the grid (ADR-0002).
                     "pf_window_share": res.pf_window_cells as f64
                         / (res.pf_searches.max(1) as f64 * res.grid_cells.max(1) as f64),
@@ -470,7 +477,29 @@ fn metrics(board: &Board, r: &DrcReport) -> Value {
     })
 }
 
-async fn route(board: &Board, backend: Backend, options: RouteOptions) -> Result<RouteResult> {
+/// Scoped threads for the router's speculative PathFinder.
+struct Threads(usize);
+
+impl sigil_router::parallel::Executor for Threads {
+    fn threads(&self) -> usize {
+        self.0
+    }
+
+    fn run<'a>(&self, tasks: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+        std::thread::scope(|s| {
+            for t in tasks {
+                s.spawn(t);
+            }
+        });
+    }
+}
+
+async fn route(
+    board: &Board,
+    backend: Backend,
+    options: RouteOptions,
+    threads: usize,
+) -> Result<RouteResult> {
     if matches!(backend, Backend::Sweep) {
         let solver = SweepSolver {
             batched: true,
@@ -479,20 +508,16 @@ async fn route(board: &Board, backend: Backend, options: RouteOptions) -> Result
         return Ok(Router::new(solver, options).route(board).await?);
     }
     #[cfg(feature = "gpu")]
-    if !matches!(backend, Backend::Cpu) {
-        match sigil_gpu::GpuSolver::new().await {
-            Ok(gpu) => return Ok(Router::new(gpu, options).route(board).await?),
-            Err(e) if matches!(backend, Backend::Auto) => {
-                tracing::warn!("GPU unavailable ({e}), falling back to CPU")
-            }
-            Err(e) => return Err(e.into()),
-        }
+    if matches!(backend, Backend::Gpu) {
+        let gpu = sigil_gpu::GpuSolver::new().await?;
+        return Ok(Router::new(gpu, options).route(board).await?);
     }
     #[cfg(not(feature = "gpu"))]
     if matches!(backend, Backend::Gpu) {
         bail!("built without the `gpu` feature");
     }
     Ok(Router::new(CpuSolver::default(), options)
+        .with_executor(std::sync::Arc::new(Threads(threads)))
         .route(board)
         .await?)
 }
@@ -519,7 +544,9 @@ fn route_best(board: Board, args: &RouteArgs) -> Result<Routed> {
     };
     let n = args.attempts.max(1);
     let backend = match args.backend {
-        Backend::Auto if n > 1 => Backend::Cpu,
+        // The CPU is faster today: z80 2.2 s vs 34 s on the GPU, m68k 9.6 s vs 203 s
+        // (2026-12-14). The GPU path stays for development (`-b gpu`).
+        Backend::Auto => Backend::Cpu,
         b => b,
     };
     let cpu = matches!(backend, Backend::Cpu);
@@ -531,9 +558,11 @@ fn route_best(board: Board, args: &RouteArgs) -> Result<Routed> {
     } else {
         1
     };
+    let cores = std::thread::available_parallelism().map_or(1, |p| p.get());
+    let threads = args.threads.unwrap_or(if n > 1 { 1 } else { cores }).max(1);
     let attempt = |i: usize| -> Result<Routed> {
         let t = Instant::now();
-        let res = pollster::block_on(route(&board, backend, variants[i].clone()))?;
+        let res = pollster::block_on(route(&board, backend, variants[i].clone(), threads))?;
         let route_s = t.elapsed().as_secs_f64();
         let mut b = board.clone();
         res.apply(&mut b);

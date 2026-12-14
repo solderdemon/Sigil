@@ -120,6 +120,12 @@ pub trait WavefrontSolver {
         drop(field);
     }
 
+    /// An independent blocking copy of this solver for another thread (exact parallel
+    /// PathFinder, [`crate::parallel`]); `None` = this solver cannot be forked.
+    fn fork(&self) -> Option<Box<dyn crate::parallel::SyncSolver>> {
+        None
+    }
+
     /// Whether the router should hand this solver whole batches of searches
     /// ([`Self::solve_batch`]) instead of one [`Self::solve`] at a time (ADR-0002).
     fn batched(&self) -> bool {
