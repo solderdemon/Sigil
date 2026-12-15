@@ -18,7 +18,18 @@
 //! Distances are computed in `f64` from integer nanometres (exact enough at board scale:
 //! < 1 nm error over 1 m).
 //!
-//! TODO(phase 1): board-edge clearance, hole-to-hole spacing, typed (smd_smd) clearances.
+//! Manufacturing and quality checks ([`Issue`]), on routed copper only (pads are placement):
+//!
+//! * errors (they make [`DrcReport::is_clean`] false): copper too close to the board edge,
+//!   via drills too close together, via rings too thin, track ends that touch nothing of
+//!   their net (antenna stubs), and *weak connections* — same-net copper that only grazes
+//!   (the centre line of the thinner item does not reach the other's copper) where that
+//!   graze is the only link between two parts of a net;
+//! * warnings: vias that join fewer than two layers, tracks of a net meeting at an acute
+//!   angle (acid traps) outside pads.
+//!
+//! TODO(phase 1): hole-to-hole for pad drills (DSN carries no pad drills), typed (smd_smd)
+//! clearances, acute angles at T-junctions in the middle of a track.
 
 use crate::{
     board::{Board, LayerId, NetId, PadShape, Track, Via},
@@ -58,6 +69,48 @@ pub struct Violation {
     pub required: Nm,
 }
 
+/// A manufacturing or quality problem that is not a copper-to-copper clearance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+pub enum IssueKind {
+    /// Track or via copper closer than `edge_clearance` to the board edge, or outside it.
+    EdgeClearance,
+    /// Two via drills closer than `hole_to_hole` (wall to wall), any nets.
+    HoleSpacing,
+    /// Via ring `(diameter - drill) / 2` below `min_annular_ring`.
+    AnnularRing,
+    /// A track end that touches nothing of its net: an antenna stub.
+    DanglingTrack,
+    /// The only link between two parts of a net is a graze, not a real overlap.
+    WeakConnection,
+    /// A via that joins copper on fewer than two layers (warning).
+    UselessVia,
+    /// Two tracks of a net meeting at less than 90° outside a pad (warning).
+    AcuteAngle,
+}
+
+impl IssueKind {
+    /// Errors make a board unclean; warnings are reported only.
+    pub fn is_error(self) -> bool {
+        !matches!(self, IssueKind::UselessVia | IssueKind::AcuteAngle)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Issue {
+    pub kind: IssueKind,
+    /// Layer, where the issue is on one.
+    pub layer: Option<LayerId>,
+    pub net: Option<NetId>,
+    pub at: Point,
+    /// The measured value (gap, ring, angle in milli-degrees for acute angles; 0 if none).
+    pub measured: Nm,
+    /// The limit it fails (0 if none).
+    pub required: Nm,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DrcReport {
@@ -66,11 +119,25 @@ pub struct DrcReport {
     pub unconnected: usize,
     /// Nets with at least one missing connection.
     pub incomplete_nets: Vec<NetId>,
+    /// Manufacturing / quality issues (errors and warnings, see [`IssueKind::is_error`]).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub issues: Vec<Issue>,
 }
 
 impl DrcReport {
+    /// No clearance violations, nothing unconnected and no error-level issues.
     pub fn is_clean(&self) -> bool {
-        self.violations.is_empty() && self.unconnected == 0
+        self.violations.is_empty() && self.unconnected == 0 && self.errors() == 0
+    }
+
+    /// Error-level issues.
+    pub fn errors(&self) -> usize {
+        self.issues.iter().filter(|i| i.kind.is_error()).count()
+    }
+
+    /// Warning-level issues.
+    pub fn warnings(&self) -> usize {
+        self.issues.len() - self.errors()
     }
 
     /// Violations whose gap is `<= 0` (copper of two nets overlaps).
@@ -96,6 +163,33 @@ struct Item {
     bbox: Rect,
 }
 
+impl Item {
+    /// Half-width of a track or via; pads count as infinitely wide (a track joins a pad
+    /// when its centre line reaches the pad copper).
+    fn radius(&self) -> f64 {
+        match (self.kind, self.shape) {
+            (ItemKind::Pad, _) => f64::INFINITY,
+            (_, Shape::Capsule { r, .. }) | (_, Shape::Rect { r, .. }) => r,
+        }
+    }
+
+    /// For a track: bit 0 if its start, bit 1 if its end lies in `other`'s copper.
+    fn ends_covered_by(&self, other: &Item) -> u64 {
+        let Shape::Capsule { a, b, .. } = self.shape else {
+            return 0;
+        };
+        let point = |p: Point| Shape::Capsule { a: p, b: p, r: 0.0 };
+        let mut bits = 0;
+        if distance(point(a), other.shape) <= TOUCH_TOL {
+            bits |= 1;
+        }
+        if distance(point(b), other.shape) <= TOUCH_TOL {
+            bits |= 2;
+        }
+        bits
+    }
+}
+
 /// Run the DRC on everything currently on `board` (pads, tracks, vias).
 pub fn check(board: &Board) -> DrcReport {
     let items = collect(board);
@@ -115,6 +209,12 @@ pub fn check(board: &Board) -> DrcReport {
     let boxes: Vec<Rect> = items.iter().map(|i| i.bbox.inflate(half)).collect();
 
     let mut dsu = Dsu::new(items.len());
+    // Joined by real overlaps only (see `IssueKind::WeakConnection`).
+    let mut strong = Dsu::new(items.len());
+    let mut grazes: Vec<(usize, usize)> = Vec::new();
+    // Per item: track ends covered by other copper of the net (bit 0 start, bit 1 end);
+    // for vias, the layers on which tracks or pads touch them.
+    let mut covered = vec![0u64; items.len()];
     let mut violations = Vec::new();
     for_each_candidate_pair(&boxes, |i, j| {
         let (a, b) = (&items[i], &items[j]);
@@ -123,8 +223,21 @@ pub fn check(board: &Board) -> DrcReport {
             return;
         }
         if a.net.is_some() && a.net == b.net {
-            if distance(a.shape, b.shape) <= TOUCH_TOL {
+            let d = distance(a.shape, b.shape);
+            if d <= TOUCH_TOL {
                 dsu.union(i, j);
+                if d <= TOUCH_TOL - a.radius().min(b.radius()) {
+                    strong.union(i, j);
+                } else {
+                    grazes.push((i, j));
+                }
+                for (x, y, ix) in [(a, b, i), (b, a, j)] {
+                    match x.kind {
+                        ItemKind::Track => covered[ix] |= x.ends_covered_by(y),
+                        ItemKind::Via if y.kind != ItemKind::Via => covered[ix] |= shared,
+                        _ => {}
+                    }
+                }
             }
             return;
         }
@@ -171,11 +284,214 @@ pub fn check(board: &Board) -> DrcReport {
         }
     }
 
+    let mut issues = Vec::new();
+    // Weak connections: grazes between parts that real overlaps do not join.
+    let mut bridged = std::collections::HashSet::new();
+    for (i, j) in grazes {
+        let (ri, rj) = (strong.find(i), strong.find(j));
+        if ri != rj && bridged.insert((ri.min(rj), ri.max(rj))) {
+            let (a, b) = (&items[i], &items[j]);
+            issues.push(Issue {
+                kind: IssueKind::WeakConnection,
+                layer: Some(LayerId((a.layers & b.layers).trailing_zeros() as u8)),
+                net: a.net,
+                at: Point::new(
+                    (a.bbox.min.x.max(b.bbox.min.x) + a.bbox.max.x.min(b.bbox.max.x)) / 2,
+                    (a.bbox.min.y.max(b.bbox.min.y) + a.bbox.max.y.min(b.bbox.max.y)) / 2,
+                ),
+                measured: 0,
+                required: 0,
+            });
+        }
+    }
+    for (ix, it) in items.iter().enumerate() {
+        match (it.kind, it.shape) {
+            (ItemKind::Track, Shape::Capsule { a, b, .. }) => {
+                let ends: &[(u64, Point)] = if a == b { &[(3, a)] } else { &[(1, a), (2, b)] };
+                for &(bit, p) in ends {
+                    if covered[ix] & bit != bit {
+                        issues.push(Issue {
+                            kind: IssueKind::DanglingTrack,
+                            layer: Some(LayerId(it.layers.trailing_zeros() as u8)),
+                            net: it.net,
+                            at: p,
+                            measured: 0,
+                            required: 0,
+                        });
+                    }
+                }
+            }
+            (ItemKind::Via, Shape::Capsule { a, .. }) if covered[ix].count_ones() < 2 => {
+                issues.push(Issue {
+                    kind: IssueKind::UselessVia,
+                    layer: None,
+                    net: it.net,
+                    at: a,
+                    measured: covered[ix].count_ones() as Nm,
+                    required: 2,
+                });
+            }
+            _ => {}
+        }
+    }
+    edge_issues(board, &mut issues);
+    via_issues(board, &mut issues);
+    acute_angle_issues(board, &mut issues);
+    issues.sort_by_key(|i| (i.kind, i.layer, i.at.x, i.at.y));
+
     violations.sort_by_key(|v| (v.layer, v.at.x, v.at.y));
     DrcReport {
         violations,
         unconnected,
         incomplete_nets,
+        issues,
+    }
+}
+
+/// Board edge as closed polygon edges (`boundary`, else the `outline` rectangle).
+fn board_edges(board: &Board) -> Vec<(Point, Point)> {
+    let poly: Vec<Point> = if board.boundary.len() >= 3 {
+        board.boundary.clone()
+    } else {
+        let o = board.outline;
+        vec![
+            o.min,
+            Point::new(o.max.x, o.min.y),
+            o.max,
+            Point::new(o.min.x, o.max.y),
+        ]
+    };
+    (0..poly.len())
+        .map(|i| (poly[i], poly[(i + 1) % poly.len()]))
+        .collect()
+}
+
+fn inside_board(board: &Board, p: Point) -> bool {
+    if board.boundary.len() >= 3 {
+        crate::geom::point_in_polygon(p, &board.boundary)
+    } else {
+        board.outline.contains(p)
+    }
+}
+
+/// Tracks and vias closer than `edge_clearance` to the board edge (or outside it).
+fn edge_issues(board: &Board, issues: &mut Vec<Issue>) {
+    let edges = board_edges(board);
+    let required = board.rules.edge_clearance;
+    let mut check = |a: Point, b: Point, r: f64, layer: Option<LayerId>, net: NetId| {
+        let (gap, at) = edges
+            .iter()
+            .map(|&(e0, e1)| {
+                let near = if point_seg(a, e0, e1) <= point_seg(b, e0, e1) {
+                    a
+                } else {
+                    b
+                };
+                (seg_seg(a, b, e0, e1) - r, near)
+            })
+            .fold((f64::INFINITY, a), |m, x| if x.0 < m.0 { x } else { m });
+        let outside = !inside_board(board, a) || !inside_board(board, b);
+        if outside || gap < required as f64 - GAP_TOL {
+            issues.push(Issue {
+                kind: IssueKind::EdgeClearance,
+                layer,
+                net: Some(net),
+                at,
+                measured: if outside { 0 } else { gap.floor() as Nm },
+                required,
+            });
+        }
+    };
+    for t in &board.tracks {
+        check(t.start, t.end, t.width as f64 / 2.0, Some(t.layer), t.net);
+    }
+    for v in &board.vias {
+        check(v.at, v.at, v.diameter as f64 / 2.0, None, v.net);
+    }
+}
+
+/// Via rings and drill-to-drill spacing.
+fn via_issues(board: &Board, issues: &mut Vec<Issue>) {
+    let rules = &board.rules;
+    for v in &board.vias {
+        let ring = (v.diameter - v.drill) / 2;
+        if ring < rules.min_annular_ring {
+            issues.push(Issue {
+                kind: IssueKind::AnnularRing,
+                layer: None,
+                net: Some(v.net),
+                at: v.at,
+                measured: ring,
+                required: rules.min_annular_ring,
+            });
+        }
+    }
+    let mut order: Vec<&Via> = board.vias.iter().collect();
+    order.sort_by_key(|v| v.at.x);
+    let max_drill = order.iter().map(|v| v.drill).max().unwrap_or(0);
+    for (k, a) in order.iter().enumerate() {
+        for b in &order[k + 1..] {
+            if b.at.x - a.at.x > max_drill + rules.hole_to_hole {
+                break;
+            }
+            let d = ((b.at.x - a.at.x) as f64).hypot((b.at.y - a.at.y) as f64);
+            let gap = d - (a.drill + b.drill) as f64 / 2.0;
+            if gap < rules.hole_to_hole as f64 - GAP_TOL {
+                issues.push(Issue {
+                    kind: IssueKind::HoleSpacing,
+                    layer: None,
+                    net: Some(a.net),
+                    at: Point::new((a.at.x + b.at.x) / 2, (a.at.y + b.at.y) / 2),
+                    measured: gap.floor() as Nm,
+                    required: rules.hole_to_hole,
+                });
+            }
+        }
+    }
+}
+
+/// Tracks of one net that end at the same point and leave it less than 90° apart,
+/// where the point is not inside a pad of the net (pad copper fills the wedge).
+fn acute_angle_issues(board: &Board, issues: &mut Vec<Issue>) {
+    use std::collections::HashMap;
+    let mut ends: HashMap<(LayerId, NetId, Point), Vec<Point>> = HashMap::new();
+    for t in board.tracks.iter().filter(|t| t.start != t.end) {
+        ends.entry((t.layer, t.net, t.start))
+            .or_default()
+            .push(t.end);
+        ends.entry((t.layer, t.net, t.end))
+            .or_default()
+            .push(t.start);
+    }
+    for ((layer, net, p), others) in ends {
+        let mut worst: Option<f64> = None;
+        for (k, &a) in others.iter().enumerate() {
+            for &b in &others[k + 1..] {
+                let u = ((a.x - p.x) as f64, (a.y - p.y) as f64);
+                let v = ((b.x - p.x) as f64, (b.y - p.y) as f64);
+                let angle = (u.0 * v.1 - u.1 * v.0).atan2(u.0 * v.0 + u.1 * v.1).abs();
+                // 89.9° and below: a hair of tolerance for rounded coordinates.
+                if angle < 89.9f64.to_radians() && worst.is_none_or(|w| angle < w) {
+                    worst = Some(angle);
+                }
+            }
+        }
+        let Some(angle) = worst else { continue };
+        let in_pad = board.pads.iter().any(|pad| {
+            pad.net == Some(net)
+                && pad.layers.contains(&layer)
+                && pad.shape.distance(pad.at, p) <= TOUCH_TOL
+        });
+        if !in_pad {
+            issues.push(Issue {
+                kind: IssueKind::AcuteAngle,
+                layer: Some(layer),
+                net: Some(net),
+                at: p,
+                measured: (angle.to_degrees() * 1000.0).round() as Nm,
+                required: 90_000,
+            });
+        }
     }
 }
 
@@ -380,20 +696,7 @@ impl<'a> ClearanceIndex<'a> {
             .chain([board.rules.clearance])
             .max()
             .unwrap_or(0);
-        let poly: Vec<Point> = if board.boundary.len() >= 3 {
-            board.boundary.clone()
-        } else {
-            let o = board.outline;
-            vec![
-                o.min,
-                Point::new(o.max.x, o.min.y),
-                o.max,
-                Point::new(o.min.x, o.max.y),
-            ]
-        };
-        let edges = (0..poly.len())
-            .map(|i| (poly[i], poly[(i + 1) % poly.len()]))
-            .collect();
+        let edges = board_edges(board);
         let mut index = Self {
             board,
             items: Vec::new(),
@@ -468,7 +771,7 @@ impl<'a> ClearanceIndex<'a> {
     }
 
     /// Would `t` keep its clearance from every item of another net on its layer, and
-    /// `clearance + width / 2` from the board edge (inside it)?
+    /// `edge_clearance` from the board edge (inside it)?
     pub fn track_fits(&self, t: &Track) -> bool {
         let item = track_item(t);
         let own = self.board.clearance_of(t.net);
@@ -483,11 +786,9 @@ impl<'a> ClearanceIndex<'a> {
         if !inside(t.start) || !inside(t.end) {
             return false;
         }
-        if self
-            .edges
-            .iter()
-            .any(|&(a, b)| seg_seg(t.start, t.end, a, b) - r < own as f64 - GAP_TOL)
-        {
+        if self.edges.iter().any(|&(a, b)| {
+            seg_seg(t.start, t.end, a, b) - r < self.board.rules.edge_clearance as f64 - GAP_TOL
+        }) {
             return false;
         }
         let reach = item.bbox.inflate(self.max_clear + 1);
@@ -743,6 +1044,133 @@ mod tests {
             h: mm(1.6),
         };
         assert_eq!(check(&b).violations.len(), 1, "square corner does not");
+    }
+
+    fn kinds(r: &DrcReport) -> Vec<IssueKind> {
+        r.issues.iter().map(|i| i.kind).collect()
+    }
+
+    fn via(x: f64, y: f64, net: u32) -> Via {
+        Via {
+            at: Point::new(mm(x), mm(y)),
+            diameter: mm(0.6),
+            drill: mm(0.3),
+            from: LayerId(0),
+            to: LayerId(1),
+            net: NetId(net),
+        }
+    }
+
+    #[test]
+    fn copper_near_the_board_edge() {
+        let mut b = board();
+        b.tracks = vec![track(1, 2.0, 2.0, 0), track(2, 6.0, 6.0, 0)];
+        // A net-B track 0.2 mm (copper) from the bottom edge y = 0: 0.1 + 0.2 = 0.3.
+        b.tracks.push(Track {
+            start: Point::new(mm(12.0), mm(0.3)),
+            end: Point::new(mm(15.0), mm(0.3)),
+            ..track(2, 0.0, 0.0, 0)
+        });
+        b.tracks.push(Track {
+            start: Point::new(mm(10.0), mm(6.0)),
+            end: Point::new(mm(12.0), mm(0.3)),
+            ..track(2, 0.0, 0.0, 0)
+        });
+        let r = check(&b);
+        let edge: Vec<_> = r
+            .issues
+            .iter()
+            .filter(|i| i.kind == IssueKind::EdgeClearance)
+            .collect();
+        assert_eq!(edge.len(), 2, "{r:#?}");
+        assert!((edge[0].measured - mm(0.2)).abs() <= 1);
+        assert!(!r.is_clean());
+        b.rules.edge_clearance = mm(0.2);
+        assert!(!kinds(&check(&b)).contains(&IssueKind::EdgeClearance));
+    }
+
+    #[test]
+    fn vias_drills_and_rings() {
+        let mut b = board();
+        b.tracks = vec![track(1, 2.0, 2.0, 0), track(2, 6.0, 6.0, 0)];
+        // Same net, 0.4 mm apart: copper overlaps (fine), drill walls 0.1 mm (< 0.25).
+        b.vias = vec![via(5.0, 2.0, 1), via(5.4, 2.0, 1)];
+        b.vias[1].diameter = mm(0.45); // ring 0.075 mm
+        let k = kinds(&check(&b));
+        assert!(k.contains(&IssueKind::HoleSpacing), "{k:?}");
+        assert!(k.contains(&IssueKind::AnnularRing), "{k:?}");
+    }
+
+    #[test]
+    fn dangling_stub_and_useless_via() {
+        let mut b = board();
+        b.tracks = vec![track(1, 2.0, 2.0, 0), track(2, 6.0, 6.0, 0)];
+        // Net A: a branch from the middle of its track up to a via that goes nowhere.
+        b.tracks.push(Track {
+            start: Point::new(mm(6.0), mm(2.0)),
+            end: Point::new(mm(6.0), mm(3.5)),
+            ..track(1, 0.0, 0.0, 0)
+        });
+        b.vias.push(via(6.0, 3.5, 1));
+        let r = check(&b);
+        assert_eq!(kinds(&r), vec![IssueKind::UselessVia], "{r:#?}");
+        assert!(r.is_clean(), "warnings do not make a board unclean");
+        // Without the via the branch is an antenna.
+        b.vias.clear();
+        let r = check(&b);
+        assert_eq!(kinds(&r), vec![IssueKind::DanglingTrack], "{r:#?}");
+        assert!(!r.is_clean());
+    }
+
+    #[test]
+    fn grazing_join_is_weak() {
+        let mut b = board();
+        b.tracks = vec![track(2, 6.0, 6.0, 0)];
+        // Net A in two parts that only touch side by side (copper edges meet at y = 2.1).
+        b.tracks.push(Track {
+            end: Point::new(mm(6.0), mm(2.0)),
+            ..track(1, 2.0, 2.0, 0)
+        });
+        b.tracks.push(Track {
+            start: Point::new(mm(5.0), mm(2.2)),
+            end: Point::new(mm(10.0), mm(2.2)),
+            ..track(1, 0.0, 0.0, 0)
+        });
+        let r = check(&b);
+        assert_eq!(r.unconnected, 0, "the DRC's connectivity counts touching");
+        assert!(kinds(&r).contains(&IssueKind::WeakConnection), "{r:#?}");
+        assert!(!r.is_clean());
+    }
+
+    #[test]
+    fn acute_angle_outside_pads() {
+        let mut b = board();
+        b.tracks = vec![track(2, 6.0, 6.0, 0)];
+        // Net A: to (6, 2), on to (10, 2), and a spur from (6, 2) back to (3, 3.5).
+        b.tracks.push(Track {
+            end: Point::new(mm(6.0), mm(2.0)),
+            ..track(1, 2.0, 2.0, 0)
+        });
+        b.tracks.push(Track {
+            start: Point::new(mm(6.0), mm(2.0)),
+            ..track(1, 2.0, 2.0, 0)
+        });
+        b.tracks.push(Track {
+            start: Point::new(mm(6.0), mm(2.0)),
+            end: Point::new(mm(4.0), mm(4.0)),
+            ..track(1, 0.0, 0.0, 0)
+        });
+        b.pads.push(Pad {
+            name: None,
+            at: Point::new(mm(4.0), mm(4.0)),
+            shape: PadShape::Circle { d: mm(1.0) },
+            layers: vec![LayerId(0)],
+            net: Some(NetId(1)),
+        });
+        let r = check(&b);
+        assert_eq!(kinds(&r), vec![IssueKind::AcuteAngle], "{r:#?}");
+        assert_eq!(r.issues[0].measured, 45_000);
+        assert!(r.is_clean());
     }
 
     #[test]

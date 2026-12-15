@@ -14,7 +14,9 @@
 //! rewritten from its start: the farthest later vertex that an octilinear connection
 //! (one 45° leg and one straight leg, in either order) reaches shorter than the chain and
 //! clear of other nets replaces the vertices in between; remaining 90° corners are cut by
-//! the largest 45° chamfer that fits. Joints never turn by more than 90° (no acute angles).
+//! the largest 45° chamfer that fits. Joints never turn by more than 90° (no acute angles),
+//! also against the other tracks at a chain's fixed ends (T-junctions, vias), unless the
+//! end lies in a pad of the net (pad copper fills the wedge).
 //! Only *new* segments need a clearance check: what is left of an old one lies inside it.
 
 use std::collections::{HashMap, HashSet};
@@ -45,6 +47,7 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
     // Fixed points per net and layer: vias and pad centres.
     let mut pins: HashMap<(NetId, LayerId), HashSet<Point>> = HashMap::new();
     let mut pad_boxes: HashMap<(NetId, LayerId), Vec<sigil_core::Rect>> = HashMap::new();
+    let mut pad_copper: HashMap<(NetId, LayerId), Vec<&sigil_core::Pad>> = HashMap::new();
     for v in vias {
         for l in v.from.0.min(v.to.0)..=v.from.0.max(v.to.0) {
             pins.entry((v.net, LayerId(l))).or_default().insert(v.at);
@@ -58,6 +61,7 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
                     .entry((n, l))
                     .or_default()
                     .push(p.shape.bbox(p.at));
+                pad_copper.entry((n, l)).or_default().push(p);
             }
         }
     }
@@ -94,6 +98,13 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
 
     for (g, (key, ts, fixed)) in groups.iter_mut().enumerate() {
         let boxes = pad_boxes.get(key).map_or(&[][..], |v| &v[..]);
+        let copper = pad_copper.get(key).map_or(&[][..], |v| &v[..]);
+        // As the DRC's acute-angle check: inside the real pad shape, not its bbox.
+        let in_pad = |p: Point| {
+            copper
+                .iter()
+                .any(|pad| pad.shape.distance(pad.at, p) <= 10.0)
+        };
         let mut deg: HashMap<Point, u32> = HashMap::new();
         for t in ts.iter() {
             *deg.entry(t.start).or_default() += 1;
@@ -108,6 +119,23 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
             at.entry(t.start).or_default().push(k);
             at.entry(t.end).or_default().push(k);
         }
+        // Other end of every track at a fixed point, kept current as chains change: a new
+        // first/last segment must not make an acute angle with (or lie on) another arm.
+        let mut arms: HashMap<Point, Vec<Point>> = HashMap::new();
+        for t in ts.iter() {
+            for (p, q) in [(t.start, t.end), (t.end, t.start)] {
+                if is_fixed(&p) && !in_pad(p) {
+                    arms.entry(p).or_default().push(q);
+                }
+            }
+        }
+        let others = |arms: &HashMap<Point, Vec<Point>>, p: Point, own: Point| {
+            let mut v = arms.get(&p).cloned().unwrap_or_default();
+            if let Some(k) = v.iter().position(|&q| q == own) {
+                v.swap_remove(k);
+            }
+            v
+        };
         let mut used = vec![false; ts.len()];
         let mut out: Vec<Track> = Vec::new();
         let mut starts: Vec<Point> = at.keys().copied().filter(is_fixed).collect();
@@ -135,7 +163,12 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
                 }
                 stats.chains += 1;
                 let proto = ts[k0].clone();
-                let new = rewrite(&index, &proto, &merge_collinear(&pts));
+                let n = pts.len() - 1;
+                let ends = Ends {
+                    start: others(&arms, pts[0], pts[1]),
+                    end: others(&arms, pts[n], pts[n - 1]),
+                };
+                let new = rewrite(&index, &proto, &merge_collinear(&pts), &ends);
                 // The chain must still touch every own pad it touched (a segment may
                 // cross a pad without a point on it).
                 let touched = |pts: &[Point]| {
@@ -162,6 +195,14 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
                     continue;
                 }
                 stats.rewritten += 1;
+                let m = new.len() - 1;
+                for (p, old, now) in [(pts[0], pts[1], new[1]), (pts[n], pts[n - 1], new[m - 1])] {
+                    if let Some(v) = arms.get_mut(&p)
+                        && let Some(k) = v.iter().position(|&q| q == old)
+                    {
+                        v[k] = now;
+                    }
+                }
                 for &m in &members {
                     index.remove(ids[g][m]);
                 }
@@ -262,7 +303,22 @@ fn octilinear(a: Point, b: Point) -> [Vec<Point>; 2] {
     [vec![a, diag, b], vec![a, back, b]].map(|v| merge_collinear(&v))
 }
 
-fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point]) -> Vec<Point> {
+/// Other end points of the tracks at a chain's start and end (see `arms` in [`smooth`]).
+struct Ends {
+    start: Vec<Point>,
+    end: Vec<Point>,
+}
+
+impl Ends {
+    /// The first and last segment of `pts` make no acute angle with another arm.
+    fn ok(&self, pts: &[Point]) -> bool {
+        let n = pts.len() - 1;
+        self.start.iter().all(|&q| not_acute(q, pts[0], pts[1]))
+            && self.end.iter().all(|&q| not_acute(q, pts[n], pts[n - 1]))
+    }
+}
+
+fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point], ends: &Ends) -> Vec<Point> {
     let fits = |a: Point, b: Point| {
         index.track_fits(&Track {
             start: a,
@@ -287,7 +343,13 @@ fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point]) -> Vec<Point> {
                     continue;
                 }
                 let joints = (out.len() < 2 || not_acute(out[out.len() - 2], pts[i], cand[1]))
-                    && (j == n || not_acute(cand[cand.len() - 2], pts[j], pts[j + 1]));
+                    && (j == n || not_acute(cand[cand.len() - 2], pts[j], pts[j + 1]))
+                    && (i > 0 || ends.start.iter().all(|&q| not_acute(q, pts[0], cand[1])))
+                    && (j < n
+                        || ends
+                            .end
+                            .iter()
+                            .all(|&q| not_acute(q, pts[n], cand[cand.len() - 2])));
                 if joints && cand.windows(2).all(|w| fits(w[0], w[1])) {
                     taken = Some((j, cand));
                     break 'far;
@@ -326,7 +388,8 @@ fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point]) -> Vec<Point> {
                 let cand = merge_collinear(&cand);
                 let lo = k.saturating_sub(2);
                 let hi = (k + 3).min(cand.len());
-                let joints = cand[lo..hi].windows(3).all(|w| not_acute(w[0], w[1], w[2]));
+                let joints =
+                    cand[lo..hi].windows(3).all(|w| not_acute(w[0], w[1], w[2])) && ends.ok(&cand);
                 if joints && fits(p, q) {
                     pts = cand;
                     break;

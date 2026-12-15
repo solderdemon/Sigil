@@ -47,6 +47,7 @@ against (via count, total length, DRC).
 | 2026-12-14 | 0.1 octilinear post-pass | **95/95** | **0 / 0** | 203 | **9 340 mm** | 4.0 s | 30.8 s | default options (ADR-0005): 45° chamfers + staircases → diagonals, 1 404 bends (Freerouting 2 144), score 1.030; CPU = GPU. `--attempts 10`: **188 vias, 9 358 mm, score 0.992**, 11.9 s; m68k 26 664 mm (was 27 965), 191 vias |
 | 2026-12-14 | 0.1 length clean-up + via-cost spread | **95/95** | **0 / 0** | 199 | 9 359 mm | 3.9 s | 30.2 s | default: clean-up also takes shorter paths (score 1.020); CPU = GPU. `-a 10`: **182 vias, 9 441 mm, score 0.981**, 14.4 s; `-a 20`: 181 vias, 9 286 mm, 0.970, 29 s; m68k `-a 10`: 183 vias, 26 147 mm, 79 s |
 | 2026-12-14 | 0.1 parallel batches | **95/95** | **0 / 0** | 213 | 9 371 mm | **2.2 s** | 34.4 s | default now batch 16 + overlap on all cores (ADR-0006), `auto` = CPU; seed 0 is a weak draw, mean over 8 seeds 199.6 vias / 9 377 mm (one net at a time: 196.8 / 9 361). `-a 10`: **181 vias, 9 203 mm, score 0.966**, 14.9 s. m68k default 9.3 s (was 19.6), `-a 10` **162 vias**, 26 446 mm |
+| 2026-12-14 | 0.1 manufacturability | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.3 s | 35.3 s | DRC now also checks edge (0.3 mm), via drills/rings, stubs, weak joins, acute angles, useless vias (ADR-0007). Before: z80 5 warnings (doubled segments, 45° T-joints), m68k 2 errors (track 0.2 mm from the edge, two same-net vias 0.2 mm apart) + 12 warnings; Freerouting z80 passes all. Now 0 / 0 on every run of a 20-attempt z80 and 10-attempt m68k sweep. `-a 10`: 181 vias, 9 203 mm (unchanged); m68k default 215 vias, 26 431 mm, 9.4 s, `-a 10` 177 vias (was 162: less room at the edge) |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,
@@ -56,7 +57,9 @@ and via clean-up **191 vias**, 27 965 mm, DRC 0/0, 31.6 s. Batched (`--batch 32 
 this board.
 
 "DRC" is Sigil's built-in check on the real copper shapes (`sigil drc`), validated on
-Freerouting's z80 result (0 / 0, as in KiCad). An import into KiCad is still a manual check.
+Freerouting's z80 result (0 / 0, as in KiCad). Since 2026-12-14 it also reports
+manufacturing issues (errors: edge clearance, via drill spacing and rings, dangling
+tracks, weak connections; warnings: acute angles, useless vias — ADR-0007). An import into KiCad is still a manual check.
 
 `bench --reference` also prints a `quality` block: via, length and bend ratios to the
 reference and a `score` (mean of the via and length ratios; 1.0 = as good as Freerouting,

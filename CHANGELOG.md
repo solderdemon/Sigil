@@ -4,6 +4,17 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+### Added
+- `drcJson` output: new `issues` array (manufacturing / quality issues: `kind`, `layer`,
+  `net`, `at`, `measured`, `required`; ADR-0007). Additive, but a result with error-level
+  issues is no longer reported clean.
+- Sigil JSON `rules`: optional `edge_clearance`, `hole_to_hole`, `min_annular_ring`
+  (defaults 0.3 / 0.25 / 0.1 mm).
+
+### Changed
+- `routeJson` (no signature change): copper keeps `edge_clearance` from the board edge,
+  close same-net vias are merged, smoothing no longer creates acute angles at T-joints.
+
 ### Changed
 - `routeJson` output (no signature change): routes now get 45° corners and diagonal
   runs from the octilinear post-pass (ADR-0005), on by default; z80 length −6 %.

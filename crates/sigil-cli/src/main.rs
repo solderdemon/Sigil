@@ -7,7 +7,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sigil_core::{
     Board,
-    drc::{self, DrcReport, ItemKind},
+    drc::{self, DrcReport, IssueKind, ItemKind},
     mm,
     quality::{self, Thresholds},
     to_mm,
@@ -309,6 +309,37 @@ fn main() -> Result<()> {
             if report.violations.len() > limit {
                 println!("  … {} more", report.violations.len() - limit);
             }
+            for i in report.issues.iter().take(limit) {
+                println!(
+                    "  {} {:?}{} at ({:.3}, {:.3}) mm: {}{}",
+                    if i.kind.is_error() {
+                        "error"
+                    } else {
+                        "warning"
+                    },
+                    i.kind,
+                    i.layer
+                        .and_then(|l| b.layers.get(l.0 as usize))
+                        .map_or(String::new(), |l| format!(" on {}", l.name)),
+                    to_mm(i.at.x),
+                    to_mm(i.at.y),
+                    net_name(i.net),
+                    match i.kind {
+                        IssueKind::AcuteAngle => format!(", {:.1}°", i.measured as f64 / 1000.0),
+                        IssueKind::EdgeClearance
+                        | IssueKind::HoleSpacing
+                        | IssueKind::AnnularRing => format!(
+                            ", {:.4} mm < {:.4} mm",
+                            to_mm(i.measured),
+                            to_mm(i.required)
+                        ),
+                        _ => String::new(),
+                    },
+                );
+            }
+            if report.issues.len() > limit {
+                println!("  … {} more issues", report.issues.len() - limit);
+            }
             if !report.incomplete_nets.is_empty() {
                 let names: Vec<String> = report
                     .incomplete_nets
@@ -433,11 +464,13 @@ fn apply_ses(board: &mut Board, ses: &PathBuf) -> Result<()> {
 
 fn drc_summary(r: &DrcReport) -> String {
     format!(
-        "DRC: {} violations ({} shorts), {} unconnected in {} nets",
+        "DRC: {} violations ({} shorts), {} unconnected in {} nets, {} errors, {} warnings",
         r.violations.len(),
         r.shorts(),
         r.unconnected,
-        r.incomplete_nets.len()
+        r.incomplete_nets.len(),
+        r.errors(),
+        r.warnings()
     )
 }
 
@@ -461,6 +494,10 @@ fn metrics(board: &Board, r: &DrcReport) -> Value {
             .entry(format!("{}-{}", kind_name(v.kinds.0), kind_name(v.kinds.1)))
             .or_default() += 1;
     }
+    let mut issues_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for i in &r.issues {
+        *issues_by_kind.entry(format!("{:?}", i.kind)).or_default() += 1;
+    }
     let m = quality::measure(board, r);
     json!({
         "tracks": m.tracks,
@@ -474,6 +511,9 @@ fn metrics(board: &Board, r: &DrcReport) -> Value {
         "drc_violations": m.drc_violations,
         "drc_shorts": m.drc_shorts,
         "drc_by_kind": by_kind,
+        "drc_errors": m.drc_errors,
+        "drc_warnings": m.drc_warnings,
+        "issues_by_kind": issues_by_kind,
     })
 }
 

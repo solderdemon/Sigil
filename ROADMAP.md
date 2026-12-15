@@ -44,7 +44,12 @@ Order matters: each step unblocks the next.
    - [x] **Built-in geometric DRC** (`sigil_core::drc`, `sigil drc`, WASM `drcJson`):
          track/via/pad clearance on real shapes + connectivity (unconnected *connections*).
          Validated: Freerouting's z80 SES → 0 violations, 0 unconnected (as in KiCad)
-   - [ ] DRC: board-edge clearance, hole-to-hole, typed (`smd_smd`) clearances
+   - [x] DRC manufacturability ([ADR-0007](docs/adr/0007-manufacturability-checks.md)):
+         board-edge clearance, via hole-to-hole and annular ring, dangling tracks, weak
+         connections (errors); acute angles, useless vias (warnings). Router keeps them
+   - [ ] DRC: pad-hole spacing (DSN has no pad drills), typed (`smd_smd`) clearances,
+         acute angles at T-junctions in the middle of a track
+   - [ ] DFM: teardrops, track entry into pads (off-centre / at corners), via in pad
    - [ ] Per-stage timings inside the router (grid build, search, footprints, emit)
    - [ ] Criterion micro-benches for the solver
 3. **Model correctness for real boards** (z80 must be *routable*, not just parseable)
@@ -400,3 +405,13 @@ Order matters: each step unblocks the next.
   `-a 10`: z80 **181 vias, 9 203 mm, score 0.966** (14.9 s), m68k **162 vias** (84 s).
   Seed 0 happens to be a weaker draw now (z80 213 vias) — single-run via counts are
   noise; use `-a` for quality.
+- 2026-12-14 — Priority is now "safe to order" first, then quality, then speed. DRC gained
+  manufacturability checks (ADR-0007). They found real defects the old DRC passed: m68k
+  had a track 0.2 mm from the edge and two same-net vias 0.2 mm apart (drills overlap:
+  a one-cell jog on In2 between two layer changes); z80/m68k had doubled segments and
+  45° T-joints from the smoothing pass (it checked angles only inside a chain). Fixed in
+  the router: true-distance edge margins (tracks, vias, wide tracks), `vias::merge_close_vias`,
+  smoothing checks angles at chain ends with real pad shapes. Freerouting's z80 passes all
+  checks; Sigil now 0/0/0 errors/0 warnings on 30 runs. Cost: m68k `-a 10` 177 vias (was 162).
+  Next quality levers: power-net handling (width, short decoupling paths), DFM (teardrops,
+  pad entry), evolutionary search over net order + cost weights in place of `--attempts`.

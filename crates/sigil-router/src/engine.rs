@@ -282,6 +282,21 @@ impl PadBans {
                 }
             }
         }
+        // Board edge: vias and wide tracks keep `edge_clearance` from it, for every net.
+        let edge = grid.edge_distances(board);
+        let via_edge = (r.edge_clearance + r.via_diameter / 2) as f64;
+        let wide_edge = grid.track_keepout(r.edge_clearance + max_w / 2) as f64;
+        for (i, &d) in edge.iter().enumerate() {
+            for l in 0..grid.nl {
+                let c = i as CellIdx + l * plane;
+                if d < via_edge {
+                    via[c as usize] = MULTI;
+                }
+                if !wide.is_empty() && d < wide_edge {
+                    wide[c as usize] = MULTI;
+                }
+            }
+        }
         let mut own_via: HashMap<u32, Vec<CellIdx>> = HashMap::new();
         for (c, &v) in via.iter().enumerate() {
             if v != NO_OWNER && v != MULTI {
@@ -689,6 +704,10 @@ impl<S: WavefrontSolver> Router<S> {
                 debug!(net = ?net.id, routed = net.routed, "net failed");
                 out.failed.push(net.id);
             }
+        }
+        let merged = crate::vias::merge_close_vias(board, &mut out.tracks, &mut out.vias);
+        if merged > 0 {
+            info!(merged, "close vias merged");
         }
         // Repeated while it gains: moved copper frees room for its neighbours.
         for pass in 0..if self.options.smooth { 4 } else { 0 } {

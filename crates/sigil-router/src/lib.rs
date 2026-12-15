@@ -20,6 +20,7 @@ pub mod parallel;
 pub mod smooth;
 pub mod solver;
 pub mod sweep;
+pub mod vias;
 pub mod window;
 
 pub use cpu::CpuSolver;

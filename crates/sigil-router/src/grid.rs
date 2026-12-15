@@ -90,11 +90,17 @@ impl RoutingGrid {
     /// (see `engine`), because the room depends on who is routing.
     pub fn from_board(board: &Board, pitch: Nm) -> Result<Self, RouteError> {
         let mut g = Self::new(board.outline, pitch, board.copper_layer_count() as u32)?;
-        if board.boundary.len() >= 3 {
-            g.block_outside(
-                &board.boundary,
-                board.rules.clearance + board.rules.track_width / 2,
-            );
+        // Default-width tracks keep `edge_clearance` from the edge; vias and wide tracks
+        // get their larger margins as router bans (see `engine::PadBans`).
+        let margin = g.track_keepout(board.rules.edge_clearance + board.rules.track_width / 2);
+        let edge = g.edge_distances(board);
+        let plane = (g.nx * g.ny) as usize;
+        for l in 0..g.nl as usize {
+            for (i, &d) in edge.iter().enumerate() {
+                if d < margin as f64 {
+                    g.cost[l * plane + i] = BLOCKED;
+                }
+            }
         }
         // Pad copper (centre inside the pad) + the pad's own centre cell, so tiny pads
         // still have a terminal. Pads win over neighbours' clearance rings.
@@ -165,27 +171,52 @@ impl RoutingGrid {
             .filter(move |&c| pad.shape.distance(pad.at, self.center_of(c).0) < dist as f64)
     }
 
-    /// Block every cell whose centre is outside `poly` or closer than `margin` to its bbox edge.
-    /// TODO(phase 1): true distance-to-edge margin for non-rectangular outlines.
-    fn block_outside(&mut self, poly: &[Point], margin: Nm) {
-        let plane = (self.nx * self.ny) as usize;
-        let mut mask = vec![false; plane];
+    /// Per cell of one layer plane: distance of its centre to the board edge (the
+    /// `boundary` polygon, else the `outline` rectangle), `0` outside the board.
+    pub fn edge_distances(&self, board: &Board) -> Vec<f64> {
+        let poly: Vec<Point> = if board.boundary.len() >= 3 {
+            board.boundary.clone()
+        } else {
+            let o = board.outline;
+            vec![
+                o.min,
+                Point::new(o.max.x, o.min.y),
+                o.max,
+                Point::new(o.min.x, o.max.y),
+            ]
+        };
+        let edges: Vec<((f64, f64), (f64, f64))> = (0..poly.len())
+            .map(|i| {
+                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                ((a.x as f64, a.y as f64), (b.x as f64, b.y as f64))
+            })
+            .collect();
+        let mut out = Vec::with_capacity((self.nx * self.ny) as usize);
         for y in 0..self.ny {
             for x in 0..self.nx {
                 let (c, _) = self.center_of(self.idx(x, y, 0));
-                let inside = [(0, 0), (margin, 0), (-margin, 0), (0, margin), (0, -margin)]
-                    .iter()
-                    .all(|&(dx, dy)| point_in_polygon(Point::new(c.x + dx, c.y + dy), poly));
-                mask[(y * self.nx + x) as usize] = !inside;
-            }
-        }
-        for l in 0..self.nl as usize {
-            for (i, &out) in mask.iter().enumerate() {
-                if out {
-                    self.cost[l * plane + i] = BLOCKED;
+                if !point_in_polygon(c, &poly) {
+                    out.push(0.0);
+                    continue;
                 }
+                let (px, py) = (c.x as f64, c.y as f64);
+                let d = edges
+                    .iter()
+                    .map(|&((ax, ay), (bx, by))| {
+                        let (dx, dy) = (bx - ax, by - ay);
+                        let len2 = dx * dx + dy * dy;
+                        let t = if len2 == 0.0 {
+                            0.0
+                        } else {
+                            (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+                        };
+                        (px - ax - t * dx).hypot(py - ay - t * dy)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                out.push(d);
             }
         }
+        out
     }
 
     pub fn len(&self) -> usize {

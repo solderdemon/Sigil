@@ -38,12 +38,18 @@ pub struct Metrics {
     pub incomplete_nets: usize,
     pub drc_violations: usize,
     pub drc_shorts: usize,
+    /// Error-level manufacturing / quality issues (edge, drills, stubs, weak joins).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub drc_errors: usize,
+    /// Warning-level issues (useless vias, acute angles).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub drc_warnings: usize,
 }
 
 impl Metrics {
-    /// No DRC violations and nothing unconnected.
+    /// No DRC violations, nothing unconnected and no error-level issues.
     pub fn is_clean(&self) -> bool {
-        self.drc_violations == 0 && self.unconnected == 0
+        self.drc_violations == 0 && self.unconnected == 0 && self.drc_errors == 0
     }
 }
 
@@ -86,6 +92,8 @@ pub fn measure(board: &Board, drc: &DrcReport) -> Metrics {
         incomplete_nets: drc.incomplete_nets.len(),
         drc_violations: drc.violations.len(),
         drc_shorts: drc.shorts(),
+        drc_errors: drc.errors(),
+        drc_warnings: drc.warnings(),
     }
 }
 
