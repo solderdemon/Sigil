@@ -88,7 +88,7 @@ pub(super) fn net_states(
         }
         (hp * (unit(seed, n.0 as u64) - 0.5).exp2()) as i64
     });
-    let exits = exits(grid, board, bans);
+    let exits = exits(grid, board, bans, options.neck_width);
     let mut terminals = terminals(grid, board, bans, &exits, fills);
     let mut by_net: HashMap<NetId, Vec<Escape>> = HashMap::new();
     for (k, pad) in board.pads.iter().enumerate() {

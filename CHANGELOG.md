@@ -8,6 +8,9 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - Routing results differ from before: nets push each other aside in the clean-up, for 5–20 %
   fewer vias at about 1.5× the time (ADR-0013). Rust: `RouteOptions::push_passes`, CLI:
   `--push-passes`; `0` gives the old result.
+- Pads that could not be left are reached around corners (ADR-0014). Rust:
+  `RouteOptions::neck_width`, CLI: `--neck-width-mm`, for escapes narrower than the default
+  width; off by default.
 - `routeJson` returns the copper of nets that could be routed only in part, and gives up
   single connections instead of whole nets when a conflict cannot be solved (ADR-0012). Use
   `drcJson` (`unconnected`) to see whether something is missing. Boards that were routed
@@ -17,6 +20,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - CLI: `--present-max`, `--stall-iterations`.
 
 ### Fixed
+- DSN import: an outer layer of type `power` without a plane carries tracks; KiCad's rounded
+  pads have their real size instead of up to 1 µm more (ADR-0014).
 - `routeJson`: a net with a larger `clearance` than its neighbours keeps it from their pads,
   too (ADR-0011). Boards where all nets have the same clearance and at most one width besides
   the default route as before.

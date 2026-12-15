@@ -37,6 +37,7 @@ from scratch (z80 190 → 174 vias). Larger limits than 12 nets / 24 searches ga
 - Mean vias, old → new: z80 216 → 173 (7 seeds), m68k 204 → 161 (4 seeds). Third-party boards,
   2 seeds: dev −11 % and −9 %, holdout −5 % and −5 %; length +0.3…+1.0 %; no board worse.
 - Connections: dev 356 → 353 and 395 → 382, holdout 727 → 725 and 725 → 725. Most of what is
-  still open is not a conflict but a pad without any way out, which pushing cannot help.
+  still open is not a conflict but a pad that could not be left, which pushing cannot help.
+  (Part of that was the import, not the pads: see ADR-0014.)
 - A single run takes about 1.5× as long (z80 2.4 → 3.9 s, m68k 9.5 → 14.4 s). `--push-passes 0`
   gives the old result.

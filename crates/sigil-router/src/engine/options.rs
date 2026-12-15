@@ -100,6 +100,10 @@ pub struct RouteOptions {
     /// Passes of moves that push other nets aside (ADR-0013): for connections given up to
     /// a conflict, and in the clean-up. `0` = other nets' copper stays where it is.
     pub push_passes: u32,
+    /// Narrowest track in an escape (ADR-0009) when not even the default width fits between
+    /// the pads around it. `None` = the default width: the board may not allow less, and a
+    /// DSN does not say.
+    pub neck_width: Option<Nm>,
 }
 
 impl Default for RouteOptions {
@@ -135,6 +139,7 @@ impl Default for RouteOptions {
             smooth: true,
             cleanup_length: true,
             push_passes: 4,
+            neck_width: None,
         }
     }
 }

@@ -120,6 +120,10 @@ struct RouteArgs {
     /// and in the clean-up (0 = off).
     #[arg(long, default_value_t = RouteOptions::default().push_passes)]
     push_passes: u32,
+    /// Narrowest track (mm) that may leave a pad when the default width does not fit between
+    /// the pads around it. Off by default: check the minimum track width of your board rules.
+    #[arg(long)]
+    neck_width_mm: Option<f64>,
     /// Layer-change cost (in grid cells) during via clean-up.
     #[arg(long, default_value_t = RouteOptions::default().cleanup_via_cost)]
     cleanup_via_cost: u32,
@@ -202,6 +206,7 @@ impl RouteArgs {
             wrong_way_cost: self.wrong_way_cost,
             cleanup_passes: self.cleanup_passes,
             push_passes: self.push_passes,
+            neck_width: self.neck_width_mm.map(sigil_core::mm),
             cleanup_via_cost: self.cleanup_via_cost,
             batch: self.batch,
             batch_overlap: !self.no_batch_overlap,

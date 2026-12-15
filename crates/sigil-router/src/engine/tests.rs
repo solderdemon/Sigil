@@ -1078,3 +1078,80 @@ fn a_connection_pushes_another_net_aside() {
         }
     }
 }
+
+/// A board with two rows of 0.4 mm pitch pins `wide` mm wide, that are to be connected, and
+/// with tracks and clearances of 0.2 mm.
+fn pin_rows(pins: u32, wide: f64, shift: f64) -> Board {
+    let mut b = board(2);
+    b.nets = (1..=pins)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    for n in 1..=pins {
+        for y in [5.0 + shift, 15.0 + shift] {
+            let mut p = pad(5.0 + shift + 0.4 * n as f64, y, n, 0);
+            p.shape = PadShape::Rect {
+                w: mm(wide),
+                h: mm(0.8),
+            };
+            b.pads.push(p);
+        }
+    }
+    b
+}
+
+/// A long row without room to spare: each jog has to be further out than the one before it.
+#[test]
+fn long_rows_of_pins_are_reached() {
+    assert_open(&pin_rows(11, 0.2, 0.0), RouteOptions::default(), &[], 0);
+}
+
+/// Pins 0.19 mm apart need a track narrower than the default one, which is only used when
+/// it is allowed.
+#[test]
+fn pins_too_close_for_the_default_width_need_a_neck() {
+    let b = pin_rows(6, 0.21, 0.1);
+    let closed = route(&b, RouteOptions::default());
+    assert!(!closed.failed.is_empty());
+    let options = RouteOptions {
+        neck_width: Some(mm(0.15)),
+        ..Default::default()
+    };
+    let routed = assert_open(&b, options, &[], 0);
+    let narrow: Vec<Track> = (routed.tracks.iter())
+        .filter(|t| t.width < mm(0.2))
+        .cloned()
+        .collect();
+    // As wide as fits, and only near the pins.
+    assert!(!narrow.is_empty() && narrow.iter().all(|t| t.width >= mm(0.18)));
+    assert!(narrow.iter().all(|t| {
+        [5.1, 15.1]
+            .iter()
+            .any(|&y| (t.start.y - mm(y)).abs() < mm(3.0))
+    }));
+}
+
+/// A pad that can only be left around a corner: between two walls, with a third one in front.
+#[test]
+fn a_pad_is_left_around_a_corner() {
+    let mut b = board(1);
+    b.nets = vec![Net::new(NetId(1), "A")];
+    let mut small = pad(10.07, 10.07, 1, 0);
+    small.shape = PadShape::Rect {
+        w: mm(0.8),
+        h: mm(0.2),
+    };
+    b.pads = vec![small, pad(4.0, 16.0, 1, 0)];
+    // Walls: left, above and below with 0.01 mm to spare, and in front.
+    for (x, y, w, h) in [
+        (-0.9, 0.0, 0.2, 1.0),
+        (-0.1, 0.41, 1.4, 0.2),
+        (-0.1, -0.41, 1.4, 0.2),
+        (1.31, -0.3, 0.2, 1.6),
+    ] {
+        let mut wall = pad(10.07 + x, 10.07 + y, 1, 0);
+        wall.net = None;
+        wall.shape = PadShape::Rect { w: mm(w), h: mm(h) };
+        b.pads.push(wall);
+    }
+    assert_open(&b, RouteOptions::default(), &[], 0);
+}

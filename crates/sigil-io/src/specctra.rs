@@ -368,6 +368,16 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
     }
 
     read_planes(structure, &ctx, &mut net_by_name, &mut board)?;
+    // In KiCad the type of a layer is only a label. An outer layer has pads that can be
+    // left only with tracks on it, so without a plane there it is no plane layer. An inner
+    // one stays closed: its zones may be missing in the file.
+    let outer = [0, board.layers.len() - 1];
+    for i in outer {
+        let layer = &mut board.layers[i];
+        if !board.planes.iter().any(|p| p.layer == layer.id) {
+            layer.kind = LayerKind::Signal;
+        }
+    }
 
     // Pre-routed copper.
     if let Some(wiring) = root.child("wiring") {
@@ -675,7 +685,9 @@ fn make_pad(
                 .map(|(pts, grow)| corner_radius(pts, *grow, ext_x, ext_y))
                 .fold(f64::INFINITY, f64::min);
             let r = if r.is_finite() { ctx.frame.len(r) } else { 0 };
-            if r > 0 {
+            if let Some((w, h, r)) = kicad_round_rect(&pin.padstack, (w, h)).filter(|_| r > 0) {
+                PadShape::RoundRect { w, h, r }
+            } else if r > 0 {
                 PadShape::RoundRect {
                     w,
                     h,
@@ -693,6 +705,32 @@ fn make_pad(
         layers,
         net: None,
     }
+}
+
+/// The size and corner radius of a pad from the name that KiCad gives its padstack,
+/// `RoundRect[T]Pad_250.000000x825.000000_62.738000_um_…` (width x height, radius). The
+/// outline in the file, with the bounding box `bbox`, is up to some µm larger: its corners
+/// are drawn with the radius in the name, 1 / cos 5° times the real one. That decides
+/// whether a track fits in a row of pins without room to spare. `None` if the name is
+/// another one or does not fit the outline.
+fn kicad_round_rect(name: &str, bbox: (Nm, Nm)) -> Option<(Nm, Nm, Nm)> {
+    let rest = name.strip_prefix("RoundRect[")?.split_once("]Pad_")?.1;
+    let mut parts = rest.split('_');
+    let (w, h) = parts.next()?.split_once('x')?;
+    let (drawn, unit) = (parts.next()?, unit_nm(parts.next()?)?);
+    let nm = |v: &str| Some(v.parse::<f64>().ok()? * unit);
+    let (w, h, drawn) = (nm(w)?, nm(h)?, nm(drawn)?);
+    let r = drawn * 5f64.to_radians().cos();
+    let close = |a: f64, b: Nm| (a + 2.0 * (drawn - r) - b as f64).abs() <= 100.0;
+    let (w, h) = if close(w, bbox.0) && close(h, bbox.1) {
+        (w, h)
+    } else if close(h, bbox.0) && close(w, bbox.1) {
+        (h, w)
+    } else {
+        return None;
+    };
+    let r = r.min(w.min(h) / 2.0);
+    Some((w.round() as Nm, h.round() as Nm, r.round() as Nm))
 }
 
 /// Corner radius of the rounded rectangle centred at the origin with half-extents

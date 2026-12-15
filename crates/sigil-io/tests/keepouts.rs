@@ -1,6 +1,6 @@
 //! Keep-outs and pre-routed copper in a small hand-written DSN.
 
-use sigil_core::{LayerId, Point, mm};
+use sigil_core::{LayerId, PadShape, Point, mm};
 use sigil_io::specctra;
 
 fn dsn(structure: &str, wiring: &str) -> String {
@@ -111,4 +111,56 @@ fn planes_load() {
     assert_eq!(a.outline[2], Point::new(mm(20.0), mm(20.0)));
     assert_eq!(b.net(a.net).unwrap().name, "A");
     assert_eq!(b.net(lonely.net).unwrap().name, "LONELY");
+}
+
+/// KiCad's layer type is a label: an outer `power` layer without a plane carries tracks. An
+/// inner one stays closed.
+#[test]
+fn outer_power_layer_without_a_plane_is_a_signal_layer() {
+    let src = dsn("", "").replace(
+        "(layer B.Cu (type signal))",
+        "(layer In1.Cu (type power)) (layer B.Cu (type power))",
+    );
+    let b = specctra::dsn_from_str(&src).unwrap();
+    let closed: Vec<bool> = (0..3).map(|l| b.is_plane_layer(LayerId(l))).collect();
+    assert_eq!(closed, [false, true, false]);
+}
+
+/// KiCad draws rounded pads a little too large; the name of the padstack has the real size.
+/// Also for a pin turned by 90°, and not when the name does not fit the outline.
+#[test]
+fn rounded_pads_have_their_real_size() {
+    let outline = "-125.238 350  -120.462 374.009  -106.862 394.362  -86.509 407.962
+        -62.5 412.738  62.5 412.738  86.509 407.962  106.862 394.362  120.462 374.009
+        125.238 350  125.238 -350  120.462 -374.009  106.862 -394.362  86.509 -407.962
+        62.5 -412.738  -62.5 -412.738  -86.509 -407.962  -106.862 -394.362
+        -120.462 -374.009  -125.238 -350  -125.238 350";
+    let load = |name: &str, rotate: &str| {
+        let src = format!(
+            r#"(pcb t (resolution um 10) (unit um)
+              (structure (layer F.Cu (type signal)) (layer B.Cu (type signal))
+                (boundary (path pcb 0 0 0 20000 0 20000 -20000 0 -20000 0 0))
+                (rule (width 200) (clearance 200)))
+              (placement (component X (place U1 5000 -5000 front 0)))
+              (library (image X (pin {name} {rotate} 1 0 0))
+                (padstack {name} (shape (polygon F.Cu 0 {outline})) (attach off)))
+              (network (net A (pins U1-1))))"#
+        );
+        specctra::dsn_from_str(&src).unwrap().pads[0].shape
+    };
+    let name = "RoundRect[T]Pad_250.000000x825.000000_62.738000_um_0.000000_0";
+    for (rotate, size) in [("", (0.25, 0.825)), ("(rotate 90)", (0.825, 0.25))] {
+        let PadShape::RoundRect { w, h, r } = load(name, rotate) else {
+            panic!("not a rounded rectangle");
+        };
+        assert_eq!((w, h), (mm(size.0), mm(size.1)));
+        assert!((r - mm(0.0625)).abs() <= 1);
+    }
+    let other = "RoundRect[T]Pad_300.000000x825.000000_62.738000_um_0.000000_0";
+    for name in ["Pad1", other] {
+        let PadShape::RoundRect { w, .. } = load(name, "") else {
+            panic!("not a rounded rectangle");
+        };
+        assert_eq!(w, 250_476);
+    }
 }

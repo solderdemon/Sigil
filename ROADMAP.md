@@ -63,14 +63,17 @@ Order matters: each step unblocks the next.
    - [x] Net-class track width/clearance in claim + emitted geometry
    - [x] Fine-pitch pads between grid lines: exact escapes ([ADR-0009](docs/adr/0009-fine-pitch-escapes.md))
    - [x] Neck-down to the default width in escapes (ADR-0012)
-   - [ ] Neck-down below the default width (bm11: 5 µm short): needs a minimum width rule
+   - [x] Neck-down below the default width: opt-in, `--neck-width-mm` (ADR-0014)
+   - [ ] Take the minimum track width from the board's own rules (not in the DSN; `.kicad_pro` has it)
    - [x] The larger clearance of two nets counts, bans per rule class
          ([ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
    - [x] Boards that do not converge: bounded `present`, single connections given up instead of
          nets ([ADR-0012](docs/adr/0012-incomplete-routings.md))
    - [x] Salvage that may also move neighbours ([ADR-0013](docs/adr/0013-pushing-nets-aside.md))
    - [ ] Time on boards that stall (Issue103: ~2 min)
-   - [ ] Pads without any way out: most of what is still open on the dev boards (RoyalBlue54L, Box0, bm11)
+   - [x] Pads that need more than a straight escape and a jog
+         ([ADR-0014](docs/adr/0014-ways-out-around-corners.md))
+   - [ ] Conflicts that stay on dense boards (RoyalBlue54L 10, bm05 1, bm10 2)
    - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
    - [x] Pads on or over the board edge (Issue110): reached at the inner part of their copper
    - [x] Copper-to-edge: `--edge-clearance-mm` (the DSN has no rule). Default stays 0.3 mm;
@@ -516,3 +519,14 @@ Order matters: each step unblocks the next.
   missing; the clean-up now checks that and falls back. Open connections hardly moved (dev 356 → 353):
   the conflicts were only a small part of them, the rest are pads without any way out. Not checked:
   KiCad's DRC on the new results, time in the browser. Next: those pads, time on boards that stall.
+- 2026-12-15 — Pads that could not be left (ADR-0014). The entry above was partly wrong: Box0 and
+  complex_hierarchy failed because an outer `power` layer without a plane was closed to tracks, and
+  RoyalBlue54L largely because KiCad writes rounded pads up to 1 µm too large. Both fixed in the
+  import. For the rest, escapes can now go around corners, and rows of pins are solved from
+  one end. Open connections, seeds 0 and 1: dev 353 → 325, 382 → 352 (12 and 11 boards better, 0 and
+  2 worse: Issue039 0 → 1, CM5 complete but with 16 more DRC errors); holdout 725 → 662, 725 → 660
+  (7 and 7 better, 1 and 0 worse). Corpus time +7 / +5 %. New opt-in `--neck-width-mm`: bm11 8 → 0 at
+  0.15 mm. z80 stays clean; mean vias 173 → 176 over 7 seeds (4 seeds the same, 3 up), not looked
+  into. Learned: look at each failing pad before naming the cause. Open: bm11 has a `WeakConnection`
+  without the neck width (it had before, too). GPU = CPU on z80 and bm05 (SES byte-identical). Not
+  checked: KiCad's DRC, time in the browser. Next: boards that stall, planes on signal layers.
