@@ -95,7 +95,8 @@ The router's "0 conflicts" is a claim about its grid model; the DRC is the judge
 It was validated on Freerouting's z80 result, which KiCad reports clean: 0 / 0.
 `sigil drc`, `sigil bench` and `sigil route` print it.
 
-It also checks keep-outs (ADR-0008) and manufacturability (ADR-0007).
+It also checks keep-outs (ADR-0008), the real fill of copper planes (ADR-0010) and
+manufacturability (ADR-0007).
 
 Not checked yet: pad drills, typed clearances (`smd_smd`), pad-to-pad (placement, not routing).
 

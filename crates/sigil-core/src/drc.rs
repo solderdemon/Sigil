@@ -15,6 +15,9 @@
 //! (vias and through-hole pads join layers). A net with pads in `k` separate groups has
 //! `k − 1` unconnected connections.
 //!
+//! Planes ([`crate::Plane`]) join what touches the same part of their real fill, which flows around
+//! copper of other nets and may be cut into several parts ([`Fill`]).
+//!
 //! Distances are computed in `f64` from integer nanometres (exact enough at board scale:
 //! < 1 nm error over 1 m).
 //!
@@ -27,7 +30,7 @@
 //!   (the centre line of the thinner item does not reach the other's copper) where that
 //!   graze is the only link between two parts of a net;
 //! * warnings: vias that join fewer than two layers, tracks of a net meeting at an acute
-//!   angle (acid traps) outside pads.
+//!   angle (acid traps) outside pads, pads with a single thermal spoke into their plane.
 //!
 //! TODO(phase 1): hole-to-hole for pad drills (DSN carries no pad drills), typed (smd_smd)
 //! clearances, acute angles at T-junctions in the middle of a track.
@@ -35,6 +38,7 @@
 use crate::{
     board::{Board, LayerId, NetId, PadShape, Track, Via},
     geom::{Point, Rect, point_segment_distance as point_seg, segment_distance as seg_seg},
+    plane::Fill,
     units::Nm,
 };
 
@@ -91,12 +95,18 @@ pub enum IssueKind {
     UselessVia,
     /// Two tracks of a net meeting at less than 90° outside a pad (warning).
     AcuteAngle,
+    /// A pad joined to a plane of its net by a single thermal spoke: other copper is in the
+    /// way of the rest (warning).
+    StarvedThermal,
 }
 
 impl IssueKind {
     /// Errors make a board unclean; warnings are reported only.
     pub fn is_error(self) -> bool {
-        !matches!(self, IssueKind::UselessVia | IssueKind::AcuteAngle)
+        !matches!(
+            self,
+            IssueKind::UselessVia | IssueKind::AcuteAngle | IssueKind::StarvedThermal
+        )
     }
 }
 
@@ -195,11 +205,15 @@ impl Item {
 
 /// Which pads the copper on `board` already joins: one label per pad, equal for pads of a
 /// net connected by tracks and vias that really overlap (a graze does not count, see
-/// [`IssueKind::WeakConnection`]), then one per track and one per via, in board order.
-pub fn connected_groups(board: &Board) -> Vec<usize> {
+/// [`IssueKind::WeakConnection`]), then one per track, one per via and one per part of
+/// each of `fills`, in this order. Only these fills join copper, not `board.planes`.
+pub fn connected_groups(board: &Board, fills: &[Fill]) -> Vec<usize> {
     let items = collect(board);
+    let parts: usize = fills.iter().map(Fill::parts).sum();
+    let n = items.len() + parts;
     let boxes: Vec<Rect> = items.iter().map(|i| i.bbox.inflate(1)).collect();
-    let mut dsu = Dsu::new(items.len());
+    let mut dsu = Dsu::new(n);
+    for_each_touch(board, &items, fills, |i, part, _| dsu.union(i, part));
     for_each_candidate_pair(&boxes, |i, j| {
         let (a, b) = (&items[i], &items[j]);
         if a.net.is_some()
@@ -210,7 +224,38 @@ pub fn connected_groups(board: &Board) -> Vec<usize> {
             dsu.union(i, j);
         }
     });
-    (0..items.len()).map(|i| dsu.find(i)).collect()
+    (0..n).map(|i| dsu.find(i)).collect()
+}
+
+/// Calls `f(item, part, fill)` for every item that touches a part of a fill of its net;
+/// `part` counts on from the last item, over all fills.
+fn for_each_touch(
+    board: &Board,
+    items: &[Item],
+    fills: &[Fill],
+    mut f: impl FnMut(usize, usize, &Fill),
+) {
+    let mut first = items.len();
+    for fill in fills {
+        for (i, item) in items.iter().enumerate() {
+            if item.net != Some(fill.net) || item.layers & (1 << fill.layer.0) == 0 {
+                continue;
+            }
+            let point = |p: Point| Shape::Capsule { a: p, b: p, r: 0.0 };
+            // Pads are collected first.
+            let parts = match item.kind {
+                ItemKind::Pad => {
+                    let spokes = fill.spokes(&board.pads[i], board.rules.thermal_gap);
+                    spokes.into_iter().map(|(part, _)| part).collect()
+                }
+                _ => fill.parts_in(item.bbox, |p| distance(point(p), item.shape)),
+            };
+            for part in parts {
+                f(i, first + part, fill);
+            }
+        }
+        first += fill.parts();
+    }
 }
 
 /// Run the DRC on everything currently on `board` (pads, tracks, vias).
@@ -231,13 +276,30 @@ pub fn check(board: &Board) -> DrcReport {
     let half = max_clear / 2 + 1;
     let boxes: Vec<Rect> = items.iter().map(|i| i.bbox.inflate(half)).collect();
 
-    let mut dsu = Dsu::new(items.len());
+    let fills = Fill::all(board);
+    let n = items.len() + fills.iter().map(Fill::parts).sum::<usize>();
+    let mut dsu = Dsu::new(n);
     // Joined by real overlaps only (see `IssueKind::WeakConnection`).
-    let mut strong = Dsu::new(items.len());
+    let mut strong = Dsu::new(n);
     let mut grazes: Vec<(usize, usize)> = Vec::new();
     // Per item: track ends covered by other copper of the net (bit 0 start, bit 1 end);
     // for vias, the layers on which tracks or pads touch them.
     let mut covered = vec![0u64; items.len()];
+    for_each_touch(board, &items, &fills, |i, part, fill| {
+        dsu.union(i, part);
+        strong.union(i, part);
+        match (items[i].kind, items[i].shape) {
+            (ItemKind::Via, _) => covered[i] |= 1 << fill.layer.0,
+            (ItemKind::Track, Shape::Capsule { a, b, .. }) => {
+                for (bit, end) in [(1, a), (2, b)] {
+                    if fill.part_at(end).is_some() {
+                        covered[i] |= bit;
+                    }
+                }
+            }
+            _ => {}
+        }
+    });
     let mut violations = Vec::new();
     for_each_candidate_pair(&boxes, |i, j| {
         let (a, b) = (&items[i], &items[j]);
@@ -355,6 +417,23 @@ pub fn check(board: &Board) -> DrcReport {
                 });
             }
             _ => {}
+        }
+    }
+    for fill in &fills {
+        for p in &board.pads {
+            if p.net == Some(fill.net) && p.layers.contains(&fill.layer) {
+                let spokes = fill.spokes(p, board.rules.thermal_gap).len();
+                if spokes == 1 {
+                    issues.push(Issue {
+                        kind: IssueKind::StarvedThermal,
+                        layer: Some(fill.layer),
+                        net: p.net,
+                        at: p.at,
+                        measured: 1,
+                        required: 2,
+                    });
+                }
+            }
         }
     }
     edge_issues(board, &mut issues);

@@ -3,11 +3,12 @@
 
 use std::collections::HashMap;
 
-use sigil_core::{Board, LayerId, NetId};
+use sigil_core::{Board, Fill, LayerId, NetId, Pad, plane::MIN_FILL_WIDTH};
 
 use super::{
     SCALE,
     nets::{NetState, max_track_width},
+    options::RouteOptions,
 };
 use crate::{
     CellIdx, RoutingGrid,
@@ -43,6 +44,9 @@ pub(super) struct PadBans {
     pub(super) via: Vec<u32>,
     /// Empty when no net is wider than the default track.
     pub(super) wide: Vec<u32>,
+    /// Extra cost of a via in a small SMD pad (`RouteOptions::via_in_pad_cost`) or at a
+    /// thermal spoke (`RouteOptions::via_at_spoke_cost`); empty when there are neither.
+    pub(super) via_extra: Vec<u32>,
     /// Cells where `via == net`, per net.
     pub(super) own_via: HashMap<u32, Vec<CellIdx>>,
     /// Every cell with a wide ban.
@@ -50,7 +54,12 @@ pub(super) struct PadBans {
 }
 
 impl PadBans {
-    pub(super) fn new(grid: &RoutingGrid, board: &Board) -> Self {
+    pub(super) fn new(
+        grid: &RoutingGrid,
+        board: &Board,
+        options: &RouteOptions,
+        fills: &[Fill],
+    ) -> Self {
         let r = &board.rules;
         let max_w = max_track_width(board);
         let mut via = vec![NO_OWNER; grid.len()];
@@ -75,6 +84,37 @@ impl PadBans {
                     let keepout = grid.track_keepout(clr + max_w / 2);
                     for c in grid.cells_near_pad(pad, keepout, l.0 as u32) {
                         mark(&mut wide, c, v);
+                    }
+                }
+            }
+        }
+        // Big pads (thermal pads, tabs) have room for a via.
+        let small = |p: &&Pad| {
+            let b = p.shape.bbox(p.at);
+            p.layers.len() == 1 && 2 * b.width().min(b.height()) < 5 * r.via_diameter
+        };
+        let mut via_extra = Vec::new();
+        for pad in board.pads.iter().filter(small) {
+            via_extra.resize(grid.len(), 0);
+            for c in grid.cells_near_pad(pad, r.via_diameter / 2, 0) {
+                for l in 0..grid.nl {
+                    via_extra[(c + l * plane) as usize] = options.via_in_pad_cost * SCALE as u32;
+                }
+            }
+        }
+        let hole = r.via_diameter / 2 + r.plane_clearance + MIN_FILL_WIDTH / 2;
+        for fill in fills {
+            for pad in &board.pads {
+                if pad.net != Some(fill.net) || !pad.layers.contains(&fill.layer) {
+                    continue;
+                }
+                via_extra.resize(grid.len(), 0);
+                for (_, end) in fill.spokes(pad, r.thermal_gap) {
+                    for c in grid.cells_within(end, hole, 0) {
+                        for l in 0..grid.nl {
+                            let e = &mut via_extra[(c + l * plane) as usize];
+                            *e = (*e).max(options.via_at_spoke_cost * SCALE as u32);
+                        }
                     }
                 }
             }
@@ -151,6 +191,7 @@ impl PadBans {
         Self {
             via,
             wide,
+            via_extra,
             own_via,
             wide_cells,
         }
@@ -236,7 +277,8 @@ impl Congestion {
         grid.via_penalty[c] = if self.banned(&self.bans.via, c) {
             INF
         } else {
-            vp.min(MAX_CELL_COST) as u32
+            let extra = self.bans.via_extra.get(c).copied().unwrap_or(0);
+            vp.min(MAX_CELL_COST) as u32 + extra
         };
     }
 

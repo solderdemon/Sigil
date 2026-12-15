@@ -30,7 +30,12 @@ Order matters: each step unblocks the next.
    - [x] DSN → Board: boundary polygon, layers, padstacks (rect/circle/polygon/path, per layer),
          components with placement + rotation + side, nets, net classes, rules, pre-routed wiring
    - [x] DSN keep-outs (`keepout`, `via_keepout`, `wire_keepout`; [ADR-0008](docs/adr/0008-keepouts-and-existing-copper.md))
-   - [ ] Typed clearances (`smd_smd`); copper planes (`plane`), still silently ignored
+   - [x] Copper planes (`plane`, [ADR-0010](docs/adr/0010-copper-planes.md)): real fill in the
+         DRC, pads connected to planes on `power` layers. `smd_smd` is pad-to-pad, i.e.
+         placement: nothing to do for routing
+   - [ ] Planes: use pours on signal layers as connections (tracks may cut them); recognise
+         full zones on inner layers marked `signal` (today `--plane-layer`); convergence on
+         dense PGA boards (about half of the seeds leave cut-off pads or conflicts)
    - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
          stay bounding boxes — needed for a DRC that agrees with KiCad
    - [ ] Pads on the back side: implemented (mirror + layer flip) but no test board has any
@@ -455,3 +460,16 @@ Order matters: each step unblocks the next.
   z80 69 s / 169 vias, m68k 737 s / 298 vias; fastroute 0.2.0 z80 117 s / 189, m68k 600 s / 291;
   Sigil 2.4 s / 220 and 9.3 s / 215, `-a 10` 15 s / 181 and 81 s / 177. With the board's rules
   given, fastroute gets z80 to 150 vias. Next: the open items under "Model correctness".
+- 2026-12-15 — Copper planes (ADR-0010). `(plane …)` was dropped: signal tracks went across
+  power layers and GND was joined by tracks. Now: no tracks on plane layers, each pad goes to
+  its plane by the nearest via, the DRC computes the real fill (KiCad's default gaps and thermal
+  spokes), and nets cut off by foreign vias are rerouted. Vias now avoid small SMD pads on every
+  board (tairakb 71 → 0 in pads, Protein ~70 → ~2, same routability within noise). z80 and m68k
+  copper identical; 4-layer fixtures −20…−30 % length; GPU = CPU on two plane boards. Also fixed: a
+  panic in `smooth` on chains that return to a point (4 of the Freerouting fixtures). Judged
+  by KiCad 10 on m68k with GND / +5V planes inside (two signal layers left, a hard case):
+  `-a 10` 139/139 nets, 0 unconnected in both DRCs, 8 starved thermals; single seeds are
+  often not complete. Learned: our first version said "0 unconnected" where KiCad found 10 —
+  the DSN has no zone settings, so the fill must assume KiCad's defaults. KiCad also reports
+  10–20 edge errors there: its board asks for more than our 0.3 mm edge clearance, which the
+  DSN does not carry either. Next: edge clearance as a CLI option, open items above.

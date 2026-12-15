@@ -33,6 +33,9 @@ impl<S: WavefrontSolver> Router<S> {
             /// Connections not searched yet (only with `RouteOptions::connections`).
             conns: Vec<(usize, usize)>,
             paths: Vec<Vec<CellIdx>>,
+            /// Nets with planes: the next terminal to connect; `tree` is what is
+            /// connected beside the first plane terminal. `0` for other nets.
+            next: usize,
             failed: bool,
         }
         let via_cost = self.options.via_cost;
@@ -41,6 +44,16 @@ impl<S: WavefrontSolver> Router<S> {
             .iter()
             .map(|&k| {
                 let t = &nets[k].terminals;
+                if nets[k].planes > 0 {
+                    return Run {
+                        tree: Vec::new(),
+                        remaining: Vec::new(),
+                        conns: Vec::new(),
+                        paths: Vec::new(),
+                        next: 1,
+                        failed: false,
+                    };
+                }
                 Run {
                     tree: t[0].clone(),
                     remaining: if connections {
@@ -54,6 +67,7 @@ impl<S: WavefrontSolver> Router<S> {
                         Vec::new()
                     },
                     paths: Vec::new(),
+                    next: 0,
                     failed: false,
                 }
             })
@@ -89,7 +103,13 @@ impl<S: WavefrontSolver> Router<S> {
                 let k = chunk[j];
                 let (id, margin, t) = (nets[k].id, nets[k].margin, &nets[k].terminals);
                 let first = reqs.len();
-                if connections {
+                if run.next > 0 {
+                    if run.next < t.len() {
+                        reqs.push(
+                            self.plane_request(grid, &nets[k], run.next, &run.tree, margin, false),
+                        );
+                    }
+                } else if connections {
                     for &(a, b) in &run.conns {
                         reqs.push(
                             self.connection_request(grid, id, &t[a], &t[b], via_cost, margin),
@@ -124,6 +144,11 @@ impl<S: WavefrontSolver> Router<S> {
             if !retry.is_empty() {
                 let mut again = Vec::with_capacity(retry.len());
                 for &i in &retry {
+                    let (run, net) = (&runs[owner[i]], &nets[chunk[owner[i]]]);
+                    if run.next > 0 {
+                        reqs[i] =
+                            self.plane_request(grid, net, run.next, &run.tree, net.margin, true);
+                    }
                     reqs[i].window = None;
                     again.extend(snapshot(grid, cong, chunk[owner[i]], &[&reqs[i]]));
                 }
@@ -141,7 +166,7 @@ impl<S: WavefrontSolver> Router<S> {
                 if run.failed {
                     continue;
                 }
-                if connections {
+                if connections || run.next > 0 {
                     // Nearest cell of the far terminal; ties by cell index, as in `route_net`.
                     let Some(&target) = reqs[i]
                         .targets
@@ -153,6 +178,11 @@ impl<S: WavefrontSolver> Router<S> {
                     match p.local(target).filter(|&t| f[t as usize] != INF) {
                         Some(t) => run.paths.push(p.backtrace(f, t)),
                         None => run.failed = true,
+                    }
+                    if run.next > 0 && !run.failed {
+                        run.tree.extend(run.paths.last().into_iter().flatten());
+                        run.tree.extend(&nets[chunk[j]].terminals[run.next]);
+                        run.next += 1;
                     }
                     continue;
                 }

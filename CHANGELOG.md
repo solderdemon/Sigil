@@ -5,6 +5,12 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Sigil JSON: optional `planes` (copper zones: `net`, `layer`, `outline`, `holes`; ADR-0010)
+  and `rules.plane_clearance` / `rules.thermal_gap` (default 0.5 mm). `dsnToJson` fills
+  `planes`; `routeJson` connects nets to planes on layers of kind `plane` and draws no
+  tracks there; `drcJson` counts the real fill as a connection and has a new warning
+  `starved_thermal`.
+- Vias avoid small SMD pads of their own net (a cost, not a ban).
 - Sigil JSON: optional `keepouts` (ADR-0008). `dsnToJson` fills it from DSN keep-outs;
   `routeJson` respects it; `drcJson` reports the new issue kind `keepout`.
 

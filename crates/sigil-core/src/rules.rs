@@ -17,6 +17,23 @@ pub struct DesignRules {
     /// Minimum via ring: `(diameter - drill) / 2`.
     #[cfg_attr(feature = "serde", serde(default = "default_annular_ring"))]
     pub min_annular_ring: Nm,
+    /// Gap between a plane (zone) and copper of other nets, where the nets do not ask for
+    /// more. A DSN does not carry it.
+    #[cfg_attr(feature = "serde", serde(default = "default_plane_clearance"))]
+    pub plane_clearance: Nm,
+    /// Gap around a pad of the plane's own net, bridged by thermal spokes.
+    #[cfg_attr(feature = "serde", serde(default = "default_thermal_gap"))]
+    pub thermal_gap: Nm,
+}
+
+/// KiCad's default zone clearance. A plane that really has less only connects better.
+pub fn default_plane_clearance() -> Nm {
+    mm(0.5)
+}
+
+/// KiCad's default thermal relief gap.
+pub fn default_thermal_gap() -> Nm {
+    mm(0.5)
 }
 
 /// Copper to board edge. Specctra DSN has no such rule; 0.3 mm is the usual minimum of
@@ -46,6 +63,8 @@ impl Default for DesignRules {
             edge_clearance: default_edge_clearance(),
             hole_to_hole: default_hole_to_hole(),
             min_annular_ring: default_annular_ring(),
+            plane_clearance: default_plane_clearance(),
+            thermal_gap: default_thermal_gap(),
         }
     }
 }

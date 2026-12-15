@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sigil_core::{
-    Board,
+    Board, LayerKind,
     drc::{self, DrcReport, IssueKind, ItemKind},
     mm,
     quality::{self, Thresholds},
@@ -84,6 +84,22 @@ struct RouteArgs {
     /// Layer-change cost in grid cells.
     #[arg(long, default_value_t = RouteOptions::default().via_cost)]
     via_cost: u32,
+    /// Layer-change cost in grid cells for nets with a plane layer.
+    #[arg(long, default_value_t = RouteOptions::default().plane_via_cost)]
+    plane_via_cost: u32,
+    /// Extra cost (in grid cells) of a via in a small SMD pad.
+    #[arg(long, default_value_t = RouteOptions::default().via_in_pad_cost)]
+    via_in_pad_cost: u32,
+    /// Extra cost (in grid cells) of a via that takes a thermal spoke from a pad.
+    #[arg(long, default_value_t = RouteOptions::default().via_at_spoke_cost)]
+    via_at_spoke_cost: u32,
+    /// Treat this layer as a power / ground plane: no tracks on it, and its zones connect
+    /// their nets. For boards whose plane layers are marked `signal`. Repeatable.
+    #[arg(long, value_name = "LAYER")]
+    plane_layer: Vec<String>,
+    /// Clearance of the planes (zones) in mm; a DSN does not say it. Default: KiCad's.
+    #[arg(long)]
+    plane_clearance_mm: Option<f64>,
     /// PathFinder iteration budget.
     #[arg(long, default_value_t = 40)]
     max_iterations: u32,
@@ -164,6 +180,9 @@ impl RouteArgs {
         RouteOptions {
             pitch: self.pitch_mm.map(mm),
             via_cost: self.via_cost,
+            plane_via_cost: self.plane_via_cost,
+            via_in_pad_cost: self.via_in_pad_cost,
+            via_at_spoke_cost: self.via_at_spoke_cost,
             max_iterations: self.max_iterations,
             wrong_way_cost: self.wrong_way_cost,
             cleanup_passes: self.cleanup_passes,
@@ -578,11 +597,20 @@ struct Routed {
 /// Route `board` with `args`; with `--attempts N > 1`, N independent attempts
 /// ([`sigil_router::optimize::variants`]) run on CPU threads (`--jobs`) and the best one by
 /// [`quality::best`] wins. GPU attempts run one after another (one device).
-fn route_best(board: Board, args: &RouteArgs) -> Result<Routed> {
+fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+    for name in &args.plane_layer {
+        let Some(layer) = board.layers.iter_mut().find(|l| l.name == *name) else {
+            bail!("--plane-layer: no layer {name}");
+        };
+        layer.kind = LayerKind::Plane;
+    }
+    if let Some(c) = args.plane_clearance_mm {
+        board.rules.plane_clearance = mm(c);
+    }
     let n = args.attempts.max(1);
     let backend = match args.backend {
         // The CPU is faster today: z80 2.2 s vs 34 s on the GPU, m68k 9.6 s vs 203 s

@@ -51,6 +51,7 @@ against (via count, total length, DRC).
 | 2026-12-15 | 0.1 keep-outs + existing copper | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.3 s | — | ADR-0008; identical output on both boards (neither has keep-outs or copper): `-a 10` 181 vias, 9 203 mm; m68k 215 vias, `-a 10` 177. GPU not re-timed |
 | 2026-12-15 | 0.1 `engine.rs` split into modules | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.4 s | — | refactoring only: byte-identical output on z80 and m68k, same speed (one thread, CPU time: 4.4 s before and after). GPU checked on the demo board only |
 | 2026-12-15 | 0.1 fine-pitch escapes | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.3 s | — | byte-identical on z80 and m68k (no sealed pads); ADR-0009. Third-party DAC2020 bm01 (TQFP, 0.5 mm pitch): 63 → 99 / 99 nets, 160 vias, 1.2 s, `-a 10` 131 vias |
+| 2026-12-15 | 0.1 copper planes | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.3 s | — | ADR-0010; identical copper on both boards (no planes and no SMD pads in them); m68k 215 vias, 26 431 mm, 9.3 s |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

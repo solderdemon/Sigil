@@ -1,8 +1,8 @@
 //! Per-net routing state: what has to be connected and the copper found so far.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use sigil_core::{Board, LayerId, NetId, Nm};
+use sigil_core::{Board, Fill, LayerId, NetId, Nm};
 
 use super::{
     congestion::{Congestion, PadBans},
@@ -15,9 +15,14 @@ use crate::{
     grid::{NO_OWNER, Stroke, existing_copper},
 };
 
+#[derive(Clone)]
 pub(super) struct NetState {
     pub(super) id: NetId,
     pub(super) terminals: Vec<Vec<CellIdx>>,
+    /// The first `planes` terminals are parts of planes with the pads on them, cells in
+    /// ascending order. If there are any, the other terminals are connected to the first
+    /// one by one (`search::plane_request`) instead of by a growing tree.
+    pub(super) planes: usize,
     /// Copper from sealed pads to the terminal cells that stand for them.
     pub(super) escapes: Vec<Escape>,
     pub(super) paths: Vec<Vec<CellIdx>>,
@@ -57,6 +62,7 @@ pub(super) fn net_states(
     board: &Board,
     bans: &PadBans,
     options: &RouteOptions,
+    fills: &[Fill],
 ) -> Vec<NetState> {
     let mut order: Vec<NetId> = board.nets.iter().map(|n| n.id).collect();
     let seed = options.seed;
@@ -68,7 +74,7 @@ pub(super) fn net_states(
         (hp * (unit(seed, n.0 as u64) - 0.5).exp2()) as i64
     });
     let escapes = escapes(grid, board, bans);
-    let mut terminals = terminals(grid, board, bans, &escapes);
+    let mut terminals = terminals(grid, board, bans, &escapes, fills);
     let mut by_net: HashMap<NetId, Vec<Escape>> = HashMap::new();
     for (k, pad) in board.pads.iter().enumerate() {
         if let (Some(net), Some(e)) = (pad.net, escapes.get(&k)) {
@@ -77,9 +83,14 @@ pub(super) fn net_states(
     }
     order
         .into_iter()
-        .map(|id| NetState {
+        .map(|id| {
+            let t = terminals.remove(&id).unwrap_or_default();
+            (id, t.planes, t.groups)
+        })
+        .map(|(id, planes, terminals)| NetState {
             id,
-            terminals: terminals.remove(&id).unwrap_or_default(),
+            terminals,
+            planes,
             escapes: by_net.remove(&id).unwrap_or_default(),
             paths: Vec::new(),
             fp: Vec::new(),
@@ -97,16 +108,21 @@ pub(super) fn net_states(
 /// tracks and vias on `board` already join are one group, which also has the cells on that
 /// copper where a new track can end: centre inside the copper (so the joint is a real
 /// overlap, not a graze) and far enough from other nets.
+///
+/// On plane layers the same goes for the parts of a fill: what lies on one part is one
+/// group, with the cells where a via lands on it. The biggest part of a plane is a group
+/// of its own when no pad is on it. These groups come first.
 fn terminals(
     grid: &RoutingGrid,
     board: &Board,
     bans: &PadBans,
     escapes: &HashMap<usize, Vec<Escape>>,
-) -> HashMap<NetId, Vec<Vec<CellIdx>>> {
-    let groups = if board.tracks.is_empty() && board.vias.is_empty() {
+    fills: &[Fill],
+) -> HashMap<NetId, Terminals> {
+    let groups = if board.tracks.is_empty() && board.vias.is_empty() && fills.is_empty() {
         (0..board.pads.len()).collect()
     } else {
-        sigil_core::drc::connected_groups(board)
+        sigil_core::drc::connected_groups(board, fills)
     };
     let mut out: HashMap<NetId, Vec<Vec<CellIdx>>> = HashMap::new();
     // Group label → position in the net's list.
@@ -140,11 +156,59 @@ fn terminals(
                 && (!wide || [NO_OWNER, s.net.0].contains(&bans.wide[c as usize]))
         }));
     }
-    for cells in out.values_mut().flatten() {
-        let mut seen = HashSet::new();
-        cells.retain(|&c| seen.insert(c));
+    // Positions of the groups that are on a plane, per net.
+    let mut on_plane: HashMap<NetId, BTreeSet<usize>> = HashMap::new();
+    let mut first = board.pads.len() + board.tracks.len() + board.vias.len();
+    for fill in fills {
+        let list = out.entry(fill.net).or_default();
+        let mut cells: Vec<Vec<CellIdx>> = vec![Vec::new(); fill.parts()];
+        let plane = grid.nx * grid.ny;
+        for c in (0..plane).map(|c| c + fill.layer.0 as u32 * plane) {
+            let via = [NO_OWNER, fill.net.0].contains(&bans.via[c as usize]);
+            if via && grid.passable(c, fill.net.0) {
+                if let Some(part) = fill.part_at(grid.center_of(c).0) {
+                    cells[part].push(c);
+                }
+            }
+        }
+        for (part, cells) in cells.into_iter().enumerate() {
+            let g = groups[first + part];
+            // Islands without a pad are dead copper.
+            if cells.is_empty() || !(at.contains_key(&g) || fill.main_part() == Some(part)) {
+                continue;
+            }
+            let k = *at.entry(g).or_insert(list.len());
+            if k == list.len() {
+                list.push(Vec::new());
+            }
+            list[k].extend(cells);
+            on_plane.entry(fill.net).or_default().insert(k);
+        }
+        first += fill.parts();
     }
-    out
+    out.into_iter()
+        .map(|(net, mut groups)| {
+            for cells in &mut groups {
+                let mut seen = HashSet::new();
+                cells.retain(|&c| seen.insert(c));
+            }
+            let on_plane = on_plane.remove(&net).unwrap_or_default();
+            let planes = on_plane.len();
+            for (to, from) in on_plane.into_iter().enumerate() {
+                // `from` ascends, so it is never one of the groups already moved.
+                groups.swap(to, from);
+                groups[to].sort_unstable();
+            }
+            (net, Terminals { groups, planes })
+        })
+        .collect()
+}
+
+/// The terminals of a net; see [`NetState`].
+#[derive(Default)]
+struct Terminals {
+    groups: Vec<Vec<CellIdx>>,
+    planes: usize,
 }
 
 /// Cells whose centre lies in the copper of `s`; for a via only the one at its centre.

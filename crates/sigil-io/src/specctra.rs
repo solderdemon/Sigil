@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 
 use sigil_core::{
-    Board, DesignRules, Keepout, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape, Point,
-    Rect, Track, Via,
+    Board, DesignRules, Keepout, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape, Plane,
+    Point, Rect, Track, Via,
 };
 
 use crate::{
@@ -367,6 +367,8 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         }
     }
 
+    read_planes(structure, &ctx, &mut net_by_name, &mut board)?;
+
     // Pre-routed copper.
     if let Some(wiring) = root.child("wiring") {
         // Copper of no (known) net cannot be a track in the model, but it is in the way.
@@ -407,6 +409,62 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         });
     }
     Ok(board)
+}
+
+/// `(plane NET (polygon LAYER 0 x y …) (window (polygon …))…)`: KiCad writes every copper
+/// zone this way, on power and on signal layers.
+fn read_planes(
+    structure: &Sexpr,
+    ctx: &Ctx,
+    net_by_name: &mut HashMap<String, NetId>,
+    board: &mut Board,
+) -> Result<(), IoError> {
+    let ring = |pts: &[(f64, f64)]| -> Vec<Point> {
+        let mut ring: Vec<Point> = pts.iter().map(|&(x, y)| ctx.frame.pt(x, y)).collect();
+        if ring.first() == ring.last() {
+            ring.pop();
+        }
+        ring
+    };
+    for plane in structure.children("plane") {
+        let name = plane.atom(0).unwrap_or_default();
+        let shape = plane.args().iter().find(|s| {
+            matches!(
+                s.head(),
+                Some("polygon" | "rect" | "path" | "circle" | "qarc")
+            )
+        });
+        let geom = shape.map(parse_geom).transpose()?.flatten();
+        let Some((layer, Geom::Points { pts, .. })) = geom else {
+            // Without its plane the net is routed with tracks: worse, not wrong.
+            tracing::warn!(net = name, "plane without a polygon ignored");
+            continue;
+        };
+        let Some(layer) = ctx.layer(&layer) else {
+            tracing::warn!(net = name, layer, "plane on an unknown layer ignored");
+            continue;
+        };
+        let mut holes = Vec::new();
+        for shape in plane.children("window").filter_map(|w| w.args().first()) {
+            if let Some((_, Geom::Points { pts, .. })) = parse_geom(shape)? {
+                holes.push(ring(&pts));
+            }
+        }
+        // A net without pins is not in `(network …)`, but its copper is in the way of
+        // the other planes on the layer.
+        let net = *net_by_name.entry(name.to_string()).or_insert_with(|| {
+            let id = NetId(board.nets.len() as u32 + 1);
+            board.nets.push(Net::new(id, name));
+            id
+        });
+        board.planes.push(Plane {
+            net,
+            layer,
+            outline: ring(&pts),
+            holes,
+        });
+    }
+    Ok(())
 }
 
 /// A keep-out in the coordinates of its image (or of the board, in `(structure …)`).

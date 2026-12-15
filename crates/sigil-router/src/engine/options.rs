@@ -8,6 +8,17 @@ pub struct RouteOptions {
     pub pitch: Option<Nm>,
     /// Cost of a layer change, in free cells.
     pub via_cost: u32,
+    /// Cost of a layer change, in free cells, for nets that have a plane layer. Lower than
+    /// `via_cost`: a pad should get its own short way into the plane, not a long track to
+    /// the via of another one.
+    pub plane_via_cost: u32,
+    /// Extra cost, in free cells, of a via in the copper of a small SMD pad of its own
+    /// net, where it would draw the solder off the pad. Not a ban: sometimes it is the
+    /// only way out.
+    pub via_in_pad_cost: u32,
+    /// Extra cost, in free cells, of a via where its hole in a plane takes away a thermal
+    /// spoke of a pad there.
+    pub via_at_spoke_cost: u32,
     /// PathFinder iteration budget (iteration 0 = initial routing).
     pub max_iterations: u32,
     /// Initial weight of present congestion.
@@ -86,6 +97,9 @@ impl Default for RouteOptions {
         Self {
             pitch: None,
             via_cost: 30,
+            plane_via_cost: 10,
+            via_in_pad_cost: 20,
+            via_at_spoke_cost: 30,
             max_iterations: 40,
             present_factor: 0.5,
             present_growth: 1.5,

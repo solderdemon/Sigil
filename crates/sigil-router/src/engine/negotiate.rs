@@ -34,7 +34,7 @@ impl<S: WavefrontSolver> Router<S> {
         // Pairs `(a, b)`, `a < b`, that conflicted with each other in the last iteration.
         let mut pairs: HashSet<(usize, usize)> = HashSet::new();
         for iter in 0..self.options.max_iterations {
-            out.iterations = iter + 1;
+            out.iterations += 1;
             let todo: Vec<usize> = (0..nets.len())
                 .filter(|&k| conflicted[k] || !nets[k].routed)
                 .collect();

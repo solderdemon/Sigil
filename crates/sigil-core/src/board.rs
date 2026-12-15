@@ -1,6 +1,7 @@
 use crate::{
     geom::{Point, Rect},
     keepout::Keepout,
+    plane::Plane,
     rules::DesignRules,
     units::Nm,
 };
@@ -21,7 +22,7 @@ pub struct NetId(pub u32);
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum LayerKind {
     Signal,
-    /// Power/ground plane — not routed through by default.
+    /// Power/ground plane: vias pass, tracks are not allowed.
     Plane,
 }
 
@@ -169,6 +170,13 @@ pub struct Board {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub keepouts: Vec<Keepout>,
+    /// Areas filled with copper of a net (zones). On a [`LayerKind::Plane`] layer the
+    /// router connects the net to them; on a signal layer they only count in the DRC.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub planes: Vec<Plane>,
     /// Routed copper. What is here before routing is fixed: the router keeps it, routes
     /// around it and uses it to connect its own net.
     #[cfg_attr(feature = "serde", serde(default))]

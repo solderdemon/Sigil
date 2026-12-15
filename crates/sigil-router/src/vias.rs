@@ -84,8 +84,10 @@ fn try_merge(
     };
     // Layers with copper of the net at the dropped via (tracks other than the jog, pads).
     let mut need: Vec<(LayerId, sigil_core::Nm)> = Vec::new();
+    // The kept via is in the plane too, so a plane layer needs no track.
     let mut add = |l: LayerId, w| match need.iter_mut().find(|(x, _)| *x == l) {
         Some(e) => e.1 = e.1.max(w),
+        None if board.is_plane_layer(l) => {}
         None => need.push((l, w)),
     };
     for t in tracks.iter() {

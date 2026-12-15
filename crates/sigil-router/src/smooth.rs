@@ -349,6 +349,10 @@ fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point], ends: &Ends) ->
     while i < n {
         let mut taken = None;
         'far: for j in (i + 2..=n).rev() {
+            // A chain that comes back to the same point: nothing to connect.
+            if pts[i] == pts[j] {
+                continue;
+            }
             for cand in octilinear(pts[i], pts[j]) {
                 let l: f64 = cand.windows(2).map(|w| len(w[0], w[1])).sum();
                 if l >= acc[j] - acc[i] - 1.0 {
@@ -480,6 +484,15 @@ mod tests {
         let diag = (mm(8.0) as f64 * std::f64::consts::SQRT_2).round() as Nm;
         assert!((st.length_after - diag).abs() < 10, "{st:?}");
         assert_eq!(tracks.len(), 1);
+    }
+
+    /// Found on a real board (Freerouting's Issue1133 fixture): it used to panic.
+    #[test]
+    fn a_chain_that_returns_to_a_point_is_fine() {
+        let b = board(vec![pad(2.0, 2.0, 1)]);
+        let loop_ = [(2.0, 2.0), (6.0, 2.0), (6.0, 6.0), (2.0, 6.0), (2.0, 2.0)];
+        let (tracks, _) = smoothed(&b, polyline(&loop_));
+        assert!(tracks.iter().all(|t| t.start != t.end));
     }
 
     #[test]

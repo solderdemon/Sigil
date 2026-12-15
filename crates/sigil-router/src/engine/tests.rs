@@ -665,3 +665,126 @@ fn fine_pitch_pins_are_reached_off_the_grid() {
         }
     }
 }
+
+fn plane(net: u32, layer: u8) -> sigil_core::Plane {
+    sigil_core::Plane {
+        net: NetId(net),
+        layer: LayerId(layer),
+        outline: keepout((0.0, 20.0), (0.0, 20.0), vec![]).outline,
+        holes: vec![],
+    }
+}
+
+/// Four layers, GND and VCC inside, SMD pads of both on top and bottom, signals between.
+fn board_with_planes() -> Board {
+    let mut b = board(4);
+    b.nets = ["GND", "VCC", "A", "B", "C"]
+        .iter()
+        .enumerate()
+        .map(|(i, n)| Net::new(NetId(i as u32 + 1), *n))
+        .collect();
+    for (layer, net) in [(1, 1), (2, 2)] {
+        b.layers[layer as usize].kind = sigil_core::LayerKind::Plane;
+        b.planes.push(plane(net, layer));
+    }
+    for (k, x) in [3.0, 7.0, 11.0, 16.0].into_iter().enumerate() {
+        let side = if k % 2 == 0 { 0 } else { 3 };
+        b.pads.push(pad(x, 4.0, 1, side));
+        b.pads.push(pad(x, 15.0, 2, side));
+        if k < 3 {
+            b.pads.push(pad(x, 8.0, 3 + k as u32, 0));
+            b.pads.push(pad(17.0 - x, 12.0, 3 + k as u32, 3));
+        }
+    }
+    b
+}
+
+/// Every pad gets its own short way into its plane, no track is on a plane layer, and the
+/// vias are beside the SMD pads.
+#[test]
+fn pads_connect_to_their_plane() {
+    let b = board_with_planes();
+    let res = route(&b, RouteOptions::default());
+    assert_eq!(res.failed, vec![]);
+    assert_drc_clean(&b, &res);
+    assert!(res.tracks.iter().all(|t| !b.is_plane_layer(t.layer)));
+    for net in [1, 2] {
+        let net = NetId(net);
+        assert_eq!(res.vias.iter().filter(|v| v.net == net).count(), 4);
+        let tracks: Vec<Track> = (res.tracks.iter().filter(|t| t.net == net))
+            .cloned()
+            .collect();
+        let length = sigil_core::board::tracks_length(&tracks);
+        assert!(length < mm(8.0), "{net:?}: {length}");
+    }
+    for v in &res.vias {
+        let gap = |p: &Pad| p.shape.distance(p.at, v.at);
+        assert!(b.pads.iter().all(|p| gap(p) >= mm(0.3) as f64), "{v:?}");
+    }
+
+    // The same copper without the planes is open.
+    let mut bare = b.clone();
+    bare.planes.clear();
+    res.apply(&mut bare);
+    assert_eq!(drc::check(&bare).unconnected, 6);
+}
+
+/// A net with one pad and a plane still needs its via; a through-hole pad needs nothing.
+#[test]
+fn one_pad_and_a_plane() {
+    let mut b = board_with_planes();
+    b.pads = vec![pad(5.0, 5.0, 1, 0), pad(9.0, 9.0, 2, 0)];
+    b.pads[1].layers = (0..4).map(LayerId).collect();
+    let res = route(&b, RouteOptions::default());
+    assert_eq!(res.routed, [NetId(1)]);
+    assert_eq!(res.vias.len(), 1);
+}
+
+/// A plane cut in two by its outline: the pads on the island are joined to the rest by a
+/// track on another layer.
+#[test]
+fn split_planes_are_joined() {
+    let mut b = board_with_planes();
+    let through = |x, y, net| Pad {
+        layers: (0..4).map(LayerId).collect(),
+        ..pad(x, y, net, 0)
+    };
+    b.pads = vec![through(4.0, 10.0, 1), through(16.0, 10.0, 1)];
+    b.planes[0].holes = vec![keepout((9.0, 11.0), (-1.0, 21.0), vec![]).outline];
+    let mut open = b.clone();
+    assert_eq!(drc::check(&open).unconnected, 1);
+    let res = route(&b, RouteOptions::default());
+    assert_drc_clean(&b, &res);
+    res.apply(&mut open);
+    assert!(open.tracks.iter().all(|t| !b.is_plane_layer(t.layer)));
+}
+
+/// Nets with planes are routed the same in lockstep (GPU) batches and on threads.
+#[test]
+fn planes_match_in_every_mode() {
+    let b = board_with_planes();
+    for (margin, connections) in [(None, false), (Some(3), false), (None, true)] {
+        let options = RouteOptions {
+            window_margin: margin,
+            connections,
+            ..Default::default()
+        };
+        let want = route(&b, options.clone());
+        assert_eq!(want.failed, vec![]);
+        let lockstep = crate::SweepSolver {
+            batched: true,
+            ..Default::default()
+        };
+        let got = pollster::block_on(Router::new(lockstep, options.clone()).route(&b)).unwrap();
+        let threads = pollster::block_on(
+            Router::new(CpuSolver::default(), options)
+                .with_executor(Arc::new(Threads(3)))
+                .route(&b),
+        )
+        .unwrap();
+        for other in [got, threads] {
+            assert_eq!(other.tracks, want.tracks, "{margin:?} {connections}");
+            assert_eq!(other.vias, want.vias, "{margin:?} {connections}");
+        }
+    }
+}

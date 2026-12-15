@@ -31,6 +31,10 @@
 //!   are never moved. Pads they already join are one terminal, and their own net may
 //!   connect anywhere on them (see `nets::terminals`).
 //! * Keep-out areas are hard for every net: blocked cells for tracks, bans for vias.
+//! * Layers that are power or ground planes are closed to tracks; vias pass. A net with a
+//!   plane there does not grow a tree: each pad is connected to the plane, or to copper of
+//!   the net that already is, whichever is nearer (see `nets::terminals`, ADR-0010).
+//!   Pours on signal layers are ignored: tracks of other nets may cut them up.
 //!
 //! TODO(phase 1): track–track footprints test cell centres only; a track end next to
 //! another net's segment can be up to ~16 µm short (see `RoutingGrid::track_keepout`).
@@ -63,7 +67,7 @@ mod workers;
 
 use std::sync::Arc;
 
-use sigil_core::{Board, Nm};
+use sigil_core::{Board, Fill, LayerId, NetId, Nm};
 use tracing::{debug, info};
 
 use crate::{RouteError, RoutingGrid, WavefrontSolver, parallel::Executor};
@@ -74,7 +78,11 @@ pub use options::{RouteOptions, RouteResult};
 
 use congestion::{Congestion, PadBans};
 use geometry::emit_geometry;
-use nets::{NetState, net_states};
+use nets::{NetState, install, net_states};
+use workers::Worker;
+
+/// How often the planes are checked for pads cut off by the vias of other nets.
+const PLANE_ROUNDS: u32 = 4;
 
 /// Fixed-point scale of the cost of one free cell.
 const SCALE: f32 = 10.0;
@@ -104,8 +112,9 @@ impl<S: WavefrontSolver> Router<S> {
 
     pub async fn route(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         let mut grid = prepare_grid(board, &self.options, self.solver.name())?;
-        let bans = PadBans::new(&grid, board);
-        let mut nets = net_states(&grid, board, &bans, &self.options);
+        let fills = Fill::on_plane_layers(board);
+        let bans = PadBans::new(&grid, board, &self.options, &fills);
+        let mut nets = net_states(&grid, board, &bans, &self.options, &fills);
         let mut cong = Congestion::new(&mut grid, bans, self.options.present_factor);
         let mut out = RouteResult {
             grid_cells: grid.len() as u64,
@@ -113,7 +122,7 @@ impl<S: WavefrontSolver> Router<S> {
         };
         let mut workers = self.fork_workers(&grid, &cong);
 
-        let conflicted = self
+        let mut conflicted = self
             .negotiate(
                 &mut grid,
                 board,
@@ -123,6 +132,16 @@ impl<S: WavefrontSolver> Router<S> {
                 &mut out,
             )
             .await?;
+        self.settle_planes(
+            &mut grid,
+            board,
+            &mut nets,
+            &mut conflicted,
+            &mut cong,
+            &mut workers,
+            &mut out,
+        )
+        .await?;
         if conflicted.iter().all(|&c| !c) && nets.iter().all(|n| n.routed) {
             self.cleanup_vias(
                 &mut grid,
@@ -133,10 +152,111 @@ impl<S: WavefrontSolver> Router<S> {
                 &mut out,
             )
             .await?;
+            // The clean-up moves vias, too.
+            self.settle_planes(
+                &mut grid,
+                board,
+                &mut nets,
+                &mut conflicted,
+                &mut cong,
+                &mut workers,
+                &mut out,
+            )
+            .await?;
         }
         emit(&grid, board, &nets, &conflicted, &self.options, &mut out);
         out.sweep = self.solver.sweep_stats();
         Ok(out)
+    }
+
+    /// Vias of other nets make holes in the planes. Look at what is left of them, and
+    /// route the nets with pads that were cut off again, with the terminals that the planes
+    /// have now; repeat while it helps.
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_planes(
+        &mut self,
+        grid: &mut RoutingGrid,
+        board: &Board,
+        nets: &mut [NetState],
+        conflicted: &mut Vec<bool>,
+        cong: &mut Congestion,
+        workers: &mut [Worker],
+        out: &mut RouteResult,
+    ) -> Result<(), RouteError> {
+        if nets.iter().all(|n| n.planes == 0) {
+            return Ok(());
+        }
+        let mut missing = missing(grid, board, nets, conflicted);
+        for round in 0..PLANE_ROUNDS {
+            let cut: Vec<usize> = (0..nets.len())
+                .filter(|&k| nets[k].planes > 0 && nets[k].routed && !conflicted[k])
+                .filter(|&k| missing.nets.contains(&nets[k].id))
+                .collect();
+            if cut.is_empty() {
+                break;
+            }
+            info!(
+                round,
+                nets = cut.len(),
+                missing = missing.connections,
+                "planes cut up"
+            );
+            let before = (nets.to_vec(), conflicted.clone());
+            let fills = Fill::on_plane_layers(&missing.routed);
+            let mut now = net_states(grid, board, &cong.bans, &self.options, &fills);
+            for &k in &cut {
+                if let Some(i) = now.iter().position(|n| n.id == nets[k].id) {
+                    install(grid, board, cong, &mut nets[k], None);
+                    let n = now.swap_remove(i);
+                    (nets[k].terminals, nets[k].planes) = (n.terminals, n.planes);
+                }
+            }
+            // `present` stays as high as it is, so the other nets hardly move: if they
+            // did, their vias would cut the planes somewhere else.
+            *conflicted = self
+                .negotiate(grid, board, nets, cong, workers, out)
+                .await?;
+            let after = self::missing(grid, board, nets, conflicted);
+            if after.connections >= missing.connections {
+                // No better: put everything back.
+                for (net, old) in nets.iter_mut().zip(before.0) {
+                    let paths = old.routed.then_some(old.paths);
+                    (net.terminals, net.planes) = (old.terminals, old.planes);
+                    install(grid, board, cong, net, paths);
+                }
+                *conflicted = before.1;
+                break;
+            }
+            missing = after;
+        }
+        Ok(())
+    }
+}
+
+/// What the routing so far leaves open, measured by the DRC.
+struct Missing {
+    connections: usize,
+    nets: Vec<NetId>,
+    /// `board` with the copper of the routed, conflict-free nets.
+    routed: Board,
+}
+
+fn missing(grid: &RoutingGrid, board: &Board, nets: &[NetState], conflicted: &[bool]) -> Missing {
+    let mut copper = RouteResult::default();
+    for (net, _) in nets
+        .iter()
+        .zip(conflicted)
+        .filter(|(n, c)| n.routed && !**c)
+    {
+        emit_net(grid, board, net, &mut copper);
+    }
+    let mut routed = board.clone();
+    copper.apply(&mut routed);
+    let report = sigil_core::drc::check(&routed);
+    Missing {
+        connections: report.unconnected,
+        nets: report.incomplete_nets,
+        routed,
     }
 }
 
@@ -180,6 +300,11 @@ fn prepare_grid(
             );
         }
     }
+    // No steps in a plane layer, whatever the cell; layer changes are not affected.
+    for l in (0..grid.nl as usize).filter(|&l| board.is_plane_layer(LayerId(l as u8))) {
+        (grid.dir_extra[2 * l], grid.dir_extra[2 * l + 1]) = (u32::MAX, u32::MAX);
+        grid.diag_extra[l] = u32::MAX;
+    }
     // Per 45° of turn, in grid cost units.
     grid.bend_cost = (options.bend_cost * SCALE / 2.0).round() as u32;
     info!(
@@ -193,6 +318,16 @@ fn prepare_grid(
     Ok(grid)
 }
 
+/// Copper of one net into `out`, as found on the grid.
+fn emit_net(grid: &RoutingGrid, board: &Board, net: &NetState, out: &mut RouteResult) {
+    for path in &net.paths {
+        emit_geometry(grid, board, net.id, path, out);
+    }
+    for e in escape::used(&net.escapes, &net.paths) {
+        out.tracks.extend(e.tracks.iter().cloned());
+    }
+}
+
 /// Copper of the routed, conflict-free nets into `out`, then the geometric post-passes.
 fn emit(
     grid: &RoutingGrid,
@@ -204,12 +339,7 @@ fn emit(
 ) {
     for (k, net) in nets.iter().enumerate() {
         if net.routed && !conflicted[k] {
-            for path in &net.paths {
-                emit_geometry(grid, board, net.id, path, out);
-            }
-            for e in escape::used(&net.escapes, &net.paths) {
-                out.tracks.extend(e.tracks.iter().cloned());
-            }
+            emit_net(grid, board, net, out);
             out.routed.push(net.id);
         } else {
             if conflicted[k] {

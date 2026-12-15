@@ -14,6 +14,9 @@ use crate::{
 /// Inclusive cell box `(x0, y0, x1, y1)`.
 pub(super) type Win = crate::solver::CellBox;
 
+/// Margin (cells) of the window in which a pad looks for its plane.
+const PLANE_MARGIN: u32 = 40;
+
 /// How [`Router::route_net`] searches.
 #[derive(Clone, Copy)]
 pub(super) struct Search {
@@ -55,9 +58,7 @@ impl<S: WavefrontSolver> Router<S> {
     ) -> Spec {
         let mut out = RouteResult::default();
         cong.lift(grid, board, net);
-        let paths = self
-            .route_net(grid, net.id, &net.terminals, search, &mut out)
-            .await;
+        let paths = self.route_net(grid, net, search, &mut out).await;
         cong.put_back(grid, net);
         Spec { paths, out }
     }
@@ -65,11 +66,14 @@ impl<S: WavefrontSolver> Router<S> {
     async fn route_net(
         &mut self,
         grid: &RoutingGrid,
-        net: NetId,
-        terminals: &[Vec<CellIdx>],
+        net: &NetState,
         search: Search,
         out: &mut RouteResult,
     ) -> Result<Option<Vec<Vec<CellIdx>>>, RouteError> {
+        if net.planes > 0 {
+            return self.route_to_planes(grid, net, search, out).await;
+        }
+        let (net, terminals) = (net.id, &net.terminals[..]);
         let Search {
             via_cost,
             margin,
@@ -138,6 +142,110 @@ impl<S: WavefrontSolver> Router<S> {
         Ok(Some(paths))
     }
 
+    /// Connect every terminal of a net with planes to the first one, or to what already is
+    /// connected to it. Short local searches: the plane is nearly everywhere.
+    async fn route_to_planes(
+        &mut self,
+        grid: &RoutingGrid,
+        net: &NetState,
+        search: Search,
+        out: &mut RouteResult,
+    ) -> Result<Option<Vec<Vec<CellIdx>>>, RouteError> {
+        let mut copper: Vec<CellIdx> = Vec::new();
+        let mut paths = Vec::new();
+        for k in 1..net.terminals.len() {
+            let mut req = self.plane_request(grid, net, k, &copper, search.margin, false);
+            let path = loop {
+                let field = self.search_once(grid, &req, search.pathfinder, out).await?;
+                let best = req
+                    .targets
+                    .iter()
+                    .copied()
+                    .min_by_key(|&c| (field.dist[c as usize], c))
+                    .filter(|&c| field.dist[c as usize] != INF);
+                let path = best.map(|target| backtrace(grid, &req, &field, target));
+                self.solver.recycle(field);
+                if path.is_some() || req.window.is_none() {
+                    break path;
+                }
+                req = self.plane_request(grid, net, k, &copper, search.margin, true);
+                out.window_fallbacks += 1;
+            };
+            let Some(path) = path else { return Ok(None) };
+            copper.extend(path.iter().chain(&net.terminals[k]));
+            paths.push(path);
+        }
+        Ok(Some(paths))
+    }
+
+    /// Search from terminal `k` of a net with planes to the nearest point of the first
+    /// plane terminal or of `copper` (what is connected to it so far), in a window around
+    /// the terminal; `everywhere` = on the whole grid, for when that found nothing.
+    pub(super) fn plane_request(
+        &self,
+        grid: &RoutingGrid,
+        net: &NetState,
+        k: usize,
+        copper: &[CellIdx],
+        margin: Option<u32>,
+        everywhere: bool,
+    ) -> WaveRequest {
+        let sources = net.terminals[k].clone();
+        let margin = margin.unwrap_or(PLANE_MARGIN);
+        let mut req = WaveRequest {
+            net: net.id.0,
+            window: (!everywhere).then(|| window(grid, sources.iter(), margin)),
+            sources,
+            via_cost: self.options.plane_via_cost * SCALE as u32,
+            targets: Vec::new(),
+            min_step: SCALE as u32,
+        };
+        let plane = &net.terminals[0];
+        if let Some((x0, y0, x1, y1)) = req.window {
+            // Row by row: a plane has as many cells as the board.
+            for l in 0..grid.nl {
+                for y in y0..=y1 {
+                    let (a, b) = (grid.idx(x0, y, l), grid.idx(x1, y, l));
+                    let from = plane.partition_point(|&c| c < a);
+                    let row = plane[from..].iter().take_while(|&&c| c <= b);
+                    req.targets.extend(row);
+                }
+            }
+            let near = copper.iter().filter(|&&c| req.in_window(grid, c));
+            let near: Vec<CellIdx> = near.copied().collect();
+            req.targets.extend(near);
+            if !req.targets.is_empty() {
+                return req;
+            }
+            req.window = None;
+        }
+        req.targets.extend(plane);
+        req.targets.extend(copper);
+        req
+    }
+
+    /// One search and its counters.
+    async fn search_once(
+        &mut self,
+        grid: &RoutingGrid,
+        req: &WaveRequest,
+        pathfinder: bool,
+        out: &mut RouteResult,
+    ) -> Result<DistanceField, RouteError> {
+        let field = self.solve_one(grid, req).await?;
+        out.expansions += 1;
+        if pathfinder {
+            out.pf_searches += 1;
+            out.pf_window_cells += match req.window {
+                Some((x0, y0, x1, y1)) => {
+                    (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 * grid.nl as u64
+                }
+                None => grid.len() as u64,
+            };
+        }
+        Ok(field)
+    }
+
     /// One search, repeated on the whole grid if no target is inside the window; counts
     /// it in `out`.
     async fn search(
@@ -147,26 +255,12 @@ impl<S: WavefrontSolver> Router<S> {
         pathfinder: bool,
         out: &mut RouteResult,
     ) -> Result<(WaveRequest, DistanceField), RouteError> {
-        let cells = |w: Option<Win>| match w {
-            Some((x0, y0, x1, y1)) => (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 * grid.nl as u64,
-            None => grid.len() as u64,
-        };
-        let mut field = self.solve_one(grid, &req).await?;
-        out.expansions += 1;
-        if pathfinder {
-            out.pf_searches += 1;
-            out.pf_window_cells += cells(req.window);
-        }
+        let mut field = self.search_once(grid, &req, pathfinder, out).await?;
         if req.window.is_some() && req.targets.iter().all(|&t| field.dist[t as usize] == INF) {
             req.window = None;
-            let windowed = std::mem::replace(&mut field, self.solve_one(grid, &req).await?);
-            self.solver.recycle(windowed);
-            out.expansions += 1;
+            let whole = self.search_once(grid, &req, pathfinder, out).await?;
+            self.solver.recycle(std::mem::replace(&mut field, whole));
             out.window_fallbacks += 1;
-            if pathfinder {
-                out.pf_searches += 1;
-                out.pf_window_cells += cells(None);
-            }
         }
         Ok((req, field))
     }

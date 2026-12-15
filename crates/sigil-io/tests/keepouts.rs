@@ -86,3 +86,29 @@ fn prerouted_copper_loads() {
     specctra::apply_ses(&mut again, &specctra::to_ses(&b)).unwrap();
     assert_eq!((&again.tracks, &again.vias), (&b.tracks, &b.vias));
 }
+
+/// Zones load as planes: with windows, on a power layer, and also for a net without pins.
+#[test]
+fn planes_load() {
+    let src = dsn(
+        r#"(plane A (polygon B.Cu 0 0 0 20000 0 20000 -20000 0 -20000 0 0)
+             (window (polygon B.Cu 0 5000 -5000 6000 -5000 6000 -6000)))
+           (plane LONELY (polygon F.Cu 0 1000 -1000 3000 -1000 3000 -3000))"#,
+        "",
+    )
+    .replace("(layer B.Cu (type signal))", "(layer B.Cu (type power))");
+    let b = specctra::dsn_from_str(&src).unwrap();
+    assert!(!b.is_plane_layer(LayerId(0)) && b.is_plane_layer(LayerId(1)));
+    let [a, lonely] = &b.planes[..] else {
+        panic!("{:?}", b.planes)
+    };
+    assert_eq!((a.layer, lonely.layer), (LayerId(1), LayerId(0)));
+    // The closing point is not repeated.
+    assert_eq!(
+        (a.outline.len(), a.holes.len(), a.holes[0].len()),
+        (4, 1, 3)
+    );
+    assert_eq!(a.outline[2], Point::new(mm(20.0), mm(20.0)));
+    assert_eq!(b.net(a.net).unwrap().name, "A");
+    assert_eq!(b.net(lonely.net).unwrap().name, "LONELY");
+}
