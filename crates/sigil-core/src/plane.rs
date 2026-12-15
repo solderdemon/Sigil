@@ -71,6 +71,10 @@ pub const MIN_FILL_WIDTH: Nm = NM_PER_MM / 4;
 const STEP: Nm = NM_PER_MM / 10;
 /// … made coarser where a plane would need more of them than this.
 const MAX_SAMPLES: f64 = 4e6;
+/// Share of the board from which on zones make a layer a plane ([`Board::zone_layers`]).
+const FULL_ZONE: f64 = 0.75;
+/// Samples per axis to measure it.
+const SHARE_SAMPLES: Nm = 64;
 /// Label of a sample without copper.
 const EMPTY: u32 = u32::MAX;
 
@@ -209,8 +213,13 @@ impl Fill {
     /// The fills on layers that are planes ([`LayerKind::Plane`]): no tracks go there, so
     /// routing cannot cut them up as it does a pour on a signal layer.
     pub fn on_plane_layers(board: &Board) -> Vec<Self> {
+        Self::on_layers(board, |l| board.is_plane_layer(l))
+    }
+
+    /// The fills on the layers that `wanted` picks, in the order of `board.planes`.
+    pub fn on_layers(board: &Board, wanted: impl Fn(LayerId) -> bool) -> Vec<Self> {
         (0..board.planes.len())
-            .filter(|&i| board.is_plane_layer(board.planes[i].layer))
+            .filter(|&i| wanted(board.planes[i].layer))
             .map(|i| Self::new(board, i))
             .collect()
     }
@@ -244,11 +253,14 @@ impl Fill {
 
     /// Is `p` on copper of the fill (not only the centre of the pen, as [`Self::part_at`])?
     pub fn covers(&self, p: Point) -> bool {
+        !self.parts_around(p).is_empty()
+    }
+
+    /// The parts whose copper is at `p`.
+    pub fn parts_around(&self, p: Point) -> Vec<usize> {
         let r = MIN_FILL_WIDTH / 2;
         let d = |q: Point| ((q.x - p.x) as f64).hypot((q.y - p.y) as f64) - r as f64;
-        !self
-            .parts_in(Rect::from_center(p, 0, 0).inflate(r), d)
-            .is_empty()
+        self.parts_in(Rect::from_center(p, 0, 0).inflate(r), d)
     }
 
     /// The parts that the thermal spokes of `pad` (of the plane's net, on its layer) reach:
@@ -406,6 +418,40 @@ impl Board {
             .get(l.0 as usize)
             .is_some_and(|l| l.kind == LayerKind::Plane)
     }
+
+    /// Inner signal layers that zones fill: planes in all but the name. KiCad marks every
+    /// layer `signal` unless told otherwise, so the type alone does not find them. On real
+    /// boards a zone covers either nearly all of an inner layer or a small patch of it.
+    pub fn zone_layers(&self) -> Vec<LayerId> {
+        let outer = [0, self.layers.len().saturating_sub(1)];
+        (self.layers.iter().enumerate())
+            .filter(|(i, l)| l.kind == LayerKind::Signal && !outer.contains(i))
+            .map(|(_, l)| l.id)
+            .filter(|&l| self.zone_share(l) >= FULL_ZONE)
+            .collect()
+    }
+
+    /// Share of the board that the outlines of the zones on `layer` cover together.
+    fn zone_share(&self, layer: LayerId) -> f64 {
+        let zones: Vec<&Plane> = self.planes.iter().filter(|p| p.layer == layer).collect();
+        if zones.is_empty() {
+            return 0.0;
+        }
+        let (mut on_board, mut covered) = (0u32, 0u32);
+        let at = |min: Nm, size: Nm, i: Nm| min + size * (2 * i + 1) / (2 * SHARE_SAMPLES);
+        for i in 0..SHARE_SAMPLES * SHARE_SAMPLES {
+            let p = Point::new(
+                at(self.outline.min.x, self.outline.width(), i % SHARE_SAMPLES),
+                at(self.outline.min.y, self.outline.height(), i / SHARE_SAMPLES),
+            );
+            if self.boundary.len() >= 3 && !point_in_polygon(p, &self.boundary) {
+                continue;
+            }
+            on_board += 1;
+            covered += u32::from(zones.iter().any(|z| z.contains(p)));
+        }
+        f64::from(covered) / f64::from(on_board.max(1))
+    }
 }
 
 #[cfg(test)]
@@ -545,5 +591,37 @@ mod tests {
             f.parts_in(Rect::from_center(p(5.0, 5.0), 0, 0), |_| 0.0),
             [0]
         );
+    }
+
+    /// An inner signal layer is a plane when zones cover nearly all of it, one or several
+    /// together; not an outer one, not with a patch, and not once it is marked as a plane.
+    #[test]
+    fn zones_that_fill_an_inner_layer_are_found() {
+        let mut b = Board::with_signal_layers(
+            Rect::new(Point::new(0, 0), Point::new(mm(20.0), mm(10.0))),
+            4,
+        );
+        let zone = |layer, x0, x1| Plane {
+            net: NetId(1),
+            layer: LayerId(layer),
+            outline: rect(x0, 0.0, x1, 10.0),
+            holes: vec![],
+        };
+        b.planes = vec![
+            zone(0, 0.0, 20.0),
+            zone(1, 0.0, 9.0),
+            zone(1, 11.0, 20.0),
+            zone(2, 0.0, 9.0),
+            zone(3, 0.0, 20.0),
+        ];
+        assert_eq!(b.zone_layers(), [LayerId(1)]);
+        // The same zone twice does not count twice.
+        b.planes.push(zone(2, 0.0, 9.0));
+        assert_eq!(b.zone_layers(), [LayerId(1)]);
+        // Only the board itself counts, not its bounding box.
+        b.boundary = rect(0.0, 0.0, 10.0, 10.0);
+        assert_eq!(b.zone_layers(), [LayerId(1), LayerId(2)]);
+        b.layers[1].kind = LayerKind::Plane;
+        assert_eq!(b.zone_layers(), [LayerId(2)]);
     }
 }

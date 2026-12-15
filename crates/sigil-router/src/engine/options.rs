@@ -12,6 +12,13 @@ pub struct RouteOptions {
     /// `via_cost`: a pad should get its own short way into the plane, not a long track to
     /// the via of another one.
     pub plane_via_cost: u32,
+    /// Extra cost, in free cells, of a step on an inner signal layer that zones fill
+    /// ([`Board::zone_layers`]). Nets with a zone there are connected to it as to a plane
+    /// layer, and the others may still cross it where they have to. When that leaves
+    /// connections open, the board is routed again as with `0`, and the result with fewer
+    /// of them counts. `0` = such a layer is a signal layer like any other, and its zones
+    /// connect nothing.
+    pub zone_track_cost: f32,
     /// Extra cost, in free cells, of a via in the copper of a small SMD pad of its own
     /// net, where it would draw the solder off the pad. Not a ban: sometimes it is the
     /// only way out.
@@ -115,6 +122,7 @@ impl Default for RouteOptions {
             pitch: None,
             via_cost: 30,
             plane_via_cost: 10,
+            zone_track_cost: 10.0,
             via_in_pad_cost: 20,
             via_at_spoke_cost: 30,
             add_spokes: true,

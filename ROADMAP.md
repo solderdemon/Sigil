@@ -33,9 +33,12 @@ Order matters: each step unblocks the next.
    - [x] Copper planes (`plane`, [ADR-0010](docs/adr/0010-copper-planes.md)): real fill in the
          DRC, pads connected to planes on `power` layers. `smd_smd` is pad-to-pad, i.e.
          placement: nothing to do for routing
-   - [ ] Planes: use pours on signal layers as connections (tracks may cut them); recognise
-         full zones on inner layers marked `signal` (today `--plane-layer`); convergence on
+   - [ ] Planes: use pours on *outer* layers and partial zones as connections; convergence on
          dense PGA boards (about half of the seeds leave cut-off pads or conflicts)
+   - [x] Full zones on inner layers marked `signal` are used as planes
+         ([ADR-0017](docs/adr/0017-full-zones-on-signal-layers.md))
+   - [x] Vias keep off the holes of through-hole pads of their own net (KiCad `hole_to_hole`):
+         no drills in the DSN, so the hole is taken to be as big as the pad allows
    - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
          stay bounding boxes — needed for a DRC that agrees with KiCad
    - [ ] Pads on the back side: implemented (mirror + layer flip) but no test board has any
@@ -571,3 +574,16 @@ Order matters: each step unblocks the next.
   worse), our count equal to KiCad's in all runs looked at. Learned: a cost for tracks on spokes
   does nothing; islands are the problem. Not checked: time in the browser. Next: full zones on inner
   layers recognised as planes (v9958video: 0 starved instead of 4–8), then pours as connections.
+- 2026-12-15 — Full zones on inner `signal` layers are used as planes (ADR-0017): they connect
+  their nets, and tracks there cost 10 cells more instead of being forbidden. Closing the layers
+  was worse (RoyalBlue54L 8–10 → 23–27 open). Corpus, seeds 0 and 1: open connections dev
+  347 → 346, 352 → 352, holdout 737 and 727 unchanged, 0 boards worse; vias +3 % dev, +0.2 %
+  holdout; time +27 / +19 %. Tracks in the zones −90 % and more on most boards. z80 and m68k
+  byte-identical. KiCad, 4 boards, 3 seeds: 0 open, starved thermals 79 → 31, but 10–20 new
+  `hole_to_hole` errors on rosco_m68k (fixed in the next entry). Learned: the post-passes cut zones, too. Not
+  checked: elsoff in KiCad (stopped for time), real boards on the GPU, time in the browser.
+- 2026-12-15 — No vias at the holes of through-hole pads of their own net. KiCad, rosco_m68k,
+  3 seeds: 10–20 `hole_to_hole` errors → 0, no other errors, 0 open. z80 and m68k the same on 4 seeds.
+  Corpus, seed 0: open connections dev 346 → 346, holdout 737 → 737, vias −0.2 % / same; two dev boards worse
+  (Issue022 0 → 1 open, over 4 seeds 3 → 5; RoyalBlue54L one less open but 2 errors, the same on
+  seeds 1 and 2). Our DRC still cannot see such faults. Next: pours on outer layers.

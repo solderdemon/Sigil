@@ -204,6 +204,19 @@ impl PadBans {
                 }
             }
         }
+        // The same for the holes of through-hole pads. Other nets keep off the copper, which
+        // is farther; a via of the pad's own net is of no use there, the pad is on every
+        // layer. A DSN does not say how big the hole is: at most the pad without its ring.
+        let hole_gap = r.hole_to_hole + r.via_drill / 2 - r.min_annular_ring;
+        let through = |p: &&Pad| grid.nl > 1 && p.layers.len() == grid.nl as usize;
+        for pad in board.pads.iter().filter(through) {
+            // Strictly closer than 1 nm: on the copper itself.
+            for c in grid.cells_near_pad(pad, hole_gap.max(1), 0) {
+                for l in 0..grid.nl {
+                    via[(c + l * plane) as usize] = MULTI;
+                }
+            }
+        }
         for k in &board.keepouts {
             // A through via is on every layer, so one layer of the area is enough.
             if k.vias && (0..grid.nl).any(|l| k.on_layer(LayerId(l as u8))) {

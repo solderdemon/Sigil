@@ -72,7 +72,7 @@ mod workers;
 
 use std::sync::Arc;
 
-use sigil_core::{Board, Fill, LayerId, NetId, Nm};
+use sigil_core::{Board, Fill, LayerId, NetId, Nm, Track, Via};
 use tracing::{debug, info};
 
 use crate::{RouteError, RoutingGrid, WavefrontSolver, parallel::Executor};
@@ -116,8 +116,34 @@ impl<S: WavefrontSolver> Router<S> {
     }
 
     pub async fn route(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
+        let with_zones = self.route_once(board).await?;
+        if zone_layers(board, &self.options).is_empty() {
+            return Ok(with_zones);
+        }
+        let open = |r: &RouteResult| unconnected(board, &r.tracks, &r.vias);
+        let left = open(&with_zones);
+        if left == 0 {
+            return Ok(with_zones);
+        }
+        // A complete board is worth more than whole zones.
+        info!(
+            left,
+            "not complete: again with the zones' layers for tracks"
+        );
+        let cost = std::mem::replace(&mut self.options.zone_track_cost, 0.0);
+        let without = self.route_once(board).await;
+        self.options.zone_track_cost = cost;
+        let without = without?;
+        Ok(if open(&without) < left {
+            without
+        } else {
+            with_zones
+        })
+    }
+
+    async fn route_once(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         let mut grid = prepare_grid(board, &self.options, self.solver.name())?;
-        let fills = Fill::on_plane_layers(board);
+        let fills = plane_fills(board, &self.options);
         let bans = PadBans::new(&grid, board, &self.options, &fills);
         let mut nets = net_states(&grid, board, &bans, &self.options, &fills);
         let mut cong = Congestion::new(&mut grid, bans, self.options.present_factor);
@@ -231,7 +257,7 @@ impl<S: WavefrontSolver> Router<S> {
                 "planes cut up"
             );
             let before = nets.to_vec();
-            let fills = Fill::on_plane_layers(&missing.routed);
+            let fills = plane_fills(&missing.routed, &self.options);
             let mut now = net_states(grid, board, &cong.bans, &self.options, &fills);
             for &k in &cut {
                 if let Some(i) = now.iter().position(|n| n.id == nets[k].id) {
@@ -253,6 +279,21 @@ impl<S: WavefrontSolver> Router<S> {
             missing = after;
         }
         Ok(())
+    }
+}
+
+/// The fills that connect their nets for the router: on plane layers, and on the inner
+/// layers that zones fill.
+fn plane_fills(board: &Board, options: &RouteOptions) -> Vec<Fill> {
+    let zones = zone_layers(board, options);
+    Fill::on_layers(board, |l| board.is_plane_layer(l) || zones.contains(&l))
+}
+
+fn zone_layers(board: &Board, options: &RouteOptions) -> Vec<LayerId> {
+    if options.zone_track_cost > 0.0 {
+        board.zone_layers()
+    } else {
+        Vec::new()
     }
 }
 
@@ -342,6 +383,21 @@ fn prepare_grid(
         (grid.dir_extra[2 * l], grid.dir_extra[2 * l + 1]) = (u32::MAX, u32::MAX);
         grid.diag_extra[l] = u32::MAX;
     }
+    // On a layer full of zones a track cuts the copper, whichever way it runs.
+    for l in zone_layers(board, options) {
+        let (l, extra) = (
+            l.0 as usize,
+            (options.zone_track_cost * SCALE).round() as u32,
+        );
+        info!(
+            layer = board.layers[l].name,
+            "full of zones: used as a plane"
+        );
+        for e in &mut grid.dir_extra[2 * l..2 * l + 2] {
+            *e = e.saturating_add(extra);
+        }
+        grid.diag_extra[l] = grid.diag_extra[l].saturating_add(extra);
+    }
     // Per 45° of turn, in grid cost units.
     grid.bend_cost = (options.bend_cost * SCALE / 2.0).round() as u32;
     info!(
@@ -386,19 +442,19 @@ fn emit(
     if merged > 0 {
         info!(merged, "close vias merged");
     }
-    // Repeated while it gains: moved copper frees room for its neighbours.
-    for pass in 0..if options.smooth { 4 } else { 0 } {
-        let st = crate::smooth::smooth(board, &mut out.tracks, &out.vias);
-        info!(
-            pass,
-            chains = st.chains,
-            rewritten = st.rewritten,
-            before_mm = sigil_core::to_mm(st.length_before),
-            after_mm = sigil_core::to_mm(st.length_after),
-            "smoothing"
-        );
-        if st.rewritten == 0 || st.length_before - st.length_after < sigil_core::mm(1.0) {
-            break;
+    if options.smooth {
+        // Where tracks may run through zones that connect, a track in a new place can
+        // cut off a pad. Then those on the layers of the zones stay as they are.
+        let zones = zone_layers(board, options);
+        let grid_tracks = (!zones.is_empty()).then(|| out.tracks.clone());
+        smooth(board, out, &[]);
+        if let Some(tracks) = grid_tracks {
+            let now = unconnected(board, &out.tracks, &out.vias);
+            if now > 0 && now > unconnected(board, &tracks, &out.vias) {
+                info!("zones cut up by smoothing: again without their layers");
+                out.tracks = tracks;
+                smooth(board, out, &zones);
+            }
         }
     }
     if options.add_spokes {
@@ -413,4 +469,31 @@ fn emit(
         iterations = out.iterations,
         "routing done"
     );
+}
+
+/// Open connections of `board` with this copper on it.
+fn unconnected(board: &Board, tracks: &[Track], vias: &[Via]) -> usize {
+    let mut b = board.clone();
+    b.tracks.extend_from_slice(tracks);
+    b.vias.extend_from_slice(vias);
+    sigil_core::drc::check(&b).unconnected
+}
+
+/// Smooth the tracks that are not on the `frozen` layers. Repeated while it gains: moved
+/// copper frees room for its neighbours.
+fn smooth(board: &Board, out: &mut RouteResult, frozen: &[LayerId]) {
+    for pass in 0..4 {
+        let st = crate::smooth::smooth(board, &mut out.tracks, &out.vias, frozen);
+        info!(
+            pass,
+            chains = st.chains,
+            rewritten = st.rewritten,
+            before_mm = sigil_core::to_mm(st.length_before),
+            after_mm = sigil_core::to_mm(st.length_after),
+            "smoothing"
+        );
+        if st.rewritten == 0 || st.length_before - st.length_after < sigil_core::mm(1.0) {
+            break;
+        }
+    }
 }

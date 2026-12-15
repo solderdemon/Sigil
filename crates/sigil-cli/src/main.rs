@@ -87,6 +87,10 @@ struct RouteArgs {
     /// Layer-change cost in grid cells for nets with a plane layer.
     #[arg(long, default_value_t = RouteOptions::default().plane_via_cost)]
     plane_via_cost: u32,
+    /// Extra cost (in grid cells) of a step on an inner signal layer that zones fill; their
+    /// nets are connected to them there. 0 = a signal layer like any other.
+    #[arg(long, default_value_t = RouteOptions::default().zone_track_cost)]
+    zone_track_cost: f32,
     /// Extra cost (in grid cells) of a via in a small SMD pad.
     #[arg(long, default_value_t = RouteOptions::default().via_in_pad_cost)]
     via_in_pad_cost: u32,
@@ -206,6 +210,7 @@ impl RouteArgs {
             pitch: self.pitch_mm.map(mm),
             via_cost: self.via_cost,
             plane_via_cost: self.plane_via_cost,
+            zone_track_cost: self.zone_track_cost,
             via_in_pad_cost: self.via_in_pad_cost,
             via_at_spoke_cost: self.via_at_spoke_cost,
             add_spokes: !self.no_add_spokes,
@@ -552,11 +557,18 @@ fn metrics(board: &Board, r: &DrcReport) -> Value {
         *issues_by_kind.entry(format!("{:?}", i.kind)).or_default() += 1;
     }
     let m = quality::measure(board, r);
+    let zones = board.zone_layers();
+    let on_zones: Vec<_> = (board.tracks.iter())
+        .filter(|t| zones.contains(&t.layer))
+        .cloned()
+        .collect();
     json!({
         "tracks": m.tracks,
         "vias": m.vias,
         "length_mm": (to_mm(m.length) * 10.0).round() / 10.0,
         "diagonal_length_mm": (to_mm(m.diagonal_length) * 10.0).round() / 10.0,
+        // Tracks that cut the zones of inner layers ([`Board::zone_layers`]).
+        "zone_tracks_mm": (to_mm(sigil_core::board::tracks_length(&on_zones)) * 10.0).round() / 10.0,
         "bends": m.bends,
         "splits": m.splits,
         "unconnected": m.unconnected,

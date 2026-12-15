@@ -39,7 +39,13 @@ pub struct SmoothStats {
 /// Rewrite `tracks` (copper of a routing result, not yet on `board`) with 45° geometry.
 /// `board` holds the pads and any copper that was there before routing; `vias` are the
 /// result's vias. Connectivity is preserved and no clearance is reduced below the rules.
-pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothStats {
+/// Tracks on `frozen` layers stay as they are.
+pub fn smooth(
+    board: &Board,
+    tracks: &mut Vec<Track>,
+    vias: &[Via],
+    frozen: &[LayerId],
+) -> SmoothStats {
     let mut stats = SmoothStats {
         length_before: sigil_core::board::tracks_length(tracks),
         ..Default::default()
@@ -97,6 +103,10 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
     }
 
     for (g, (key, ts, fixed)) in groups.iter_mut().enumerate() {
+        if frozen.contains(&key.1) {
+            tracks.append(ts);
+            continue;
+        }
         let boxes = pad_boxes.get(key).map_or(&[][..], |v| &v[..]);
         let copper = pad_copper.get(key).map_or(&[][..], |v| &v[..]);
         // As the DRC's acute-angle check: inside the real pad shape, not its bbox.
@@ -475,7 +485,7 @@ mod tests {
         let mut before = b.clone();
         before.tracks.clone_from(&tracks);
         assert!(drc::check(&before).is_clean(), "test input must be clean");
-        let st = smooth(b, &mut tracks, &[]);
+        let st = smooth(b, &mut tracks, &[], &[]);
         let mut after = b.clone();
         after.tracks.clone_from(&tracks);
         let r = drc::check(&after);
@@ -495,6 +505,15 @@ mod tests {
         let diag = (mm(8.0) as f64 * std::f64::consts::SQRT_2).round() as Nm;
         assert!((st.length_after - diag).abs() < 10, "{st:?}");
         assert_eq!(tracks.len(), 1);
+    }
+
+    #[test]
+    fn frozen_layers_keep_their_tracks() {
+        let b = board(vec![pad(2.0, 2.0, 1), pad(10.0, 10.0, 1)]);
+        let old = polyline(&[(2.0, 2.0), (10.0, 2.0), (10.0, 10.0)]);
+        let mut tracks = old.clone();
+        smooth(&b, &mut tracks, &[], &[LayerId(0)]);
+        assert_eq!(tracks, old);
     }
 
     /// Found on a real board (Freerouting's Issue1133 fixture): it used to panic.

@@ -263,7 +263,17 @@ fn for_each_touch(
                     let spokes = fill.spokes(&board.pads[i], board.rules.thermal_gap);
                     spokes.into_iter().map(|(part, _)| part).collect()
                 }
-                _ => fill.parts_in(item.bbox, |p| distance(point(p), item.shape)),
+                _ => {
+                    let mut parts = fill.parts_in(item.bbox, |p| distance(point(p), item.shape));
+                    // Also by an end on the edge of the copper.
+                    if let (ItemKind::Track, Shape::Capsule { a, b, .. }) = (item.kind, item.shape)
+                    {
+                        parts.extend([a, b].iter().flat_map(|&p| fill.parts_around(p)));
+                        parts.sort_unstable();
+                        parts.dedup();
+                    }
+                    parts
+                }
             };
             for part in parts {
                 f(i, first + part, fill);
@@ -307,7 +317,7 @@ pub fn check(board: &Board) -> DrcReport {
             (ItemKind::Via, _) => covered[i] |= 1 << fill.layer.0,
             (ItemKind::Track, Shape::Capsule { a, b, .. }) => {
                 for (bit, end) in [(1, a), (2, b)] {
-                    if fill.part_at(end).is_some() {
+                    if fill.covers(end) {
                         covered[i] |= bit;
                     }
                 }

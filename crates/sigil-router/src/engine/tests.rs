@@ -813,6 +813,78 @@ fn pads_connect_to_their_plane() {
     assert_eq!(drc::check(&bare).unconnected, 6);
 }
 
+/// Zones that fill inner *signal* layers connect their nets in the same way, and no track
+/// goes there without need.
+#[test]
+fn full_zones_on_signal_layers_are_planes() {
+    let mut b = board_with_planes();
+    for l in &mut b.layers {
+        l.kind = sigil_core::LayerKind::Signal;
+    }
+    let on_zones = |res: &RouteResult| {
+        let inner = |t: &&Track| [1, 2].contains(&t.layer.0);
+        res.tracks.iter().filter(inner).count()
+    };
+    let vias = |res: &RouteResult| res.vias.iter().filter(|v| v.net.0 <= 2).count();
+    let res = route(&b, RouteOptions::default());
+    assert_eq!(res.failed, vec![]);
+    assert_drc_clean(&b, &res);
+    assert_eq!((on_zones(&res), vias(&res)), (0, 8));
+}
+
+/// A track may cross a zone when there is no other way, which a plane layer does not allow.
+#[test]
+fn tracks_cross_full_zones_where_they_must() {
+    let mut b = board_with_planes();
+    let through = |x, y, net| Pad {
+        layers: (0..4).map(LayerId).collect(),
+        ..pad(x, y, net, 0)
+    };
+    b.pads = vec![
+        through(3.0, 10.0, 3),
+        through(17.0, 10.0, 3),
+        through(3.0, 4.0, 1),
+        through(17.0, 4.0, 1),
+    ];
+    // A wall on both outer layers.
+    let mut wall = keepout((9.0, 11.0), (-1.0, 21.0), vec![]);
+    wall.layers = vec![LayerId(0), LayerId(3)];
+    b.keepouts = vec![wall];
+    let options = RouteOptions::default();
+    assert_eq!(route(&b, options.clone()).failed, [NetId(3)]);
+    for l in &mut b.layers {
+        l.kind = sigil_core::LayerKind::Signal;
+    }
+    let res = route(&b, options);
+    assert_eq!(res.failed, vec![]);
+    assert_drc_clean(&b, &res);
+}
+
+/// No via so close to a through-hole pad that its drill could meet the hole, also when the
+/// net needs one near by.
+#[test]
+fn vias_keep_off_the_holes_of_their_own_pads() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "A")];
+    let through = Pad {
+        layers: vec![LayerId(0), LayerId(1)],
+        ..pad(10.0, 10.0, 1, 0)
+    };
+    // A wall on the top layer between the two pads: under it, and up again.
+    b.pads = vec![through.clone(), pad(2.0, 10.0, 1, 0)];
+    b.keepouts = vec![keepout((8.6, 8.8), (-1.0, 21.0), vec![LayerId(0)])];
+    b.keepouts[0].vias = false;
+    let res = route(&b, RouteOptions::default());
+    assert_eq!(res.failed, vec![]);
+    assert_drc_clean(&b, &res);
+    assert!(!res.vias.is_empty());
+    let r = &b.rules;
+    let least = r.hole_to_hole + r.via_drill / 2 - r.min_annular_ring;
+    for v in &res.vias {
+        assert!(through.shape.distance(through.at, v.at) >= least as f64);
+    }
+}
+
 /// A net with one pad and a plane still needs its via; a through-hole pad needs nothing.
 #[test]
 fn one_pad_and_a_plane() {

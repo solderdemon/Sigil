@@ -5,6 +5,10 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Changed
+- Inner layers that zones fill are used as planes also when the DSN marks them `signal`
+  (ADR-0017): their nets are connected to them, and other tracks mostly keep off. More vias and
+  more time on such boards; others route as before. Rust: `RouteOptions::zone_track_cost`, CLI:
+  `--zone-track-cost`; `0` gives the old result.
 - Pads that tracks have cut off from a pour of their net get short tracks into it as thermal
   spokes, as the last step (ADR-0016). Rust: `RouteOptions::add_spokes`, CLI: `--no-add-spokes`,
   `--thermal-gap-mm`. Boards without pours route as before.
@@ -27,6 +31,7 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - CLI: `--present-max`, `--stall-iterations`.
 
 ### Fixed
+- Vias keep off the holes of through-hole pads of their own net (KiCad: `hole_to_hole`).
 - DSN import: pins of components with a quoted name (`"J3-X1"-3`, as KiCad writes names with a
   hyphen) were left out of their nets without a word.
 - DSN import: an outer layer of type `power` without a plane carries tracks; KiCad's rounded
