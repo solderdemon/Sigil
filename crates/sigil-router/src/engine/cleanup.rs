@@ -7,8 +7,9 @@ use super::{
     Router,
     congestion::Congestion,
     geometry::{footprints, path_length},
-    nets::NetState,
+    nets::{Found, NetState},
     options::RouteResult,
+    salvage::Lines,
     search::Search,
     workers::{Worker, sync_workers},
 };
@@ -38,22 +39,8 @@ impl<S: WavefrontSolver> Router<S> {
         if self.options.cleanup_passes == 0 {
             return Ok(());
         }
-        // Centre-line and via cells per net count, to check the other direction of a
-        // conflict: someone else's line (via) inside our new track (via) footprint.
-        let mut lines = vec![0u16; grid.len()];
-        let mut vias = vec![0u16; grid.len()];
-        let count = |cnt: &mut [u16], cells: &mut dyn Iterator<Item = CellIdx>, d: i32| {
-            let mut cells: Vec<CellIdx> = cells.collect();
-            cells.sort_unstable();
-            cells.dedup();
-            for c in cells {
-                cnt[c as usize] = (cnt[c as usize] as i32 + d) as u16;
-            }
-        };
-        for n in nets.iter() {
-            count(&mut lines, &mut n.paths.iter().flatten().copied(), 1);
-            count(&mut vias, &mut n.vias.iter().copied(), 1);
-        }
+        // To check the other direction of a conflict.
+        let mut lines = Lines::new(grid, nets);
         cong.present = 1e6;
         cong.refresh_all(grid);
         sync_workers(workers, grid, cong);
@@ -90,32 +77,30 @@ impl<S: WavefrontSolver> Router<S> {
                 for (&k, spec) in chunk.iter().zip(found) {
                     let old = [nets[k].fp.clone(), nets[k].vfp.clone()];
                     cong.add(grid, &nets[k], -1);
-                    count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), -1);
-                    count(&mut vias, &mut nets[k].vias.iter().copied(), -1);
+                    lines.add(&nets[k], -1);
                     spec.count_in(out);
-                    if let Some(paths) = spec.paths? {
+                    let Found { paths, open } = spec.found?;
+                    if open <= nets[k].open {
                         let (fp, vfp, new_vias) = footprints(grid, board, &nets[k], &paths);
                         let (old_v, new_v) = (nets[k].vias.len(), new_vias.len());
-                        let better = new_v < old_v
+                        let better = open < nets[k].open
+                            || new_v < old_v
                             || (self.options.cleanup_length
                                 && new_v == old_v
                                 && path_length(grid, &paths) + 0.5
                                     < path_length(grid, &nets[k].paths));
                         let clean = better
-                            && paths.iter().flatten().all(|&c| cong.occ[c as usize] == 0)
-                            && new_vias.iter().all(|&c| cong.vocc[c as usize] == 0)
-                            && fp.iter().all(|&c| lines[c as usize] == 0)
-                            && vfp.iter().all(|&c| vias[c as usize] == 0);
+                            && lines.clear(cong, paths.iter().flatten(), (&fp, &vfp, &new_vias));
                         if clean {
                             improved += 1;
-                            saved += (nets[k].vias.len() - new_vias.len()) / grid.nl as usize;
+                            saved += nets[k].vias.len() as i64 - new_vias.len() as i64;
                             let net = &mut nets[k];
+                            net.open = open;
                             (net.fp, net.vfp, net.vias, net.paths) = (fp, vfp, new_vias, paths);
                         }
                     }
                     cong.add(grid, &nets[k], 1);
-                    count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), 1);
-                    count(&mut vias, &mut nets[k].vias.iter().copied(), 1);
+                    lines.add(&nets[k], 1);
                     if !workers.is_empty() && (old[0] != nets[k].fp || old[1] != nets[k].vfp) {
                         let [ofp, ovfp] = old;
                         log.push([ofp, ovfp, nets[k].fp.clone(), nets[k].vfp.clone()]);
@@ -124,7 +109,7 @@ impl<S: WavefrontSolver> Router<S> {
             }
             info!(
                 pass,
-                vias_removed = saved,
+                vias_removed = saved / grid.nl as i64,
                 nets_improved = improved,
                 "via clean-up"
             );

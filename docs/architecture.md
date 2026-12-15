@@ -26,7 +26,7 @@
 
 `Router::route` runs the stages in order; each is a module of `sigil-router/src/engine/`:
 `nets` (terminals, net order) → `negotiate` (PathFinder loop on `congestion`; nets searched
-by `search`, `lockstep` or `workers`) → `cleanup` → `geometry` (cells → copper), then the
+by `search`, `lockstep` or `workers`) → `salvage` → `cleanup` → `geometry` (cells → copper), then the
 post-passes `vias` and `smooth`.
 
 ## Why a grid + wavefront
@@ -69,11 +69,15 @@ cost[c]        = 10 · (1 + history[c]) · (1 + present · occ_others[c])
 via_penalty[c] = 10 · (1 + history[c]) · present · vocc_others[c]
 ```
 
-After each iteration, conflicted cells gain history, `present` grows ×1.5, and only the
+After each iteration, conflicted cells gain history, `present` grows ×1.5 (up to `present_max`), and only the
 nets involved in a conflict (both sides) are ripped up and rerouted. Converged = no net's
 centre line in someone else's track footprint and no via in someone else's via footprint.
 
-Via clean-up (after convergence): `present` is raised to the cap so foreign footprints are
+If it does not converge, `salvage` takes out single connections until no conflict is left
+and searches them again with all other copper as walls; pads that cannot be reached are left
+out and the rest of their net is routed ([ADR-0012](adr/0012-incomplete-routings.md)).
+
+Via clean-up (after that): `present` is raised to the cap so foreign footprints are
 effectively walls; each net with vias (most first) is rerouted with `cleanup_via_cost` and
 kept only if it has fewer vias and is conflict-free in both directions (its line/vias
 outside others' footprints, others' lines/vias outside its new footprints). Repeated

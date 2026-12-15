@@ -115,7 +115,7 @@ impl<S: WavefrontSolver> Router<S> {
             spec.count_in(out);
             out.parallel_nets += 1;
             let [ofp, ovfp] = [nets[k].fp.clone(), nets[k].vfp.clone()];
-            install(grid, board, cong, &mut nets[k], spec.paths?);
+            install(grid, board, cong, &mut nets[k], Some(spec.found?));
             log.push([ofp, ovfp, nets[k].fp.clone(), nets[k].vfp.clone()]);
         }
         Ok(())

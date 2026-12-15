@@ -62,12 +62,15 @@ Order matters: each step unblocks the next.
    - [x] Polygon outline rasterisation (edge margin is approximate); pads with rotation; THT pads on all layers
    - [x] Net-class track width/clearance in claim + emitted geometry
    - [x] Fine-pitch pads between grid lines: exact escapes ([ADR-0009](docs/adr/0009-fine-pitch-escapes.md))
-   - [ ] Neck-down: wide nets at pins too tight for their width
+   - [x] Neck-down to the default width in escapes (ADR-0012)
+   - [ ] Neck-down below the default width (bm11: 5 µm short): needs a minimum width rule
    - [x] The larger clearance of two nets counts, bans per rule class
          ([ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
-   - [ ] Boards that do not converge (Issue039: 4–22 of 74 nets open, depending on the seed)
+   - [x] Boards that do not converge: bounded `present`, single connections given up instead of
+         nets ([ADR-0012](docs/adr/0012-incomplete-routings.md))
+   - [ ] Salvage that may also move neighbours; time on boards that stall (Issue103: 125 s)
    - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
-   - [ ] Pads on or over the board edge (Issue110): cannot be reached
+   - [x] Pads on or over the board edge (Issue110): reached at the inner part of their copper
    - [x] Copper-to-edge: `--edge-clearance-mm` (the DSN has no rule). Default stays 0.3 mm;
          KiCad's 0.5 mm as the default would leave 3 more nets open on the dev boards
    - [x] Wide (power) tracks: pad keep-outs per net width (hard), wide-vs-wide footprints
@@ -75,7 +78,7 @@ Order matters: each step unblocks the next.
    - [x] Net-less pads get a clearance ring; pad rings use the exact pad shape and a
          segment-safe distance (`RoutingGrid::track_keepout`)
    - [ ] Track–track footprints are tested on cell centres only (≤ ~16 µm short possible)
-   - [ ] Keep partially routed nets (DRC already counts unrouted *connections*)
+   - [x] Keep partially routed nets (ADR-0012)
    - [ ] Through-via footprint checked on *all* layers during search, not only after
    - [ ] SMD-SMD clearance
    - [x] Per-layer preferred direction (H on even layers, V on odd): grid `dir_extra`,
@@ -176,7 +179,8 @@ Order matters: each step unblocks the next.
 - [ ] WASM: publish npm package (CI), TypeScript types for the board JSON, progress callbacks
 - [ ] WASM: run in a Web Worker
 - [ ] CLI: KiCad plugin / batch mode
-- [ ] CI: GitHub Actions (fmt, clippy, tests, wasm check, desktop build)
+- [x] CI: GitHub Actions (fmt, clippy, tests, wasm check)
+- [ ] CI: desktop build
 
 ## Open questions
 
@@ -485,3 +489,16 @@ Order matters: each step unblocks the next.
   `--edge-clearance-mm 0.5`: 0 errors (was 1 edge error), also with `-a 10` (175 vias). GPU = CPU on
   Issue217. Sobering: only 85 of 113 dev and 50 of 74 holdout boards are complete without a
   new fault, while z80 and m68k have been perfect for days. Next: the incomplete boards.
+- 2026-12-15 — The incomplete boards (ADR-0012). Two causes explained most of them. `present`
+  grew without a bound, so after ~30 iterations every conflict cost the same and history no
+  longer counted; and one closed pad or one conflict threw away whole nets, on both sides. Now
+  `present` stops at 300, nets are routed in pieces, and a conflict that stays costs one connection.
+  Also: zero-slack pin rows (0.4 mm pitch), neck-down to the default width, pads over the edge.
+  Old → new, 113 dev boards: 1 731 → 384 open connections, 58 → 64 clean, 22 better, 0 worse;
+  74 holdout: 1 940 → 821, 37 → 39 clean, 15 better, 0 worse; with
+  `--seed 1` the same picture (1 734 → 395, 1 851 → 804, none worse). z80 and m68k byte-identical,
+  same speed; GPU = CPU on three of the incomplete boards. "Clean" counts faults that came with
+  the files, so it moves little. About 290 of the 384 cannot be routed as the files are (parts
+  off the board, overlapping pads) or need panel support. Learned: neck-down showed that smoothing gave a
+  whole chain the width of its first track (fixed). Next: what is left on dev is Issue103 (28),
+  RoyalBlue54L (23), and a few each on bm05, bm10, bm11, Box0.

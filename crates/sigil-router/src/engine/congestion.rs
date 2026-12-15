@@ -26,6 +26,8 @@ pub(super) struct Congestion {
     pub(super) occ: Vec<u16>,
     pub(super) vocc: Vec<u16>,
     pub(super) present: f32,
+    /// Other nets' footprints are walls instead of costs.
+    pub(super) hard: bool,
     pub(super) bans: Arc<PadBans>,
     /// Net being routed (its own pad bans are lifted), or `NO_OWNER`.
     cur: u32,
@@ -313,6 +315,7 @@ impl Congestion {
             occ: vec![0; grid.len()],
             vocc: vec![0; grid.len()],
             present,
+            hard: false,
             bans: Arc::new(bans),
             cur: NO_OWNER,
             cur_track: vec![NO_OWNER; dense],
@@ -363,7 +366,8 @@ impl Congestion {
     fn update(&self, grid: &mut RoutingGrid, c: usize) {
         // The class bans of the net being routed; none without classes.
         let class = |ban: &[u32]| ban.get(c).is_some_and(|&b| closed(b, self.cur));
-        if self.base[c] == BLOCKED || class(&self.cur_track) {
+        let wall = self.hard && self.occ[c] > 0;
+        if self.base[c] == BLOCKED || class(&self.cur_track) || wall {
             grid.cost[c] = BLOCKED;
             return;
         }
@@ -372,7 +376,9 @@ impl Congestion {
         // Never below SCALE: `WaveRequest::min_step` (A*) relies on it.
         grid.cost[c] = v.clamp(SCALE, MAX_CELL_COST) as u32;
         let vp = SCALE * h * self.present * self.vocc[c] as f32;
-        grid.via_penalty[c] = if closed(self.bans.via[c], self.cur) || class(&self.cur_via) {
+        let wall = self.hard && self.vocc[c] > 0;
+        let banned = closed(self.bans.via[c], self.cur) || class(&self.cur_via);
+        grid.via_penalty[c] = if banned || wall {
             INF
         } else {
             let extra = self.bans.via_extra.get(c).copied().unwrap_or(0);

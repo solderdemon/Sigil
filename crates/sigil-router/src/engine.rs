@@ -19,8 +19,10 @@
 //!   that have alternatives move away until nobody conflicts (McMurchie & Ebeling, 1995).
 //! * Iteration 0 routes all nets; later iterations rip up and reroute only conflicted
 //!   or failed nets.
-//! * Nets still in conflict when the iteration budget runs out are reported as failed
-//!   and left out of the output, so the result is clearance-clean on the grid.
+//! * When conflicts are left at the end, single connections are taken out until there is
+//!   none, and routed again past the rest where possible (`salvage`). A pad without any way
+//!   to the others is left out too; the rest of its net is routed. The result is always
+//!   clearance-clean on the grid; nets with something missing are reported as failed.
 //! * Pad keep-outs that depend on who is routing are hard and lifted only for the pad's
 //!   own net: no via closer than `clearance + via_radius` to another net's pad (grid
 //!   `via_penalty = INF`, on every layer: vias are through), and no centre line closer
@@ -48,6 +50,7 @@
 //! * `nets` — what has to be connected, in which order;
 //! * `negotiate` — the PathFinder loop, on `congestion` (costs and pad bans), with nets
 //!   searched one by one (`search`), in lockstep (`lockstep`) or on threads (`workers`);
+//! * `salvage` — what stays when the negotiation did not solve every conflict;
 //! * `cleanup` — fewer vias and shorter paths after convergence;
 //! * `escape` — exact copper out of pads too tightly spaced for the grid;
 //! * `geometry` — backtrace, footprints, cells → tracks and vias.
@@ -60,6 +63,7 @@ mod lockstep;
 mod negotiate;
 mod nets;
 mod options;
+mod salvage;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -78,7 +82,7 @@ pub use options::{RouteOptions, RouteResult};
 
 use congestion::{Congestion, PadBans};
 use geometry::emit_geometry;
-use nets::{NetState, install, net_states};
+use nets::{Found, NetState, install, net_states};
 use workers::Worker;
 
 /// How often the planes are checked for pads cut off by the vias of other nets.
@@ -122,49 +126,44 @@ impl<S: WavefrontSolver> Router<S> {
         };
         let mut workers = self.fork_workers(&grid, &cong);
 
-        let mut conflicted = self
-            .negotiate(
-                &mut grid,
-                board,
-                &mut nets,
-                &mut cong,
-                &mut workers,
-                &mut out,
-            )
-            .await?;
-        self.settle_planes(
+        self.negotiate(
             &mut grid,
             board,
             &mut nets,
-            &mut conflicted,
             &mut cong,
             &mut workers,
             &mut out,
         )
         .await?;
-        if conflicted.iter().all(|&c| !c) && nets.iter().all(|n| n.routed) {
-            self.cleanup_vias(
-                &mut grid,
-                board,
-                &mut nets,
-                &mut cong,
-                &mut workers,
-                &mut out,
-            )
-            .await?;
-            // The clean-up moves vias, too.
-            self.settle_planes(
-                &mut grid,
-                board,
-                &mut nets,
-                &mut conflicted,
-                &mut cong,
-                &mut workers,
-                &mut out,
-            )
-            .await?;
-        }
-        emit(&grid, board, &nets, &conflicted, &self.options, &mut out);
+        self.settle_planes(
+            &mut grid,
+            board,
+            &mut nets,
+            &mut cong,
+            &mut workers,
+            &mut out,
+        )
+        .await?;
+        self.cleanup_vias(
+            &mut grid,
+            board,
+            &mut nets,
+            &mut cong,
+            &mut workers,
+            &mut out,
+        )
+        .await?;
+        // The clean-up moves vias, too.
+        self.settle_planes(
+            &mut grid,
+            board,
+            &mut nets,
+            &mut cong,
+            &mut workers,
+            &mut out,
+        )
+        .await?;
+        emit(&grid, board, &nets, &self.options, &mut out);
         out.sweep = self.solver.sweep_stats();
         Ok(out)
     }
@@ -178,7 +177,6 @@ impl<S: WavefrontSolver> Router<S> {
         grid: &mut RoutingGrid,
         board: &Board,
         nets: &mut [NetState],
-        conflicted: &mut Vec<bool>,
         cong: &mut Congestion,
         workers: &mut [Worker],
         out: &mut RouteResult,
@@ -186,10 +184,10 @@ impl<S: WavefrontSolver> Router<S> {
         if nets.iter().all(|n| n.planes == 0) {
             return Ok(());
         }
-        let mut missing = missing(grid, board, nets, conflicted);
+        let mut missing = missing(grid, board, nets);
         for round in 0..PLANE_ROUNDS {
             let cut: Vec<usize> = (0..nets.len())
-                .filter(|&k| nets[k].planes > 0 && nets[k].routed && !conflicted[k])
+                .filter(|&k| nets[k].planes > 0)
                 .filter(|&k| missing.nets.contains(&nets[k].id))
                 .collect();
             if cut.is_empty() {
@@ -201,7 +199,7 @@ impl<S: WavefrontSolver> Router<S> {
                 missing = missing.connections,
                 "planes cut up"
             );
-            let before = (nets.to_vec(), conflicted.clone());
+            let before = nets.to_vec();
             let fills = Fill::on_plane_layers(&missing.routed);
             let mut now = net_states(grid, board, &cong.bans, &self.options, &fills);
             for &k in &cut {
@@ -213,18 +211,19 @@ impl<S: WavefrontSolver> Router<S> {
             }
             // `present` stays as high as it is, so the other nets hardly move: if they
             // did, their vias would cut the planes somewhere else.
-            *conflicted = self
-                .negotiate(grid, board, nets, cong, workers, out)
+            self.negotiate(grid, board, nets, cong, workers, out)
                 .await?;
-            let after = self::missing(grid, board, nets, conflicted);
+            let after = self::missing(grid, board, nets);
             if after.connections >= missing.connections {
                 // No better: put everything back.
-                for (net, old) in nets.iter_mut().zip(before.0) {
-                    let paths = old.routed.then_some(old.paths);
+                for (net, old) in nets.iter_mut().zip(before) {
+                    let found = Found {
+                        paths: old.paths,
+                        open: old.open,
+                    };
                     (net.terminals, net.planes) = (old.terminals, old.planes);
-                    install(grid, board, cong, net, paths);
+                    install(grid, board, cong, net, Some(found));
                 }
-                *conflicted = before.1;
                 break;
             }
             missing = after;
@@ -237,17 +236,13 @@ impl<S: WavefrontSolver> Router<S> {
 struct Missing {
     connections: usize,
     nets: Vec<NetId>,
-    /// `board` with the copper of the routed, conflict-free nets.
+    /// `board` with the copper of `nets`.
     routed: Board,
 }
 
-fn missing(grid: &RoutingGrid, board: &Board, nets: &[NetState], conflicted: &[bool]) -> Missing {
+fn missing(grid: &RoutingGrid, board: &Board, nets: &[NetState]) -> Missing {
     let mut copper = RouteResult::default();
-    for (net, _) in nets
-        .iter()
-        .zip(conflicted)
-        .filter(|(n, c)| n.routed && !**c)
-    {
+    for net in nets {
         emit_net(grid, board, net, &mut copper);
     }
     let mut routed = board.clone();
@@ -328,24 +323,20 @@ fn emit_net(grid: &RoutingGrid, board: &Board, net: &NetState, out: &mut RouteRe
     }
 }
 
-/// Copper of the routed, conflict-free nets into `out`, then the geometric post-passes.
+/// Copper of the nets into `out`, then the geometric post-passes.
 fn emit(
     grid: &RoutingGrid,
     board: &Board,
     nets: &[NetState],
-    conflicted: &[bool],
     options: &RouteOptions,
     out: &mut RouteResult,
 ) {
-    for (k, net) in nets.iter().enumerate() {
-        if net.routed && !conflicted[k] {
-            emit_net(grid, board, net, out);
+    for net in nets {
+        emit_net(grid, board, net, out);
+        if net.open == 0 {
             out.routed.push(net.id);
         } else {
-            if conflicted[k] {
-                out.conflicts += 1;
-            }
-            debug!(net = ?net.id, routed = net.routed, "net failed");
+            debug!(net = ?net.id, open = net.open, "net incomplete");
             out.failed.push(net.id);
         }
     }

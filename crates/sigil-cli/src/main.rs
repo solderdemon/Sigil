@@ -105,8 +105,11 @@ struct RouteArgs {
     #[arg(long)]
     edge_clearance_mm: Option<f64>,
     /// PathFinder iteration budget.
-    #[arg(long, default_value_t = 40)]
+    #[arg(long, default_value_t = RouteOptions::default().max_iterations)]
     max_iterations: u32,
+    /// Stop earlier after this many iterations without a new low of nets in conflict.
+    #[arg(long, default_value_t = RouteOptions::default().stall_iterations)]
+    stall_iterations: u32,
     /// Extra cost (in grid cells) of a step against a layer's preferred direction.
     #[arg(long, default_value_t = RouteOptions::default().wrong_way_cost)]
     wrong_way_cost: f32,
@@ -155,6 +158,9 @@ struct RouteArgs {
     /// PathFinder: growth of the present-congestion weight per iteration.
     #[arg(long, default_value_t = RouteOptions::default().present_growth)]
     present_growth: f32,
+    /// PathFinder: upper bound of the present-congestion weight.
+    #[arg(long, default_value_t = RouteOptions::default().present_max)]
+    present_max: f32,
     /// PathFinder: history added to a conflicted cell per iteration.
     #[arg(long, default_value_t = RouteOptions::default().history_factor)]
     history_factor: f32,
@@ -188,6 +194,7 @@ impl RouteArgs {
             via_in_pad_cost: self.via_in_pad_cost,
             via_at_spoke_cost: self.via_at_spoke_cost,
             max_iterations: self.max_iterations,
+            stall_iterations: self.stall_iterations,
             wrong_way_cost: self.wrong_way_cost,
             cleanup_passes: self.cleanup_passes,
             cleanup_via_cost: self.cleanup_via_cost,
@@ -205,6 +212,7 @@ impl RouteArgs {
             cleanup_length: !self.no_cleanup_length,
             present_factor: self.present_factor,
             present_growth: self.present_growth,
+            present_max: self.present_max,
             history_factor: self.history_factor,
         }
     }

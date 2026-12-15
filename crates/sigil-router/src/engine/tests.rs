@@ -865,3 +865,137 @@ fn planes_match_in_every_mode() {
         }
     }
 }
+
+/// What `res` leaves open and that the rest is clean; the same in lockstep (GPU) batches.
+fn assert_open(b: &Board, options: RouteOptions, failed: &[u32], unconnected: usize) -> Board {
+    let res = route(b, options.clone());
+    assert_eq!(
+        res.failed,
+        failed.iter().map(|&n| NetId(n)).collect::<Vec<_>>()
+    );
+    let lockstep = crate::SweepSolver {
+        batched: true,
+        ..Default::default()
+    };
+    let sweep = pollster::block_on(Router::new(lockstep, options).route(b)).unwrap();
+    assert_eq!((&sweep.tracks, &sweep.vias), (&res.tracks, &res.vias));
+    let mut routed = b.clone();
+    res.apply(&mut routed);
+    let r = drc::check(&routed);
+    assert_eq!(r.unconnected, unconnected);
+    assert!(r.violations.is_empty() && r.errors() == 0, "{r:#?}");
+    routed
+}
+
+/// A pad in a cage does not take its net with it: the other pads are connected, also when
+/// the pad in the cage is the one the search would start from.
+#[test]
+fn an_unreachable_pad_leaves_the_rest_of_its_net() {
+    for caged in 0..4 {
+        let mut b = board(1);
+        b.nets = vec![Net::new(NetId(1), "A")];
+        for (x, y) in [(5.0, 5.0), (15.0, 5.0), (5.0, 15.0), (15.0, 15.0)] {
+            b.pads.push(pad(x, y, 1, 0));
+        }
+        let (x, y) = [(5.0, 5.0), (15.0, 5.0), (5.0, 15.0), (15.0, 15.0)][caged];
+        for (dx, dy, w, h) in [
+            (-2.0, 0.0, 0.5, 4.5),
+            (2.0, 0.0, 0.5, 4.5),
+            (0.0, -2.0, 4.5, 0.5),
+            (0.0, 2.0, 4.5, 0.5),
+        ] {
+            let mut wall = pad(x + dx, y + dy, 1, 0);
+            wall.net = None;
+            wall.shape = PadShape::Rect { w: mm(w), h: mm(h) };
+            b.pads.push(wall);
+        }
+        for connections in [false, true] {
+            let options = RouteOptions {
+                connections,
+                ..Default::default()
+            };
+            let res = route(&b, options.clone());
+            assert_eq!(res.failed, [NetId(1)]);
+            if !connections {
+                assert_open(&b, options, &[1], 1);
+            }
+        }
+    }
+}
+
+/// One layer, two nets that have to cross: one connection is given up, not two nets.
+#[test]
+fn an_unsolvable_conflict_costs_one_connection() {
+    let mut b = board(1);
+    b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+    // The outer pads are too close to the edge to go around them.
+    b.pads = vec![
+        pad(0.8, 10.0, 1, 0),
+        pad(19.2, 10.0, 1, 0),
+        pad(10.0, 0.8, 2, 0),
+        pad(10.0, 19.2, 2, 0),
+        pad(14.0, 4.0, 2, 0),
+        pad(14.0, 16.0, 2, 0),
+    ];
+    let options = RouteOptions {
+        stall_iterations: 5,
+        ..Default::default()
+    };
+    let res = route(&b, options.clone());
+    assert_eq!((res.failed.len(), res.conflicts), (1, 1));
+    let failed = res.failed[0].0;
+    assert_open(&b, options, &[failed], 1);
+}
+
+/// 0.4 mm pitch, 0.2 mm pins, track and clearance: no room to spare, so the jogs of a row
+/// fit next to each other only in one order (ADR-0009). A net with wide tracks is necked
+/// down at its pins and only there.
+#[test]
+fn pins_without_room_to_spare_are_reached() {
+    let shifts = [0.0, 0.03, 0.07, 0.1, 0.13, 0.16];
+    for (shift, wide) in shifts.iter().flat_map(|&s| [(s, false), (s, true)]) {
+        let mut b = board(2);
+        b.nets = (1..=8)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        if wide {
+            b.nets[3].track_width = Some(mm(0.3));
+        }
+        for n in 1..=8 {
+            let x = 7.0 + shift + 0.4 * n as f64;
+            for y in [5.0 + shift, 15.0 + shift] {
+                let mut p = pad(x, y, n, 0);
+                p.shape = PadShape::Rect {
+                    w: mm(0.2),
+                    h: mm(0.8),
+                };
+                b.pads.push(p);
+            }
+        }
+        let routed = assert_open(&b, RouteOptions::default(), &[], 0);
+        let length = |width| {
+            let tracks = routed.tracks.iter().filter(|t| t.net == NetId(4));
+            let tracks: Vec<Track> = tracks.filter(|t| t.width == width).cloned().collect();
+            sigil_core::board::tracks_length(&tracks)
+        };
+        if wide {
+            assert!(length(mm(0.2)) > 0 && length(mm(0.2)) < length(mm(0.3)));
+        }
+    }
+}
+
+/// Connector pads that reach over the board edge: their centres are too close to it for a
+/// track, the inner part of their copper is not.
+#[test]
+fn pads_over_the_edge_are_reached_inside() {
+    let mut b = board(1);
+    b.nets = vec![Net::new(NetId(1), "A")];
+    b.pads = vec![pad(0.0, 5.0, 1, 0), pad(20.0, 15.0, 1, 0)];
+    for p in &mut b.pads {
+        p.shape = PadShape::Rect {
+            w: mm(3.0),
+            h: mm(1.0),
+        };
+    }
+    assert_open(&b, RouteOptions::default(), &[], 0);
+}

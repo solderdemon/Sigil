@@ -3,7 +3,10 @@
 use sigil_core::NetId;
 
 use super::{
-    Router, SCALE, congestion::Congestion, geometry::backtrace, nets::NetState,
+    Router, SCALE,
+    congestion::Congestion,
+    geometry::backtrace,
+    nets::{Found, NetState},
     options::RouteResult,
 };
 use crate::{
@@ -30,7 +33,7 @@ pub(super) struct Search {
 
 /// Result of one net's search, not committed yet, and its counters.
 pub(super) struct Spec {
-    pub(super) paths: Result<Option<Vec<Vec<CellIdx>>>, RouteError>,
+    pub(super) found: Result<Found, RouteError>,
     pub(super) out: RouteResult,
 }
 
@@ -57,18 +60,20 @@ impl<S: WavefrontSolver> Router<S> {
     ) -> Spec {
         let mut out = RouteResult::default();
         cong.lift(grid, net);
-        let paths = self.route_net(grid, net, search, &mut out).await;
+        let found = self.route_net(grid, net, search, &mut out).await;
         cong.put_back(grid, net);
-        Spec { paths, out }
+        Spec { found, out }
     }
 
+    /// Connect what can be connected: terminals without a way to the others are left out
+    /// and counted in [`Found::open`].
     async fn route_net(
         &mut self,
         grid: &RoutingGrid,
         net: &NetState,
         search: Search,
         out: &mut RouteResult,
-    ) -> Result<Option<Vec<Vec<CellIdx>>>, RouteError> {
+    ) -> Result<Found, RouteError> {
         if net.planes > 0 {
             return self.route_to_planes(grid, net, search, out).await;
         }
@@ -80,7 +85,7 @@ impl<S: WavefrontSolver> Router<S> {
         } = search;
         if pathfinder && self.options.connections {
             // Every connection against the same snapshot: they are independent searches.
-            let mut paths = Vec::new();
+            let (mut paths, mut open) = (Vec::new(), 0);
             for (a, b) in spanning_tree(grid, terminals) {
                 let req = self.connection_request(
                     grid,
@@ -100,18 +105,18 @@ impl<S: WavefrontSolver> Router<S> {
                     continue;
                 };
                 if field.dist[target as usize] == INF {
-                    self.solver.recycle(field);
-                    return Ok(None);
+                    open += 1;
+                } else {
+                    paths.push(backtrace(grid, &req, &field, target));
                 }
-                paths.push(backtrace(grid, &req, &field, target));
                 self.solver.recycle(field);
             }
-            return Ok(Some(paths));
+            return Ok(Found { paths, open });
         }
 
         let mut tree: Vec<CellIdx> = terminals[0].clone();
         let mut remaining: Vec<&Vec<CellIdx>> = terminals[1..].iter().collect();
-        let mut paths = Vec::new();
+        let (mut paths, mut open) = (Vec::new(), 0);
 
         while !remaining.is_empty() {
             let req = self.wave_request(grid, net, &tree, &remaining, via_cost, margin);
@@ -128,8 +133,11 @@ impl<S: WavefrontSolver> Router<S> {
                 break;
             };
             if field.dist[target as usize] == INF {
+                // This piece of the net is complete; go on with another one.
                 self.solver.recycle(field);
-                return Ok(None);
+                tree.clone_from(remaining.swap_remove(0));
+                open += 1;
+                continue;
             }
             let path = backtrace(grid, &req, &field, target);
             self.solver.recycle(field);
@@ -138,7 +146,7 @@ impl<S: WavefrontSolver> Router<S> {
             remaining.swap_remove(k);
             paths.push(path);
         }
-        Ok(Some(paths))
+        Ok(Found { paths, open })
     }
 
     /// Connect every terminal of a net with planes to the first one, or to what already is
@@ -149,9 +157,9 @@ impl<S: WavefrontSolver> Router<S> {
         net: &NetState,
         search: Search,
         out: &mut RouteResult,
-    ) -> Result<Option<Vec<Vec<CellIdx>>>, RouteError> {
+    ) -> Result<Found, RouteError> {
         let mut copper: Vec<CellIdx> = Vec::new();
-        let mut paths = Vec::new();
+        let (mut paths, mut open) = (Vec::new(), 0);
         for k in 1..net.terminals.len() {
             let mut req = self.plane_request(grid, net, k, &copper, search.margin, false);
             let path = loop {
@@ -170,11 +178,14 @@ impl<S: WavefrontSolver> Router<S> {
                 req = self.plane_request(grid, net, k, &copper, search.margin, true);
                 out.window_fallbacks += 1;
             };
-            let Some(path) = path else { return Ok(None) };
+            let Some(path) = path else {
+                open += 1;
+                continue;
+            };
             copper.extend(path.iter().chain(&net.terminals[k]));
             paths.push(path);
         }
-        Ok(Some(paths))
+        Ok(Found { paths, open })
     }
 
     /// Search from terminal `k` of a net with planes to the nearest point of the first

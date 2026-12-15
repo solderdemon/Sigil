@@ -184,15 +184,17 @@ pub(super) fn footprints(
             layers: Vec::new(),
             drill: 0,
         };
+        // An escape may be narrower than the net's other tracks.
+        let thinner = (w - t.width) / 2;
         // 1 nm less: these distances are rounded, and neighbouring escapes may be
         // exactly as far apart as the rules ask.
         fp.extend(
-            grid.cells_near_stroke(&s, track_track - 1, t.layer.0 as u32)
+            grid.cells_near_stroke(&s, track_track - thinner - 1, t.layer.0 as u32)
                 .map(|(c, _)| c),
         );
         for layer in 0..grid.nl {
             vfp.extend(
-                grid.cells_near_stroke(&s, track_via - 1, layer)
+                grid.cells_near_stroke(&s, track_via - thinner - 1, layer)
                     .map(|(c, _)| c),
             );
         }

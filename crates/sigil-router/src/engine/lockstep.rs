@@ -1,7 +1,11 @@
 //! Lockstep batches for batching solvers (GPU, ADR-0002).
 
 use super::{
-    Router, congestion::Congestion, nets::NetState, options::RouteResult, search::spanning_tree,
+    Router,
+    congestion::Congestion,
+    nets::{Found, NetState},
+    options::RouteResult,
+    search::spanning_tree,
 };
 use crate::{
     CellIdx, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem, solver::INF,
@@ -22,7 +26,7 @@ impl<S: WavefrontSolver> Router<S> {
         cong: &mut Congestion,
         chunk: &[usize],
         out: &mut RouteResult,
-    ) -> Result<Vec<Option<Vec<Vec<CellIdx>>>>, RouteError> {
+    ) -> Result<Vec<Found>, RouteError> {
         struct Run {
             tree: Vec<CellIdx>,
             /// Tree growth: unconnected terminals. Connections: empty.
@@ -33,7 +37,7 @@ impl<S: WavefrontSolver> Router<S> {
             /// Nets with planes: the next terminal to connect; `tree` is what is
             /// connected beside the first plane terminal. `0` for other nets.
             next: usize,
-            failed: bool,
+            open: usize,
         }
         let via_cost = self.options.via_cost;
         let connections = self.options.connections;
@@ -48,7 +52,7 @@ impl<S: WavefrontSolver> Router<S> {
                         conns: Vec::new(),
                         paths: Vec::new(),
                         next: 1,
-                        failed: false,
+                        open: 0,
                     };
                 }
                 Run {
@@ -65,7 +69,7 @@ impl<S: WavefrontSolver> Router<S> {
                     },
                     paths: Vec::new(),
                     next: 0,
-                    failed: false,
+                    open: 0,
                 }
             })
             .collect();
@@ -94,9 +98,6 @@ impl<S: WavefrontSolver> Router<S> {
             let mut reqs: Vec<WaveRequest> = Vec::new();
             let mut problems: Vec<WindowProblem> = Vec::new();
             for (j, run) in runs.iter().enumerate() {
-                if run.failed {
-                    continue;
-                }
                 let k = chunk[j];
                 let (id, margin, t) = (nets[k].id, nets[k].margin, &nets[k].terminals);
                 let first = reqs.len();
@@ -160,9 +161,6 @@ impl<S: WavefrontSolver> Router<S> {
             for (i, &j) in owner.iter().enumerate() {
                 let (p, f) = (&problems[i], &fields[i]);
                 let run = &mut runs[j];
-                if run.failed {
-                    continue;
-                }
                 if connections || run.next > 0 {
                     // Nearest cell of the far terminal; ties by cell index, as in `route_net`.
                     let Some(&target) = reqs[i]
@@ -173,12 +171,17 @@ impl<S: WavefrontSolver> Router<S> {
                         continue;
                     };
                     match p.local(target).filter(|&t| f[t as usize] != INF) {
-                        Some(t) => run.paths.push(p.backtrace(f, t)),
-                        None => run.failed = true,
+                        Some(t) => {
+                            let path = p.backtrace(f, t);
+                            if run.next > 0 {
+                                run.tree.extend(&path);
+                                run.tree.extend(&nets[chunk[j]].terminals[run.next]);
+                            }
+                            run.paths.push(path);
+                        }
+                        None => run.open += 1,
                     }
-                    if run.next > 0 && !run.failed {
-                        run.tree.extend(run.paths.last().into_iter().flatten());
-                        run.tree.extend(&nets[chunk[j]].terminals[run.next]);
+                    if run.next > 0 {
                         run.next += 1;
                     }
                     continue;
@@ -195,7 +198,8 @@ impl<S: WavefrontSolver> Router<S> {
                     continue;
                 };
                 let Some(t) = p.local(target).filter(|&t| f[t as usize] != INF) else {
-                    run.failed = true;
+                    run.tree = run.remaining.swap_remove(0);
+                    run.open += 1;
                     continue;
                 };
                 let path = p.backtrace(f, t);
@@ -210,7 +214,10 @@ impl<S: WavefrontSolver> Router<S> {
         }
         Ok(runs
             .into_iter()
-            .map(|r| (!r.failed).then_some(r.paths))
+            .map(|r| Found {
+                paths: r.paths,
+                open: r.open,
+            })
             .collect())
     }
 }

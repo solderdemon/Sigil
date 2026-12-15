@@ -6,7 +6,7 @@ use sigil_core::{Board, Fill, LayerId, NetId, Nm};
 
 use super::{
     congestion::{Congestion, PadBans},
-    escape::{Escape, escapes},
+    escape::{Escape, Exits, exits},
     geometry::footprints,
     options::RouteOptions,
 };
@@ -33,24 +33,37 @@ pub(super) struct NetState {
     /// Cells (on every layer) where this net has a via.
     pub(super) vias: Vec<CellIdx>,
     pub(super) routed: bool,
+    /// Connections missing in `paths`: the net is in `open + 1` pieces.
+    pub(super) open: usize,
     /// Width of the other nets' tracks that its footprint makes room for.
     pub(super) neighbour_width: Nm,
     /// Current search-window margin (see [`RouteOptions::window_margin`]).
     pub(super) margin: Option<u32>,
 }
 
-/// Replace `net`'s copper with `paths` (`None` = unrouted), here and in `cong`.
+/// Copper found for one net.
+#[derive(Clone, Default)]
+pub(super) struct Found {
+    /// Each path joins one more terminal to the others.
+    pub(super) paths: Vec<Vec<CellIdx>>,
+    /// Connections for which there is no way; see [`NetState::open`].
+    pub(super) open: usize,
+}
+
+/// Replace `net`'s copper with `found` (`None` = unrouted), here and in `cong`.
 pub(super) fn install(
     grid: &mut RoutingGrid,
     board: &Board,
     cong: &mut Congestion,
     net: &mut NetState,
-    paths: Option<Vec<Vec<CellIdx>>>,
+    found: Option<Found>,
 ) {
     cong.add(grid, net, -1);
     (net.fp, net.vfp, net.vias, net.paths, net.routed) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
-    if let Some(paths) = paths {
+    net.open = 0;
+    if let Some(Found { paths, open }) = found {
+        net.open = open;
         let (fp, vfp, vias) = footprints(grid, board, net, &paths);
         (net.fp, net.vfp, net.vias, net.paths, net.routed) = (fp, vfp, vias, paths, true);
         cong.add(grid, net, 1);
@@ -75,11 +88,11 @@ pub(super) fn net_states(
         }
         (hp * (unit(seed, n.0 as u64) - 0.5).exp2()) as i64
     });
-    let escapes = escapes(grid, board, bans);
-    let mut terminals = terminals(grid, board, bans, &escapes, fills);
+    let exits = exits(grid, board, bans);
+    let mut terminals = terminals(grid, board, bans, &exits, fills);
     let mut by_net: HashMap<NetId, Vec<Escape>> = HashMap::new();
     for (k, pad) in board.pads.iter().enumerate() {
-        if let (Some(net), Some(e)) = (pad.net, escapes.get(&k)) {
+        if let (Some(net), Some(e)) = (pad.net, exits.escapes.get(&k)) {
             by_net.entry(net).or_default().extend(e.iter().cloned());
         }
     }
@@ -99,6 +112,7 @@ pub(super) fn net_states(
             vfp: Vec::new(),
             vias: Vec::new(),
             routed: false,
+            open: 0,
             neighbour_width: neighbour_width(board, id),
             margin: options.window_margin,
         })
@@ -107,7 +121,7 @@ pub(super) fn net_states(
 }
 
 /// What has to be connected, per net: groups of cells, one group per pad. A pad with
-/// `escapes` is reached at their cells. Pads that
+/// escapes is reached at their cells. Pads that
 /// tracks and vias on `board` already join are one group, which also has the cells on that
 /// copper where a new track can end: centre inside the copper (so the joint is a real
 /// overlap, not a graze) and far enough from other nets.
@@ -119,7 +133,7 @@ fn terminals(
     grid: &RoutingGrid,
     board: &Board,
     bans: &PadBans,
-    escapes: &HashMap<usize, Vec<Escape>>,
+    exits: &Exits,
     fills: &[Fill],
 ) -> HashMap<NetId, Terminals> {
     let groups = if board.tracks.is_empty() && board.vias.is_empty() && fills.is_empty() {
@@ -138,13 +152,16 @@ fn terminals(
             list.push(Vec::new());
         }
         let centre = pad.layers.iter().map(|&l| grid.cell_of(pad.at, l));
-        match escapes.get(&i) {
+        match exits.escapes.get(&i) {
             // The pad itself may still be joined to a neighbour of the same net.
             Some(e) => {
                 list[k].extend(e.iter().map(|e| e.cell));
                 list[k].extend(centre.filter(|&c| grid.passable(c, net.0)));
             }
-            None => list[k].extend(centre),
+            None => {
+                list[k].extend(centre);
+                list[k].extend(exits.inner.get(&i).into_iter().flatten());
+            }
         }
     }
     for (s, g) in existing_copper(board).zip(&groups[board.pads.len()..]) {

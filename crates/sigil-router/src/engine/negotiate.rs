@@ -20,7 +20,8 @@ pub const BATCH_MARGIN: u32 = 10;
 
 impl<S: WavefrontSolver> Router<S> {
     /// Route, find conflicts, raise their cost and reroute until none is left or the
-    /// iteration budget runs out. Returns which nets are still in conflict.
+    /// iteration budget runs out; then take out the connections that are still in the way
+    /// ([`Self::salvage`]). There is no conflict on return.
     pub(super) async fn negotiate(
         &mut self,
         grid: &mut RoutingGrid,
@@ -29,10 +30,12 @@ impl<S: WavefrontSolver> Router<S> {
         cong: &mut Congestion,
         workers: &mut [Worker],
         out: &mut RouteResult,
-    ) -> Result<Vec<bool>, RouteError> {
+    ) -> Result<(), RouteError> {
         let mut conflicted: Vec<bool> = vec![true; nets.len()];
         // Pairs `(a, b)`, `a < b`, that conflicted with each other in the last iteration.
         let mut pairs: HashSet<(usize, usize)> = HashSet::new();
+        // Fewest conflicts so far, and when.
+        let (mut low, mut low_at) = (usize::MAX, 0);
         for iter in 0..self.options.max_iterations {
             out.iterations += 1;
             let todo: Vec<usize> = (0..nets.len())
@@ -82,7 +85,7 @@ impl<S: WavefrontSolver> Router<S> {
                 }
             }
             let n_conf = conflicted.iter().filter(|&&c| c).count();
-            let n_fail = nets.iter().filter(|n| !n.routed).count();
+            let n_fail = nets.iter().filter(|n| n.open > 0).count();
             info!(
                 iter,
                 rerouted = todo.len(),
@@ -91,17 +94,22 @@ impl<S: WavefrontSolver> Router<S> {
                 expansions = out.expansions,
                 "PathFinder iteration"
             );
-            if n_conf == 0 {
+            if n_conf < low {
+                (low, low_at) = (n_conf, iter);
+            }
+            if n_conf == 0 || iter - low_at >= self.options.stall_iterations {
                 break;
             }
             for &c in &found.hot {
                 cong.history[c as usize] += self.options.history_factor;
             }
             tracing::trace!(hot = found.hot.len(), "hot cells");
-            cong.present *= self.options.present_growth;
+            cong.present = (cong.present * self.options.present_growth)
+                .min(self.options.present_max.max(cong.present));
             cong.refresh_all(grid);
         }
-        Ok(conflicted)
+        self.salvage(grid, board, nets, &conflicted, cong, out)
+            .await
     }
 
     /// Route one batch (`chunk`) on this thread: one net at a time, or in lockstep if the
@@ -130,10 +138,10 @@ impl<S: WavefrontSolver> Router<S> {
             };
             let spec = self.search_net(grid, cong, &nets[k], search).await;
             spec.count_in(out);
-            found.push(spec.paths?);
+            found.push(spec.found?);
         }
-        for (&k, paths) in chunk.iter().zip(found) {
-            install(grid, board, cong, &mut nets[k], paths);
+        for (&k, found) in chunk.iter().zip(found) {
+            install(grid, board, cong, &mut nets[k], Some(found));
         }
         Ok(())
     }

@@ -28,6 +28,7 @@ the next pin (6 clearance violations).
   KiCad complex_hierarchy; bm05 39 → 46 / 47, bm06 17 → 25 / 26, bm11 26 → 30 / 35.
 - Boards without sealed pads route exactly as before: z80 and m68k byte-identical.
 - bm10 went from 59 / 63 nets with 10 violations to 58 / 63 with none.
-- A net wider than the strip still fails: there is no neck-down.
+- A net wider than the strip still fails: there is no neck-down. (Since ADR-0012 the escape may
+  be as narrow as the default width, and rows of pins are tried in several orders.)
 - 45° steps (`--diagonal`, opt-in) need wider gaps than 0.5 mm pitch leaves; some nets
   stay in conflict there (bm01 91 / 99).

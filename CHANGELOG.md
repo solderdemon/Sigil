@@ -4,6 +4,15 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+### Changed
+- `routeJson` returns the copper of nets that could be routed only in part, and gives up
+  single connections instead of whole nets when a conflict cannot be solved (ADR-0012). Use
+  `drcJson` (`unconnected`) to see whether something is missing. Boards that were routed
+  completely come out as before, unless they needed more than about 15 iterations.
+- Rust: `RouteResult::failed` lists nets with something missing; their copper is in `tracks`
+  and `vias`. `RouteOptions` has `present_max` and `stall_iterations`; `max_iterations` is 200.
+- CLI: `--present-max`, `--stall-iterations`.
+
 ### Fixed
 - `routeJson`: a net with a larger `clearance` than its neighbours keeps it from their pads,
   too (ADR-0011). Boards where all nets have the same clearance and at most one width besides

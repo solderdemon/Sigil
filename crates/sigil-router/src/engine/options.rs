@@ -21,10 +21,17 @@ pub struct RouteOptions {
     pub via_at_spoke_cost: u32,
     /// PathFinder iteration budget (iteration 0 = initial routing).
     pub max_iterations: u32,
+    /// Stop earlier when the number of nets in conflict has had no new low for this many
+    /// iterations.
+    pub stall_iterations: u32,
     /// Initial weight of present congestion.
     pub present_factor: f32,
     /// Multiplier applied to `present_factor` after every iteration.
     pub present_growth: f32,
+    /// Upper bound of the present-congestion weight. Without one it outgrows the history
+    /// and then the cost cap of a cell: every conflict costs the same, whatever was
+    /// learned, and the nets that are left swap places for ever.
+    pub present_max: f32,
     /// History added to a conflicted cell after every iteration (in free-cell units).
     pub history_factor: f32,
     /// Extra cost of a step against the layer's preferred direction, in free cells.
@@ -100,9 +107,11 @@ impl Default for RouteOptions {
             plane_via_cost: 10,
             via_in_pad_cost: 20,
             via_at_spoke_cost: 30,
-            max_iterations: 40,
+            max_iterations: 200,
+            stall_iterations: 40,
             present_factor: 0.5,
             present_growth: 1.5,
+            present_max: 300.0,
             history_factor: 1.0,
             wrong_way_cost: 0.5,
             cleanup_passes: 4,
@@ -130,8 +139,10 @@ impl Default for RouteOptions {
 pub struct RouteResult {
     pub tracks: Vec<Track>,
     pub vias: Vec<Via>,
+    /// Completely routed nets.
     pub routed: Vec<NetId>,
-    /// Unreachable nets plus nets still in conflict at the end.
+    /// Nets with at least one pad that could not be connected. What could be connected of
+    /// them is in `tracks` and `vias`.
     pub failed: Vec<NetId>,
     /// Number of wavefront expansions (solver calls) — the unit of work we optimise.
     pub expansions: u32,
@@ -148,7 +159,8 @@ pub struct RouteResult {
     pub grid_cells: u64,
     /// PathFinder iterations run.
     pub iterations: u32,
-    /// Nets in conflict after the last iteration (subset of `failed`).
+    /// Nets of `failed` that lost connections to a conflict which the negotiation did not
+    /// solve; the others have pads that cannot be reached at all.
     pub conflicts: usize,
     /// Nets routed on parallel workers (ADR-0006).
     pub parallel_nets: u32,

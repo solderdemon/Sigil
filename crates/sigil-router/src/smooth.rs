@@ -110,6 +110,16 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
             *deg.entry(t.start).or_default() += 1;
             *deg.entry(t.end).or_default() += 1;
         }
+        // Where a necked-down track meets one of the net's width: each keeps its own.
+        let mut widths: HashMap<Point, Nm> = HashMap::new();
+        let mut steps: HashSet<Point> = HashSet::new();
+        for t in ts.iter() {
+            for p in [t.start, t.end] {
+                if *widths.entry(p).or_insert(t.width) != t.width {
+                    steps.insert(p);
+                }
+            }
+        }
         // Points on an own pad stay: a path through a pad connects it there. So do points
         // on copper from before routing: new copper joins it exactly there.
         let &(net, layer) = &*key;
@@ -124,6 +134,7 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
             fixed.contains(p)
                 || deg.get(p) != Some(&2)
                 || existing.contains(p)
+                || steps.contains(p)
                 || boxes.iter().any(|b| b.contains(*p))
         };
         let mut at: HashMap<Point, Vec<usize>> = HashMap::new();
