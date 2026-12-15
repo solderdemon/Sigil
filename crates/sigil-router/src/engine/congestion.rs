@@ -31,9 +31,9 @@ pub(super) struct Congestion {
     pub(super) present: f32,
     pub(super) bans: PadBans,
     /// Net being routed (its own pad bans are lifted), or `NO_OWNER`.
-    pub(super) cur: u32,
+    cur: u32,
     /// Whether the net being routed is wide (wide bans apply).
-    pub(super) cur_wide: bool,
+    cur_wide: bool,
 }
 
 /// Per-cell pad keep-outs for vias and wide tracks: the net whose pad it is (only that
@@ -175,13 +175,29 @@ impl Congestion {
         cong
     }
 
+    /// Show the board as `net` sees it: without its own copper, its own pad bans lifted
+    /// and, for a wide net, the wide bans in force. Undone by [`Self::put_back`]; between
+    /// the two, only read.
+    pub(super) fn lift(&mut self, grid: &mut RoutingGrid, board: &Board, net: &NetState) {
+        self.add(grid, net, -1);
+        let wide = board.track_width_of(net.id) > board.rules.track_width;
+        self.begin(grid, net.id, wide);
+    }
+
+    /// Undo [`Self::lift`] of `net`.
+    pub(super) fn put_back(&mut self, grid: &mut RoutingGrid, net: &NetState) {
+        debug_assert_eq!(self.cur, net.id.0, "put back a net that was not lifted");
+        self.end(grid);
+        self.add(grid, net, 1);
+    }
+
     /// Lift `net`'s own pad bans (and apply wide bans if `wide`) for the next search.
-    pub(super) fn begin(&mut self, grid: &mut RoutingGrid, net: NetId, wide: bool) {
+    fn begin(&mut self, grid: &mut RoutingGrid, net: NetId, wide: bool) {
         (self.cur, self.cur_wide) = (net.0, wide && !self.bans.wide.is_empty());
         self.refresh_bans(grid, net.0, self.cur_wide);
     }
 
-    pub(super) fn end(&mut self, grid: &mut RoutingGrid) {
+    fn end(&mut self, grid: &mut RoutingGrid) {
         let net = self.cur;
         let was_wide = self.cur_wide;
         (self.cur, self.cur_wide) = (NO_OWNER, false);

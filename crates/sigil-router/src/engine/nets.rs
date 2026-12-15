@@ -29,8 +29,7 @@ pub(super) struct NetState {
     pub(super) margin: Option<u32>,
 }
 
-/// Replace `net`'s copper with `paths` (`None` = unrouted) and count the new footprints.
-/// The old ones must already be removed from `cong`.
+/// Replace `net`'s copper with `paths` (`None` = unrouted), here and in `cong`.
 pub(super) fn install(
     grid: &mut RoutingGrid,
     board: &Board,
@@ -38,6 +37,7 @@ pub(super) fn install(
     net: &mut NetState,
     paths: Option<Vec<Vec<CellIdx>>>,
 ) {
+    cong.add(grid, net, -1);
     (net.fp, net.vfp, net.vias, net.paths, net.routed) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
     if let Some(paths) = paths {

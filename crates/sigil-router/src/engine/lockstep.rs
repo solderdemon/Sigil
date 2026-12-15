@@ -62,18 +62,12 @@ impl<S: WavefrontSolver> Router<S> {
         let snapshot =
             |grid: &mut RoutingGrid, cong: &mut Congestion, k: usize, reqs: &[&WaveRequest]| {
                 let net = &nets[k];
-                cong.add(grid, net, -1);
-                cong.begin(
-                    grid,
-                    net.id,
-                    board.track_width_of(net.id) > board.rules.track_width,
-                );
+                cong.lift(grid, board, net);
                 let ps: Vec<WindowProblem> = reqs
                     .iter()
                     .map(|req| WindowProblem::extract(grid, req))
                     .collect();
-                cong.end(grid);
-                cong.add(grid, net, 1);
+                cong.put_back(grid, net);
                 ps
             };
         let count = |out: &mut RouteResult, ps: &[WindowProblem]| {

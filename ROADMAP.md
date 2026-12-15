@@ -430,6 +430,9 @@ Order matters: each step unblocks the next.
   congestion, negotiate, search, lockstep, workers, cleanup, geometry, tests;
   `Router::route` now only runs the stages. Code moved, not changed; the public API is the
   same. Output byte-identical on z80 (default, 1 thread, `--batch 1`, `--connections`,
-  `--diagonal --bend-cost 1`), m68k and the demo board (sweep, GPU). Left to do: "lift the
-  net's own copper → search → put it back" still exists in four places (`negotiate`,
-  `lockstep`, `workers`, `cleanup`) and should become one.
+  `--diagonal --bend-cost 1`), m68k and the demo board (sweep, GPU).
+- 2026-12-15 — One way to search a net: `Congestion::lift` / `put_back` show the board as a
+  net sees it, and `Router::search_net` (lift → search → put back, nothing committed) is
+  used by the PathFinder loop, the workers and the clean-up; only lockstep lifts by itself,
+  to extract its windows. `install` now also removes the old copper. Output byte-identical
+  in 13 runs: z80, m68k, demo; batches and `--batch 1`, windows, connections, sweep, GPU.

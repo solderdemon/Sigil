@@ -10,7 +10,7 @@ use super::{
     congestion::Congestion,
     nets::{NetState, install},
     options::{RouteOptions, RouteResult},
-    search::Search,
+    search::{Search, Spec},
 };
 use crate::{
     CellIdx, RouteError, RoutingGrid, WavefrontSolver,
@@ -27,12 +27,6 @@ pub(super) struct Worker {
     pub(super) applied: usize,
     /// Results of the current batch: (position in the batch, result).
     pub(super) done: Vec<(usize, Spec)>,
-}
-
-/// Result of one net's search on a worker, and its counters.
-pub(super) struct Spec {
-    pub(super) paths: Result<Option<Vec<Vec<CellIdx>>>, RouteError>,
-    pub(super) out: RouteResult,
 }
 
 /// Copy the main state into every worker and reset their commit-log position.
@@ -58,10 +52,14 @@ impl Worker {
         self.applied = log.len();
     }
 
-    /// Route `net` against the copy minus its own copper; the copy is restored after.
-    fn route(&mut self, opts: &RouteOptions, net: &NetState, wide: bool, search: Search) -> Spec {
-        self.cong.add(&mut self.grid, net, -1);
-        self.cong.begin(&mut self.grid, net.id, wide);
+    /// Search `net` against the copy, which is as before on return.
+    fn route(
+        &mut self,
+        opts: &RouteOptions,
+        board: &Board,
+        net: &NetState,
+        search: Search,
+    ) -> Spec {
         let mut router = Router {
             solver: Fork {
                 inner: &mut *self.solver,
@@ -69,12 +67,7 @@ impl Worker {
             options: opts.clone(),
             executor: None,
         };
-        let mut out = RouteResult::default();
-        let paths =
-            block_ready(router.route_net(&self.grid, net.id, &net.terminals, search, &mut out));
-        self.cong.end(&mut self.grid);
-        self.cong.add(&mut self.grid, net, 1);
-        Spec { paths, out }
+        block_ready(router.search_net(&mut self.grid, board, &mut self.cong, net, search))
     }
 }
 
@@ -125,18 +118,10 @@ impl<S: WavefrontSolver> Router<S> {
         let results = self.run_workers(board, nets, chunk, workers, log, search, true);
         for (i, spec) in results.into_iter().enumerate() {
             let k = chunk[i];
-            out.expansions += spec.out.expansions;
-            out.pf_searches += spec.out.pf_searches;
-            out.pf_window_cells += spec.out.pf_window_cells;
-            out.window_fallbacks += spec.out.window_fallbacks;
+            spec.count_in(out);
             out.parallel_nets += 1;
-            let old = [
-                std::mem::take(&mut nets[k].fp),
-                std::mem::take(&mut nets[k].vfp),
-            ];
-            cong.add_cells(grid, &old[0], &old[1], -1);
+            let [ofp, ovfp] = [nets[k].fp.clone(), nets[k].vfp.clone()];
             install(grid, board, cong, &mut nets[k], spec.paths?);
-            let [ofp, ovfp] = old;
             log.push([ofp, ovfp, nets[k].fp.clone(), nets[k].vfp.clone()]);
         }
         Ok(())
@@ -173,12 +158,11 @@ impl<S: WavefrontSolver> Router<S> {
                             let i = next.fetch_add(1, Ordering::Relaxed);
                             let Some(&k) = chunk.get(i) else { break };
                             let net = &nets[k];
-                            let wide = board.track_width_of(net.id) > board.rules.track_width;
                             let mut search = search;
                             if own_margin {
                                 search.margin = net.margin;
                             }
-                            let spec = w.route(opts, net, wide, search);
+                            let spec = w.route(opts, board, net, search);
                             w.done.push((i, spec));
                         }
                     }) as Box<dyn FnOnce() + Send + '_>

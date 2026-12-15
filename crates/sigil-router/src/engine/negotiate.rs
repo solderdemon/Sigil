@@ -125,33 +125,16 @@ impl<S: WavefrontSolver> Router<S> {
                 .await?;
         }
         for &k in chunk.iter().filter(|_| !lockstep) {
-            let id = nets[k].id;
-            cong.add(grid, &nets[k], -1);
-            let wide = board.track_width_of(id) > board.rules.track_width;
-            cong.begin(grid, id, wide);
-            let paths = self
-                .route_net(
-                    grid,
-                    id,
-                    &nets[k].terminals,
-                    Search {
-                        via_cost: self.options.via_cost,
-                        margin: nets[k].margin,
-                        pathfinder: true,
-                    },
-                    out,
-                )
-                .await;
-            cong.end(grid);
-            if chunk.len() > 1 {
-                cong.add(grid, &nets[k], 1);
-            }
-            found.push(paths?);
+            let search = Search {
+                via_cost: self.options.via_cost,
+                margin: nets[k].margin,
+                pathfinder: true,
+            };
+            let spec = self.search_net(grid, board, cong, &nets[k], search).await;
+            spec.count_in(out);
+            found.push(spec.paths?);
         }
         for (&k, paths) in chunk.iter().zip(found) {
-            if lockstep || chunk.len() > 1 {
-                cong.add(grid, &nets[k], -1);
-            }
             install(grid, board, cong, &mut nets[k], paths);
         }
         Ok(())

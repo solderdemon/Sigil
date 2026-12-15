@@ -1,8 +1,11 @@
 //! Searches of one net: requests, windows and tree growth.
 
-use sigil_core::NetId;
+use sigil_core::{Board, NetId};
 
-use super::{Router, SCALE, geometry::backtrace, options::RouteResult};
+use super::{
+    Router, SCALE, congestion::Congestion, geometry::backtrace, nets::NetState,
+    options::RouteResult,
+};
 use crate::{
     CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
     solver::INF,
@@ -22,8 +25,44 @@ pub(super) struct Search {
     pub(super) pathfinder: bool,
 }
 
+/// Result of one net's search, not committed yet, and its counters.
+pub(super) struct Spec {
+    pub(super) paths: Result<Option<Vec<Vec<CellIdx>>>, RouteError>,
+    pub(super) out: RouteResult,
+}
+
+impl Spec {
+    /// Add the search counters to `out`.
+    pub(super) fn count_in(&self, out: &mut RouteResult) {
+        out.expansions += self.out.expansions;
+        out.pf_searches += self.out.pf_searches;
+        out.pf_window_cells += self.out.pf_window_cells;
+        out.window_fallbacks += self.out.window_fallbacks;
+    }
+}
+
 impl<S: WavefrontSolver> Router<S> {
-    pub(super) async fn route_net(
+    /// Search `net` on the board as it sees it ([`Congestion::lift`]): everyone else's
+    /// copper, not its own. Nothing is committed: `grid` and `cong` are as before on
+    /// return. The one way every mode but lockstep routes a net.
+    pub(super) async fn search_net(
+        &mut self,
+        grid: &mut RoutingGrid,
+        board: &Board,
+        cong: &mut Congestion,
+        net: &NetState,
+        search: Search,
+    ) -> Spec {
+        let mut out = RouteResult::default();
+        cong.lift(grid, board, net);
+        let paths = self
+            .route_net(grid, net.id, &net.terminals, search, &mut out)
+            .await;
+        cong.put_back(grid, net);
+        Spec { paths, out }
+    }
+
+    async fn route_net(
         &mut self,
         grid: &RoutingGrid,
         net: NetId,

@@ -10,7 +10,7 @@ use super::{
     nets::NetState,
     options::RouteResult,
     search::Search,
-    workers::{Spec, Worker, sync_workers},
+    workers::{Worker, sync_workers},
 };
 use crate::{CellIdx, RouteError, RoutingGrid, WavefrontSolver};
 
@@ -78,52 +78,23 @@ impl<S: WavefrontSolver> Router<S> {
                 1
             };
             for chunk in order.chunks(group) {
-                let mut pre: Vec<Option<Spec>> = if group == 1 {
-                    vec![None]
-                } else if !workers.is_empty() {
-                    self.run_workers(board, nets, chunk, workers, &log, search, false)
-                        .into_iter()
-                        .map(Some)
-                        .collect()
-                } else {
-                    let mut pre = Vec::with_capacity(chunk.len());
+                let found = if workers.is_empty() {
+                    let mut found = Vec::with_capacity(chunk.len());
                     for &k in chunk {
-                        let id = nets[k].id;
-                        let wide = board.track_width_of(id) > board.rules.track_width;
-                        cong.add(grid, &nets[k], -1);
-                        cong.begin(grid, id, wide);
-                        let mut o = RouteResult::default();
-                        let paths = self
-                            .route_net(grid, id, &nets[k].terminals, search, &mut o)
-                            .await;
-                        cong.end(grid);
-                        cong.add(grid, &nets[k], 1);
-                        pre.push(Some(Spec { paths, out: o }));
+                        found.push(self.search_net(grid, board, cong, &nets[k], search).await);
                     }
-                    pre
+                    found
+                } else {
+                    self.run_workers(board, nets, chunk, workers, &log, search, false)
                 };
-                for (&k, spec) in chunk.iter().zip(pre.iter_mut()) {
+                for (&k, spec) in chunk.iter().zip(found) {
+                    let id = nets[k].id;
                     let old = [nets[k].fp.clone(), nets[k].vfp.clone()];
                     cong.add(grid, &nets[k], -1);
                     count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), -1);
                     count(&mut vias, &mut nets[k].vias.iter().copied(), -1);
-                    let id = nets[k].id;
-                    let found = match spec.take() {
-                        Some(spec) => {
-                            out.expansions += spec.out.expansions;
-                            spec.paths
-                        }
-                        None => {
-                            let wide = board.track_width_of(id) > board.rules.track_width;
-                            cong.begin(grid, id, wide);
-                            let found = self
-                                .route_net(grid, id, &nets[k].terminals, search, out)
-                                .await;
-                            cong.end(grid);
-                            found
-                        }
-                    };
-                    if let Some(paths) = found? {
+                    spec.count_in(out);
+                    if let Some(paths) = spec.paths? {
                         let (fp, vfp, new_vias) = footprints(grid, board, id, &paths);
                         let (old_v, new_v) = (nets[k].vias.len(), new_vias.len());
                         let better = new_v < old_v
