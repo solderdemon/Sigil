@@ -162,7 +162,9 @@ impl Ctx {
 /// Parse a `.dsn` into a [`Board`] (pads, nets, rules, outline, pre-routed wiring).
 pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
     let root = sexpr::parse(src)?;
-    if root.head() != Some("pcb") {
+    // Keywords are not case-sensitive. EasyEDA (Standard and Pro) writes this one in capitals.
+    let easyeda = root.head() == Some("PCB");
+    if !root.head().is_some_and(|h| h.eq_ignore_ascii_case("pcb")) {
         return Err(bad("not a Specctra DSN file (expected `(pcb ...)`)"));
     }
     let unit = root
@@ -170,9 +172,14 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         .or_else(|| root.child("resolution"))
         .and_then(|u| u.atom(0))
         .unwrap_or("um");
-    let frame = Frame {
-        nm: unit_nm(unit).ok_or_else(|| bad(format!("unknown unit {unit}")))?,
-    };
+    let mut nm = unit_nm(unit).ok_or_else(|| bad(format!("unknown unit {unit}")))?;
+    if easyeda && unit.eq_ignore_ascii_case("mil") {
+        // It says mil but counts in its own unit, 10 mil: a via is "2.4" wide, a board "325".
+        // TODO(phase 1): EasyEDA reads a session in that unit, too; `to_ses` writes µm.
+        tracing::info!("EasyEDA file: lengths are in units of 10 mil");
+        nm *= 10.0;
+    }
+    let frame = Frame { nm };
 
     let structure = root
         .child("structure")
@@ -291,7 +298,7 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
 
     // Rules.
     let mut rules = DesignRules::default();
-    if let Some(r) = structure.child("rule") {
+    for r in structure.children("rule") {
         apply_rule(r, frame, &mut rules.track_width, &mut rules.clearance)?;
     }
     if let Some(via_name) = structure.child("via").and_then(|v| v.atom(0)) {
@@ -354,7 +361,7 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         }
         for class in network.children("class") {
             let (mut w, mut c) = (Nm::MIN, Nm::MIN);
-            if let Some(r) = class.child("rule") {
+            for r in class.children("rule") {
                 apply_rule(r, frame, &mut w, &mut c)?;
             }
             for name in class.atoms().skip(1) {
@@ -582,7 +589,9 @@ fn apply_rule(r: &Sexpr, f: Frame, width: &mut Nm, clearance: &mut Nm) -> Result
         *width = f.len(num(w.atom(0))?);
     }
     // Plain `(clearance N)`; typed ones like `(clearance 50 (type smd_smd))` are ignored for now.
-    if let Some(c) = r.children("clearance").find(|c| c.child("type").is_none()) {
+    // `clear` is the short form, used by EasyEDA.
+    let mut all = r.children("clearance").chain(r.children("clear"));
+    if let Some(c) = all.find(|c| c.child("type").is_none()) {
         *clearance = f.len(num(c.atom(0))?);
     }
     Ok(())

@@ -164,3 +164,28 @@ fn rounded_pads_have_their_real_size() {
         assert_eq!(w, 250_476);
     }
 }
+
+/// EasyEDA writes `(PCB` and says `mil` for lengths in units of 10 mil.
+#[test]
+fn easyeda_files_load_in_their_real_size() {
+    let load = |head: &str| {
+        let src = format!(
+            "({head} '' (resolution mil 1000)
+              (structure (boundary (path signal 0 0 0 100 0 100 200 0 200 0 0))
+                (rule (clear 0.6)) (rule (width 1))
+                (layer 1 (type signal)) (layer 2 (type signal)))
+              (placement) (library) (network))"
+        );
+        specctra::dsn_from_str(&src).unwrap()
+    };
+    let b = load("PCB");
+    assert_eq!(
+        (b.outline.width(), b.outline.height()),
+        (mm(25.4), mm(50.8))
+    );
+    assert_eq!(
+        (b.rules.track_width, b.rules.clearance),
+        (mm(0.254), mm(0.1524))
+    );
+    assert_eq!(load("pcb").outline.width(), mm(2.54));
+}

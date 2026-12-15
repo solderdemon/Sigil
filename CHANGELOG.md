@@ -31,6 +31,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - CLI: `--present-max`, `--stall-iterations`.
 
 ### Fixed
+- DSN import: files from EasyEDA load, in their real size and with their rules. (Sessions are not in its unit yet.)
+- A net that its planes join completely is repaired when other nets cut the plane.
 - Vias keep off the holes of through-hole pads of their own net (KiCad: `hole_to_hole`).
 - DSN import: pins of components with a quoted name (`"J3-X1"-3`, as KiCad writes names with a
   hyphen) were left out of their nets without a word.

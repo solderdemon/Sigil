@@ -33,10 +33,15 @@ Order matters: each step unblocks the next.
    - [x] Copper planes (`plane`, [ADR-0010](docs/adr/0010-copper-planes.md)): real fill in the
          DRC, pads connected to planes on `power` layers. `smd_smd` is pad-to-pad, i.e.
          placement: nothing to do for routing
-   - [ ] Planes: use pours on *outer* layers and partial zones as connections; convergence on
+   - [ ] Planes: convergence on
          dense PGA boards (about half of the seeds leave cut-off pads or conflicts)
    - [x] Full zones on inner layers marked `signal` are used as planes
          ([ADR-0017](docs/adr/0017-full-zones-on-signal-layers.md))
+   - [x] Pours on *outer* layers as connections: tried, no gain, dropped
+         ([ADR-0017](docs/adr/0017-full-zones-on-signal-layers.md))
+   - [x] EasyEDA files (`(PCB`, lengths in 10 mil although they say mil)
+   - [ ] EasyEDA: sessions in its own unit (`to_ses` writes µm), checked with an import there
+   - [ ] Issue289 FHT-8086 (EasyEDA, 6 layers): 80 of 637 connections stay open, 94 s
    - [x] Vias keep off the holes of through-hole pads of their own net (KiCad `hole_to_hole`):
          no drills in the DSN, so the hole is taken to be as big as the pad allows
    - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
@@ -83,7 +88,8 @@ Order matters: each step unblocks the next.
    - [x] Thermal spokes: counted as KiCad does, missing ones added after routing
          ([ADR-0016](docs/adr/0016-thermal-spokes.md))
    - [ ] Starved thermals that are left (KiCad errors; z80 7–14, Freerouting's z80 0): pads on
-         islands closed by foreign tracks; needs pours as connections, or pushing those tracks
+         islands closed by foreign tracks; needs pushing those tracks (pours as connections did not
+         help, ADR-0017)
    - [ ] Cut-outs inside the board: KiCad writes them as `(keepout "" (polygon signal …))`, so
          copper keeps only the track clearance from them, not the edge clearance (Watchy)
    - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
@@ -587,3 +593,17 @@ Order matters: each step unblocks the next.
   Corpus, seed 0: open connections dev 346 → 346, holdout 737 → 737, vias −0.2 % / same; two dev boards worse
   (Issue022 0 → 1 open, over 4 seeds 3 → 5; RoyalBlue54L one less open but 2 errors, the same on
   seeds 1 and 2). Our DRC still cannot see such faults. Next: pours on outer layers.
+- 2026-12-15 — Pours on outer layers as connections: tried and dropped (ADR-0017). 11 boards, 3 seeds:
+  up to 25 % less track, but more vias (flat_hierarchy 0 → 10, m68k-gpio 59 → 100), no fewer
+  starved pads, and on z80 mostly incomplete, so routed twice. Found on the way and fixed: a
+  net that its planes join completely was dropped from the routing, so nothing repaired it when
+  other nets cut the plane. No effect on the corpus (seed 0) or on three boards in KiCad (seeds
+  0 and 1): identical results. Next: the four dev boards that end in an error; moving the tracks that
+  close islands.
+- 2026-12-15 — The four dev boards that ended in an error are all from EasyEDA: it writes `(PCB`,
+  lengths in units of 10 mil that it calls mil, `clear` for `clearance`, and one `rule` per value.
+  All are read now; no other corpus board has these. Issue070, Issue721 and Issue289 FHT-VGA (6 layers,
+  747 connections, 50 s) are complete with no new violations; Issue289 FHT-8086 leaves 80 of 637 open.
+  Of six more such files in holdout, three load and three still end in an error (not looked at), so corpus
+  totals change from here on. Not done: sessions that EasyEDA can read back.
+  Next: FHT-8086, then moving the tracks that close islands.
