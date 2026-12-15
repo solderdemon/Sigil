@@ -436,3 +436,6 @@ Order matters: each step unblocks the next.
   used by the PathFinder loop, the workers and the clean-up; only lockstep lifts by itself,
   to extract its windows. `install` now also removes the old copper. Output byte-identical
   in 13 runs: z80, m68k, demo; batches and `--batch 1`, windows, connections, sweep, GPU.
+- 2026-12-15 — WASM `auto` = CPU, like the CLI and desktop. First browser timing (desktop
+  app's browser pane, M5, in a Web Worker): z80 CPU 7.7 s (one thread), WebGPU 41.9 s; demo
+  0.54 / 0.63 s; same routes from both, 0 violations, 0 unconnected.

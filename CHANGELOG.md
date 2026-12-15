@@ -9,6 +9,9 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   `routeJson` respects it; `drcJson` reports the new issue kind `keepout`.
 
 ### Changed
+- `routeJson` backend `"auto"` (the default) now means CPU, as in the CLI and desktop app;
+  it used to try WebGPU first. Same routes, faster (z80 in the browser: 7.7 s vs 41.9 s).
+  Pass `"gpu"` to use WebGPU.
 - **`routeJson` keeps `tracks` and `vias` already on the board**: it routes around them and
   only adds what is missing. It used to ignore them and add a second routing on top. Clear
   them first to route from scratch.

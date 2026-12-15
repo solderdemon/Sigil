@@ -39,7 +39,9 @@ pub async fn gpu_available() -> bool {
 
 /// Route a board given as Sigil JSON; returns the board with tracks/vias added, as JSON.
 ///
-/// `options_json`: `{ "backend": "auto" | "cpu" | "gpu", "pitchMm"?: number, "viaCost"?: number }`
+/// `options_json`: `{ "backend": "auto" | "cpu" | "gpu", "pitchMm"?: number, "viaCost"?: number }`.
+/// `"auto"` (the default) is the fastest backend: the CPU today, as in the CLI and the
+/// desktop app. `"gpu"` fails if WebGPU is not usable.
 #[wasm_bindgen(js_name = routeJson)]
 pub async fn route_json(board_json: &str, options_json: Option<String>) -> Result<String, JsError> {
     let mut board = sigil_io::json::from_str(board_json)?;
@@ -58,16 +60,11 @@ pub async fn route_json(board_json: &str, options_json: Option<String>) -> Resul
     };
 
     #[cfg(feature = "gpu")]
-    if backend != "cpu" {
-        match sigil_gpu::GpuSolver::new().await {
-            Ok(gpu) => {
-                let res = Router::new(gpu, options).route(&board).await?;
-                res.apply(&mut board);
-                return Ok(sigil_io::json::to_string(&board)?);
-            }
-            Err(e) if backend == "gpu" => return Err(JsError::new(&e.to_string())),
-            Err(_) => {}
-        }
+    if backend == "gpu" {
+        let gpu = sigil_gpu::GpuSolver::new().await?;
+        let res = Router::new(gpu, options).route(&board).await?;
+        res.apply(&mut board);
+        return Ok(sigil_io::json::to_string(&board)?);
     }
     #[cfg(not(feature = "gpu"))]
     if backend == "gpu" {

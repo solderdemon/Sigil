@@ -1,7 +1,7 @@
 # @sigil/sigil-wasm
 
-WebAssembly build of the [Sigil](../../README.md) PCB autorouter. Uses WebGPU when the
-browser has it, otherwise falls back to the CPU solver.
+WebAssembly build of the [Sigil](../../README.md) PCB autorouter. Routes on
+the CPU by default; a WebGPU backend is available but slower today.
 
 ```js
 import init, { version, gpuAvailable, routeJson } from "@sigil/sigil-wasm";
@@ -13,6 +13,8 @@ const routedBoardJson = await routeJson(boardJson, JSON.stringify({ backend: "au
 
 `routeJson(board, options?)` — `board` is Sigil JSON (see `examples/boards`), options:
 `{ backend: "auto" | "cpu" | "gpu", pitchMm?: number, viaCost?: number }`.
+`"auto"` (default) is the fastest backend, today the CPU; `"gpu"` rejects if WebGPU is not
+usable. Both give the same routes. Routing runs on the calling thread: use a Web Worker.
 Returns the board with `tracks` and `vias` filled in. Rejects with an `Error` on bad input.
 Tracks and vias already on the board are kept and routed around; clear them to route from
 scratch. Optional `keepouts`: `[{ outline: [{x, y}], holes?, grow?, layers?, tracks?, vias? }]`
