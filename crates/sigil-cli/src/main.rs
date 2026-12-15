@@ -93,6 +93,9 @@ struct RouteArgs {
     /// Extra cost (in grid cells) of a via that takes a thermal spoke from a pad.
     #[arg(long, default_value_t = RouteOptions::default().via_at_spoke_cost)]
     via_at_spoke_cost: u32,
+    /// Do not give pads that are left with too few thermal spokes new ones.
+    #[arg(long)]
+    no_add_spokes: bool,
     /// Treat this layer as a power / ground plane: no tracks on it, and its zones connect
     /// their nets. For boards whose plane layers are marked `signal`. Repeatable.
     #[arg(long, value_name = "LAYER")]
@@ -100,6 +103,10 @@ struct RouteArgs {
     /// Clearance of the planes (zones) in mm; a DSN does not say it. Default: KiCad's.
     #[arg(long)]
     plane_clearance_mm: Option<f64>,
+    /// Gap between a plane (zone) and pads of its own net, bridged by thermal spokes, in mm;
+    /// a DSN does not say it. Default: KiCad's.
+    #[arg(long)]
+    thermal_gap_mm: Option<f64>,
     /// Copper-to-edge clearance in mm; a DSN does not say it, so give the board's own rule
     /// here (KiCad: Board Setup > Constraints).
     #[arg(long)]
@@ -201,6 +208,7 @@ impl RouteArgs {
             plane_via_cost: self.plane_via_cost,
             via_in_pad_cost: self.via_in_pad_cost,
             via_at_spoke_cost: self.via_at_spoke_cost,
+            add_spokes: !self.no_add_spokes,
             max_iterations: self.max_iterations,
             stall_iterations: self.stall_iterations,
             wrong_way_cost: self.wrong_way_cost,
@@ -635,6 +643,9 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
     }
     if let Some(c) = args.plane_clearance_mm {
         board.rules.plane_clearance = mm(c);
+    }
+    if let Some(c) = args.thermal_gap_mm {
+        board.rules.thermal_gap = mm(c);
     }
     if let Some(c) = args.edge_clearance_mm {
         if !(c >= 0.0 && c.is_finite()) {

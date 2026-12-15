@@ -30,7 +30,7 @@
 //!   (the centre line of the thinner item does not reach the other's copper) where that
 //!   graze is the only link between two parts of a net;
 //! * warnings: vias that join fewer than two layers, tracks of a net meeting at an acute
-//!   angle (acid traps) outside pads, pads with a single thermal spoke into their plane.
+//!   angle (acid traps) outside pads, pads with too few thermal spokes ([`crate::thermal`]).
 //!
 //! TODO(phase 1): hole-to-hole for pad drills (DSN carries no pad drills), typed (smd_smd)
 //! clearances, acute angles at T-junctions in the middle of a track.
@@ -39,6 +39,7 @@ use crate::{
     board::{Board, LayerId, NetId, PadShape, Track, Via},
     geom::{Point, Rect, point_segment_distance as point_seg, segment_distance as seg_seg},
     plane::Fill,
+    thermal::{Live, MIN_SPOKES, thermals},
     units::Nm,
 };
 
@@ -95,8 +96,8 @@ pub enum IssueKind {
     UselessVia,
     /// Two tracks of a net meeting at less than 90° outside a pad (warning).
     AcuteAngle,
-    /// A pad joined to a plane of its net by a single thermal spoke: other copper is in the
-    /// way of the rest (warning).
+    /// A pad joined to a plane of its net by fewer thermal spokes than it should: other
+    /// copper is in the way of the rest (warning; an error in KiCad).
     StarvedThermal,
 }
 
@@ -225,6 +226,20 @@ pub fn connected_groups(board: &Board, fills: &[Fill]) -> Vec<usize> {
         }
     });
     (0..n).map(|i| dsu.find(i)).collect()
+}
+
+/// How many pads, tracks and vias touch each part of `fills`, over all fills in order.
+pub(crate) fn part_users(board: &Board, fills: &[Fill]) -> Vec<usize> {
+    let items = collect(board);
+    let mut users = vec![(0, 0); fills.iter().map(Fill::parts).sum()];
+    for_each_touch(board, &items, fills, |i, part, _| {
+        // Two spokes of a pad into one part are one user; they come one after the other.
+        let last: &mut (usize, usize) = &mut users[part - items.len()];
+        if last.1 != i + 1 {
+            *last = (last.0 + 1, i + 1);
+        }
+    });
+    users.into_iter().map(|u| u.0).collect()
 }
 
 /// Calls `f(item, part, fill)` for every item that touches a part of a fill of its net;
@@ -419,21 +434,17 @@ pub fn check(board: &Board) -> DrcReport {
             _ => {}
         }
     }
-    for fill in &fills {
-        for p in &board.pads {
-            if p.net == Some(fill.net) && p.layers.contains(&fill.layer) {
-                let spokes = fill.spokes(p, board.rules.thermal_gap).len();
-                if spokes == 1 {
-                    issues.push(Issue {
-                        kind: IssueKind::StarvedThermal,
-                        layer: Some(fill.layer),
-                        net: p.net,
-                        at: p.at,
-                        measured: 1,
-                        required: 2,
-                    });
-                }
-            }
+    for t in thermals(board, &fills, &Live::new(board, &fills)) {
+        if t.is_starved() {
+            let pad = &board.pads[t.pad];
+            issues.push(Issue {
+                kind: IssueKind::StarvedThermal,
+                layer: Some(fills[t.fill].layer),
+                net: pad.net,
+                at: pad.at,
+                measured: t.count() as Nm,
+                required: MIN_SPOKES as Nm,
+            });
         }
     }
     edge_issues(board, &mut issues);

@@ -6,7 +6,7 @@
 //! by the plane only if they touch the same part.
 
 use crate::{
-    board::{Board, LayerId, LayerKind, NetId, Pad},
+    board::{Board, LayerId, LayerKind, NetId, Pad, PadShape},
     geom::{Point, Rect, point_in_polygon, point_segment_distance},
     units::{NM_PER_MM, Nm},
 };
@@ -79,8 +79,8 @@ const EMPTY: u32 = u32::MAX;
 /// connected parts. Errs on the side of *less* copper: a neck may be missed, never invented.
 ///
 /// A DSN says nothing about how a zone is filled, so this assumes KiCad's defaults: the
-/// gaps `plane_clearance` and `thermal_gap` of the design rules, pads joined by spokes in
-/// the four axis directions ([`Self::spokes`]), vias joined solid. Where planes of different
+/// gaps `plane_clearance` and `thermal_gap` of the design rules, pads joined by four
+/// spokes ([`Self::spokes`]), vias joined solid. Where planes of different
 /// nets overlap, the smaller one is on top.
 #[derive(Debug, Clone)]
 pub struct Fill {
@@ -215,6 +215,11 @@ impl Fill {
             .collect()
     }
 
+    /// Distance between the samples.
+    pub fn step(&self) -> Nm {
+        self.step
+    }
+
     /// Number of separate parts.
     pub fn parts(&self) -> usize {
         self.sizes.len()
@@ -237,22 +242,24 @@ impl Fill {
         (l != EMPTY).then_some(l as usize)
     }
 
+    /// Is `p` on copper of the fill (not only the centre of the pen, as [`Self::part_at`])?
+    pub fn covers(&self, p: Point) -> bool {
+        let r = MIN_FILL_WIDTH / 2;
+        let d = |q: Point| ((q.x - p.x) as f64).hypot((q.y - p.y) as f64) - r as f64;
+        !self
+            .parts_in(Rect::from_center(p, 0, 0).inflate(r), d)
+            .is_empty()
+    }
+
     /// The parts that the thermal spokes of `pad` (of the plane's net, on its layer) reach:
-    /// `(part, end of the spoke)` of every spoke that ends in copper, so up to four.
+    /// `(part, end of the spoke)` of every spoke that ends in copper, so up to four
+    /// (see [`spoke_point`]).
     pub fn spokes(&self, pad: &Pad, thermal_gap: Nm) -> Vec<(usize, Point)> {
-        let b = pad.shape.bbox(pad.at);
         // The first samples past the gap: the pen's centre is half a pen from its edge.
         let first = thermal_gap + MIN_FILL_WIDTH / 2;
-        [(1, 0), (-1, 0), (0, 1), (0, -1)]
-            .into_iter()
-            .filter_map(|(dx, dy)| {
-                let end = |k: Nm| {
-                    let d = first + k * self.step / 2;
-                    Point::new(
-                        pad.at.x + dx * (b.width() / 2 + d),
-                        pad.at.y + dy * (b.height() / 2 + d),
-                    )
-                };
+        (0..4)
+            .filter_map(|dir| {
+                let end = |k: Nm| spoke_point(pad, dir, first + k * self.step / 2);
                 (0..=2).find_map(|k| Some((self.part_at(end(k))?, end(k))))
             })
             .collect()
@@ -373,6 +380,25 @@ impl Fill {
     }
 }
 
+/// The point of spoke `dir` (`0..4`, the opposite one is `dir ^ 2`) of `pad` that is `beyond`
+/// the edge of the pad. As in KiCad, the spokes of round pads are diagonal, those of all
+/// others go along the axes.
+pub(crate) fn spoke_point(pad: &Pad, dir: usize, beyond: Nm) -> Point {
+    let b = pad.shape.bbox(pad.at);
+    let ((dx, dy), scale) = match pad.shape {
+        PadShape::Circle { .. } => (
+            [(1, 1), (-1, 1), (-1, -1), (1, -1)][dir],
+            std::f64::consts::FRAC_1_SQRT_2,
+        ),
+        _ => ([(1, 0), (0, 1), (-1, 0), (0, -1)][dir], 1.0),
+    };
+    let along = |side: Nm| ((side / 2 + beyond) as f64 * scale).round() as Nm;
+    Point::new(
+        pad.at.x + dx * along(b.width()),
+        pad.at.y + dy * along(b.height()),
+    )
+}
+
 impl Board {
     /// Is `l` a power or ground plane ([`LayerKind::Plane`]), closed to tracks?
     pub fn is_plane_layer(&self, l: LayerId) -> bool {
@@ -472,7 +498,10 @@ mod tests {
         let pad = |x: f64, y: f64, net: u32| Pad {
             name: None,
             at: p(x, y),
-            shape: crate::PadShape::Circle { d: mm(1.6) },
+            shape: crate::PadShape::Rect {
+                w: mm(1.6),
+                h: mm(1.6),
+            },
             layers: vec![LayerId(0)],
             net: Some(NetId(net)),
         };
@@ -489,6 +518,10 @@ mod tests {
         b.pads.push(pad(10.0, 5.0 - 2.54, 2));
         let f = Fill::new(&b, 0);
         assert!(f.spokes(&b.pads[0], b.rules.thermal_gap).is_empty());
+        // The spokes of a round pad go between its neighbours.
+        b.pads[0].shape = crate::PadShape::Circle { d: mm(1.6) };
+        let f = Fill::new(&b, 0);
+        assert_eq!(f.spokes(&b.pads[0], b.rules.thermal_gap).len(), 4);
     }
 
     #[test]

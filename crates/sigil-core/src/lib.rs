@@ -12,6 +12,7 @@ pub mod keepout;
 pub mod plane;
 pub mod quality;
 pub mod rules;
+pub mod thermal;
 pub mod units;
 
 pub use board::{Board, Layer, LayerId, LayerKind, Net, NetId, Pad, PadShape, Track, Via};

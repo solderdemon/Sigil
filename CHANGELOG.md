@@ -5,6 +5,11 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Changed
+- Pads that tracks have cut off from a pour of their net get short tracks into it as thermal
+  spokes, as the last step (ADR-0016). Rust: `RouteOptions::add_spokes`, CLI: `--no-add-spokes`,
+  `--thermal-gap-mm`. Boards without pours route as before.
+- `drcJson`: `starved_thermal` warnings count spokes as KiCad 10 does, so other pads than
+  before are reported.
 - Faster, with the same results: 30–40 % less time over the test boards, up to 3.5× on boards
   with very big nets (ADR-0015). Rust: `WavefrontSolver::solve_more`, with a default.
 - Routing results differ from before: nets push each other aside in the clean-up, for 5–20 %
@@ -22,6 +27,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - CLI: `--present-max`, `--stall-iterations`.
 
 ### Fixed
+- DSN import: pins of components with a quoted name (`"J3-X1"-3`, as KiCad writes names with a
+  hyphen) were left out of their nets without a word.
 - DSN import: an outer layer of type `power` without a plane carries tracks; KiCad's rounded
   pads have their real size instead of up to 1 µm more (ADR-0014).
 - `routeJson`: a net with a larger `clearance` than its neighbours keeps it from their pads,

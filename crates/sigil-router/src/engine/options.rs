@@ -19,6 +19,9 @@ pub struct RouteOptions {
     /// Extra cost, in free cells, of a via where its hole in a plane takes away a thermal
     /// spoke of a pad there.
     pub via_at_spoke_cost: u32,
+    /// Post-pass that gives pads left with too few thermal spokes new ones
+    /// ([`crate::spokes`]).
+    pub add_spokes: bool,
     /// PathFinder iteration budget (iteration 0 = initial routing).
     pub max_iterations: u32,
     /// Stop earlier when the number of nets in conflict has had no new low for this many
@@ -114,6 +117,7 @@ impl Default for RouteOptions {
             plane_via_cost: 10,
             via_in_pad_cost: 20,
             via_at_spoke_cost: 30,
+            add_spokes: true,
             max_iterations: 200,
             stall_iterations: 40,
             present_factor: 0.5,

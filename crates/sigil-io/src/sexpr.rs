@@ -137,28 +137,29 @@ impl Parser<'_> {
         }
     }
 
+    /// One token. A quoted part may be followed by more of the same token: KiCad writes pin 3
+    /// of a component `J3-X1` as `"J3-X1"-3`, and either side of the `-` may be quoted.
     fn atom(&mut self) -> Result<String, IoError> {
-        let start = self.i;
-        if self.peek() == Some(self.quote) {
-            self.bump();
-            let begin = self.i;
-            while let Some(c) = self.peek() {
-                if c == self.quote {
-                    let s = String::from_utf8_lossy(&self.s[begin..self.i]).into_owned();
+        let mut out = Vec::new();
+        while let Some(c) = self.peek() {
+            if c == self.quote && matches!(out.last(), None | Some(b'-')) {
+                self.bump();
+                let begin = self.i;
+                while self.peek().is_some_and(|c| c != self.quote) {
                     self.bump();
-                    return Ok(s);
                 }
+                out.extend_from_slice(&self.s[begin..self.i]);
+                if self.bump().is_none() {
+                    return Err(self.err("unterminated string"));
+                }
+            } else if c.is_ascii_whitespace() || c == b'(' || c == b')' {
+                break;
+            } else {
+                out.push(c);
                 self.bump();
             }
-            return Err(self.err("unterminated string"));
         }
-        while let Some(c) = self.peek() {
-            if c.is_ascii_whitespace() || c == b'(' || c == b')' {
-                break;
-            }
-            self.bump();
-        }
-        Ok(String::from_utf8_lossy(&self.s[start..self.i]).into_owned())
+        Ok(String::from_utf8_lossy(&out).into_owned())
     }
 }
 
@@ -178,6 +179,14 @@ mod tests {
         assert_eq!(
             net.child("pins").unwrap().atoms().collect::<Vec<_>>(),
             ["J1-4"]
+        );
+    }
+    #[test]
+    fn quoted_component_with_a_pin_is_one_token() {
+        let t = parse(r#"(pins "J3-X1"-3 "a b"-"c 1" J1-"x y" "" 5" "U 1")"#).unwrap();
+        assert_eq!(
+            t.atoms().collect::<Vec<_>>(),
+            ["J3-X1-3", "a b-c 1", "J1-x y", "", "5\"", "U 1"]
         );
     }
 }

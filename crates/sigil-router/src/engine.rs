@@ -401,6 +401,12 @@ fn emit(
             break;
         }
     }
+    if options.add_spokes {
+        let pads = crate::spokes::add_spokes(board, &mut out.tracks, &out.vias);
+        if pads > 0 {
+            info!(pads, "thermal spokes added");
+        }
+    }
     info!(
         routed = out.routed.len(),
         failed = out.failed.len(),

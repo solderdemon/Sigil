@@ -19,6 +19,7 @@ pub mod optimize;
 pub mod parallel;
 pub mod smooth;
 pub mod solver;
+pub mod spokes;
 pub mod sweep;
 pub mod vias;
 pub mod window;

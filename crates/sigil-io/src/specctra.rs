@@ -345,6 +345,8 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
             for pin in n.children("pins").flat_map(|p| p.atoms()) {
                 if let Some(&k) = pad_by_name.get(pin) {
                     board.pads[k].net = Some(id);
+                } else {
+                    tracing::warn!(net = name, pin, "pin of a net not found on the board");
                 }
             }
             net_by_name.insert(name.clone(), id);

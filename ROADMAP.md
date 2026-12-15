@@ -53,6 +53,7 @@ Order matters: each step unblocks the next.
    - [x] DRC manufacturability ([ADR-0007](docs/adr/0007-manufacturability-checks.md)):
          board-edge clearance, via hole-to-hole and annular ring, dangling tracks, weak
          connections (errors); acute angles, useless vias (warnings). Router keeps them
+   - [x] KiCad as the judge: `scripts/kicad_check.py` (DSN export → route → SES import → KiCad DRC)
    - [ ] DRC: pad-hole spacing (DSN has no pad drills), typed (`smd_smd`) clearances,
          acute angles at T-junctions in the middle of a track
    - [ ] DFM: teardrops, track entry into pads (off-centre / at corners), via in pad
@@ -76,6 +77,12 @@ Order matters: each step unblocks the next.
    - [x] Pads that need more than a straight escape and a jog
          ([ADR-0014](docs/adr/0014-ways-out-around-corners.md))
    - [ ] Conflicts that stay on dense boards (RoyalBlue54L 10, bm05 1, bm10 2)
+   - [x] Thermal spokes: counted as KiCad does, missing ones added after routing
+         ([ADR-0016](docs/adr/0016-thermal-spokes.md))
+   - [ ] Starved thermals that are left (KiCad errors; z80 7–14, Freerouting's z80 0): pads on
+         islands closed by foreign tracks; needs pours as connections, or pushing those tracks
+   - [ ] Cut-outs inside the board: KiCad writes them as `(keepout "" (polygon signal …))`, so
+         copper keeps only the track clearance from them, not the edge clearance (Watchy)
    - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
    - [x] Pads on or over the board edge (Issue110): reached at the inner part of their copper
    - [x] Copper-to-edge: `--edge-clearance-mm` (the DSN has no rule). Default stays 0.3 mm;
@@ -541,3 +548,26 @@ Order matters: each step unblocks the next.
   no longer vectorised cost more than the search it served. Not checked: time in the browser.
   Next: planes on signal layers; four dev boards that end in an error (Issue070, two Issue289,
   Issue721).
+- 2026-12-15 — KiCad 10's DRC on the last three changes, now scripted: `scripts/kicad_check.py`
+  (a deliberately broken board shows that it finds clearances, shorts and open connections). 19 KiCad
+  boards; for 16 of them also the version before ADR-0013, seeds 0 and 1. No regression: as many
+  or fewer open connections (watchy 34 → 15, tigard 29 → 6; worse only in single runs: elsoff 10 → 13,
+  rosco_m68k 2 → 3, the latter from the bug below), fewer vias on
+  most. z80 and m68k: 0 open, 0 clearance errors, also with `-a 10`. Fixed: KiCad writes pins of a component with a
+  hyphen in its name as `"J3-X1"-3`, which was read as two tokens; such pins were left out
+  without a word, so our DRC said "0 unconnected" where KiCad found 3 (rosco_m68k) and 1
+  (coldfire). Both are complete now, and a pin that is not found is logged. Still open, both
+  older than the last three changes: starved thermals on 8 boards, and cut-outs (above). Not in
+  the DSN, so out of reach until Phase 2: text and graphics on copper (sonde_u, flat_hierarchy,
+  esp_prog, watchy) and KiCad's hole clearance and minimum ring (elsoff). Not run: the corpus
+  (the fix only touches quoted pin names; z80 and m68k are byte-identical).
+- 2026-12-15 — Thermal spokes (ADR-0016). Our count of starved pads had little to do with KiCad's
+  (z80 33 vs 11, 4 the same): round pads have diagonal spokes, neighbours share them, tracks
+  count, islands do not. Now it follows KiCad's source, and a last step adds spokes and bridges.
+  KiCad, 8 boards, 3 seeds: 192 → 126, nothing else new; z80 only 39 → 33. Corpus, seeds 0 and 1:
+  same open connections, violations, errors and vias, 0 boards worse, length +0.02–0.03 %, warnings
+  dev −34 / −35, holdout −9 / −12. z80 and m68k in `examples/` byte-identical. rosco_m68k with two
+  `--plane-layer`s, 16 seeds: open connections 2.75 → 1.9 on average (three seeds alone had looked
+  worse), our count equal to KiCad's in all runs looked at. Learned: a cost for tracks on spokes
+  does nothing; islands are the problem. Not checked: time in the browser. Next: full zones on inner
+  layers recognised as planes (v9958video: 0 starved instead of 4–8), then pours as connections.
