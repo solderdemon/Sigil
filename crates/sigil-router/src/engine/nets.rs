@@ -6,6 +6,7 @@ use sigil_core::{Board, LayerId, NetId, Nm};
 
 use super::{
     congestion::{Congestion, PadBans},
+    escape::{Escape, escapes},
     geometry::footprints,
     options::RouteOptions,
 };
@@ -17,6 +18,8 @@ use crate::{
 pub(super) struct NetState {
     pub(super) id: NetId,
     pub(super) terminals: Vec<Vec<CellIdx>>,
+    /// Copper from sealed pads to the terminal cells that stand for them.
+    pub(super) escapes: Vec<Escape>,
     pub(super) paths: Vec<Vec<CellIdx>>,
     /// Deduplicated cells of the track footprint (counted once in `occ`).
     pub(super) fp: Vec<CellIdx>,
@@ -41,7 +44,7 @@ pub(super) fn install(
     (net.fp, net.vfp, net.vias, net.paths, net.routed) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
     if let Some(paths) = paths {
-        let (fp, vfp, vias) = footprints(grid, board, net.id, &paths);
+        let (fp, vfp, vias) = footprints(grid, board, net.id, &paths, &net.escapes);
         (net.fp, net.vfp, net.vias, net.paths, net.routed) = (fp, vfp, vias, paths, true);
         cong.add(grid, net, 1);
     }
@@ -64,12 +67,20 @@ pub(super) fn net_states(
         }
         (hp * (unit(seed, n.0 as u64) - 0.5).exp2()) as i64
     });
-    let mut terminals = terminals(grid, board, bans);
+    let escapes = escapes(grid, board, bans);
+    let mut terminals = terminals(grid, board, bans, &escapes);
+    let mut by_net: HashMap<NetId, Vec<Escape>> = HashMap::new();
+    for (k, pad) in board.pads.iter().enumerate() {
+        if let (Some(net), Some(e)) = (pad.net, escapes.get(&k)) {
+            by_net.entry(net).or_default().extend(e.iter().cloned());
+        }
+    }
     order
         .into_iter()
         .map(|id| NetState {
             id,
             terminals: terminals.remove(&id).unwrap_or_default(),
+            escapes: by_net.remove(&id).unwrap_or_default(),
             paths: Vec::new(),
             fp: Vec::new(),
             vfp: Vec::new(),
@@ -81,7 +92,8 @@ pub(super) fn net_states(
         .collect()
 }
 
-/// What has to be connected, per net: groups of cells, one group per pad. Pads that
+/// What has to be connected, per net: groups of cells, one group per pad. A pad with
+/// `escapes` is reached at their cells. Pads that
 /// tracks and vias on `board` already join are one group, which also has the cells on that
 /// copper where a new track can end: centre inside the copper (so the joint is a real
 /// overlap, not a graze) and far enough from other nets.
@@ -89,6 +101,7 @@ fn terminals(
     grid: &RoutingGrid,
     board: &Board,
     bans: &PadBans,
+    escapes: &HashMap<usize, Vec<Escape>>,
 ) -> HashMap<NetId, Vec<Vec<CellIdx>>> {
     let groups = if board.tracks.is_empty() && board.vias.is_empty() {
         (0..board.pads.len()).collect()
@@ -98,14 +111,22 @@ fn terminals(
     let mut out: HashMap<NetId, Vec<Vec<CellIdx>>> = HashMap::new();
     // Group label → position in the net's list.
     let mut at: HashMap<usize, usize> = HashMap::new();
-    for (pad, &g) in board.pads.iter().zip(&groups) {
+    for (i, (pad, &g)) in board.pads.iter().zip(&groups).enumerate() {
         let Some(net) = pad.net else { continue };
         let list = out.entry(net).or_default();
         let k = *at.entry(g).or_insert(list.len());
         if k == list.len() {
             list.push(Vec::new());
         }
-        list[k].extend(pad.layers.iter().map(|&l| grid.cell_of(pad.at, l)));
+        let centre = pad.layers.iter().map(|&l| grid.cell_of(pad.at, l));
+        match escapes.get(&i) {
+            // The pad itself may still be joined to a neighbour of the same net.
+            Some(e) => {
+                list[k].extend(e.iter().map(|e| e.cell));
+                list[k].extend(centre.filter(|&c| grid.passable(c, net.0)));
+            }
+            None => list[k].extend(centre),
+        }
     }
     for (s, g) in existing_copper(board).zip(&groups[board.pads.len()..]) {
         // Copper that reaches no pad is only an obstacle.

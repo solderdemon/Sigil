@@ -45,10 +45,12 @@
 //! * `negotiate` — the PathFinder loop, on `congestion` (costs and pad bans), with nets
 //!   searched one by one (`search`), in lockstep (`lockstep`) or on threads (`workers`);
 //! * `cleanup` — fewer vias and shorter paths after convergence;
+//! * `escape` — exact copper out of pads too tightly spaced for the grid;
 //! * `geometry` — backtrace, footprints, cells → tracks and vias.
 
 mod cleanup;
 mod congestion;
+mod escape;
 mod geometry;
 mod lockstep;
 mod negotiate;
@@ -204,6 +206,9 @@ fn emit(
         if net.routed && !conflicted[k] {
             for path in &net.paths {
                 emit_geometry(grid, board, net.id, path, out);
+            }
+            for e in escape::used(&net.escapes, &net.paths) {
+                out.tracks.extend(e.tracks.iter().cloned());
             }
             out.routed.push(net.id);
         } else {

@@ -2,9 +2,14 @@
 
 use sigil_core::{Board, LayerId, NetId, Nm, Point, Track, Via};
 
-use super::{nets::max_track_width, options::RouteResult};
+use super::{
+    escape::{self, Escape},
+    nets::max_track_width,
+    options::RouteResult,
+};
 use crate::{
     CellIdx, DistanceField, RoutingGrid, WaveRequest,
+    grid::Stroke,
     solver::{INF, NO_DIR, dir_slot, dir_states, neighbours, step_cost, step_dir, turn_cost},
 };
 
@@ -113,6 +118,7 @@ fn backtrace_states(
 }
 
 /// `(track footprint, via footprint, via cells)` of a routed net; see the module docs.
+/// The used `escapes` are part of the tracks.
 /// Exact on the grid: a cell is in a footprint iff its centre is strictly closer than the
 /// required centre-to-centre distance.
 pub(super) fn footprints(
@@ -120,6 +126,7 @@ pub(super) fn footprints(
     board: &Board,
     net: NetId,
     paths: &[Vec<CellIdx>],
+    escapes: &[Escape],
 ) -> (Vec<CellIdx>, Vec<CellIdx>, Vec<CellIdx>) {
     let r = &board.rules;
     let (w, clr) = (board.track_width_of(net), board.clearance_of(net));
@@ -177,6 +184,28 @@ pub(super) fn footprints(
                     vias.push(grid.idx(grid.coords(s[0]).0, grid.coords(s[0]).1, layer));
                 }
             }
+        }
+    }
+    for t in escape::used(escapes, paths).flat_map(|e| &e.tracks) {
+        let s = Stroke {
+            net,
+            a: t.start,
+            b: t.end,
+            width: 0,
+            layers: Vec::new(),
+            drill: 0,
+        };
+        // 1 nm less: these distances are rounded, and neighbouring escapes may be
+        // exactly as far apart as the rules ask.
+        fp.extend(
+            grid.cells_near_stroke(&s, track_track - 1, t.layer.0 as u32)
+                .map(|(c, _)| c),
+        );
+        for layer in 0..grid.nl {
+            vfp.extend(
+                grid.cells_near_stroke(&s, track_via - 1, layer)
+                    .map(|(c, _)| c),
+            );
         }
     }
     for v in [&mut fp, &mut vfp, &mut vias] {

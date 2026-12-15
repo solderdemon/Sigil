@@ -95,7 +95,8 @@ impl<S: WavefrontSolver> Router<S> {
                     count(&mut vias, &mut nets[k].vias.iter().copied(), -1);
                     spec.count_in(out);
                     if let Some(paths) = spec.paths? {
-                        let (fp, vfp, new_vias) = footprints(grid, board, id, &paths);
+                        let (fp, vfp, new_vias) =
+                            footprints(grid, board, id, &paths, &nets[k].escapes);
                         let (old_v, new_v) = (nets[k].vias.len(), new_vias.len());
                         let better = new_v < old_v
                             || (self.options.cleanup_length

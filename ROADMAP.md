@@ -35,7 +35,7 @@ Order matters: each step unblocks the next.
          stay bounding boxes — needed for a DRC that agrees with KiCad
    - [ ] Pads on the back side: implemented (mirror + layer flip) but no test board has any
    - [x] Board → SES (`wires` + `vias` in the session format KiCad imports)
-   - [ ] Verify the SES imports cleanly in KiCad 10 (manual check)
+   - [x] The SES imports into KiCad 10 (z80, m68k; KiCad's DRC: see the log, 2026-12-15)
    - [x] Tests: z80 + m68k load; Freerouting's z80 SES lands on our pads (>97%); SES round-trip
    - Payoff: Sigil becomes a drop-in replacement for the Freerouting jar in the existing
      SolderDemon `route_card.py` / routing-swarm flow — KiCad imports the SES as-is.
@@ -56,6 +56,14 @@ Order matters: each step unblocks the next.
 3. **Model correctness for real boards** (z80 must be *routable*, not just parseable)
    - [x] Polygon outline rasterisation (edge margin is approximate); pads with rotation; THT pads on all layers
    - [x] Net-class track width/clearance in claim + emitted geometry
+   - [x] Fine-pitch pads between grid lines: exact escapes ([ADR-0009](docs/adr/0009-fine-pitch-escapes.md))
+   - [ ] Neck-down: wide nets at pins too tight for their width
+   - [ ] Clearance to pads: the larger of the pad's and the routing net's class (now only the
+         pad's: 11 violations on Freerouting's Issue217 board, 3 on Issue039)
+   - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
+   - [ ] Pads on or over the board edge (Issue110): cannot be reached
+   - [ ] Copper-to-edge default: KiCad checks 0.5 mm, Sigil keeps 0.3 mm (DSN has no rule);
+         m68k has 1–4 such errors in KiCad
    - [x] Wide (power) tracks: pad keep-outs per net width (hard), wide-vs-wide footprints
    - [x] Vias keep `clearance + via radius` from other nets' pads (hard, all layers)
    - [x] Net-less pads get a clearance ring; pad rings use the exact pad shape and a
@@ -439,3 +447,11 @@ Order matters: each step unblocks the next.
 - 2026-12-15 — WASM `auto` = CPU, like the CLI and desktop. First browser timing (desktop
   app's browser pane, M5, in a Web Worker): z80 CPU 7.7 s (one thread), WebGPU 41.9 s; demo
   0.54 / 0.63 s; same routes from both, 0 violations, 0 unconnected.
+- 2026-12-15 — Fine-pitch escapes (ADR-0009), found by routing third-party boards (the
+  fixtures of the Freerouting repository). DAC2020 bm01 63 → 99 / 99 nets, 6 → 0 violations,
+  1.2 s; z80 and m68k byte-identical; GPU = CPU on bm01. SES import into KiCad 10 checked on
+  z80 and m68k: 0 clearance errors, 0 unconnected; 6 starved thermals on z80 (GND zone is
+  not in the model), 1 edge error on m68k. Comparison on the M5, DSN only: Freerouting 2.6.0
+  z80 69 s / 169 vias, m68k 737 s / 298 vias; fastroute 0.2.0 z80 117 s / 189, m68k 600 s / 291;
+  Sigil 2.4 s / 220 and 9.3 s / 215, `-a 10` 15 s / 181 and 81 s / 177. With the board's rules
+  given, fastroute gets z80 to 150 vias. Next: the open items under "Model correctness".

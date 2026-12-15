@@ -121,7 +121,8 @@ impl RoutingGrid {
     /// 2. pad copper is owned by its net (net-less pads block);
     /// 3. a clearance ring around each pad (exact distance to the pad shape, sized for a
     ///    track of the default width) is owned by its net; where rings of different nets
-    ///    overlap, and around a net-less pad, it is blocked;
+    ///    overlap, and around a net-less pad, it is blocked (so is copper of a pad where a
+    ///    track would be too close to another net's pad);
     /// 4. tracks and vias already on the board get the same ring (owned by their net);
     /// 5. cells where a default-width track would be too close to a keep-out are blocked.
     ///
@@ -166,14 +167,22 @@ impl RoutingGrid {
             let clearance = pad
                 .net
                 .map_or(board.rules.clearance, |n| board.clearance_of(n));
+            let exact = (clearance + board.rules.track_width / 2) as f64;
             let keepout = g.track_keepout(clearance + board.rules.track_width / 2);
             for &layer in &pad.layers {
                 let cells: Vec<CellIdx> = g.cells_near_pad(pad, keepout, layer.0 as u32).collect();
                 for c in cells {
-                    let c = c as usize;
-                    if copper[c] {
+                    let near = || pad.shape.distance(pad.at, g.center_of(c).0) < exact;
+                    if copper[c as usize] {
+                        // Copper of another pad stays reachable for its net unless a track
+                        // there would really be too close.
+                        let own = pad.net.is_some_and(|n| g.owner[c as usize] == n.0);
+                        if !own && near() {
+                            g.cost[c as usize] = BLOCKED;
+                        }
                         continue;
                     }
+                    let c = c as usize;
                     match pad.net {
                         Some(net) if g.owner[c] == NO_OWNER || g.owner[c] == net.0 => {
                             g.owner[c] = net.0

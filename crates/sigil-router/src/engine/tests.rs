@@ -615,3 +615,53 @@ fn negotiation_resolves_a_crossing_with_a_detour() {
         }
     }
 }
+
+/// Two rows of 0.5 mm pitch pins (0.35 mm wide, TQFP style), wherever they fall on the
+/// 0.2 mm grid: the legal strip between a pin's neighbours is 0.05 mm, so most pins can
+/// only be left through an escape (ADR-0009). Every net is routed, clear on the real
+/// shapes, and the same in lockstep. Not with 45° steps: their wider footprints do not fit
+/// between such pins.
+#[test]
+fn fine_pitch_pins_are_reached_off_the_grid() {
+    for shift in [0.0, 0.07, 0.16] {
+        let mut b = board(2);
+        b.nets = (1..=8)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        for n in 1..=8 {
+            let x = 7.0 + shift + 0.5 * n as f64;
+            for y in [5.0 + shift, 15.0 + shift] {
+                let mut p = pad(x, y, n, 0);
+                p.shape = PadShape::Rect {
+                    w: mm(0.35),
+                    h: mm(1.5),
+                };
+                b.pads.push(p);
+            }
+        }
+        for (batch, connections) in [(1, false), (16, false), (16, true)] {
+            let options = RouteOptions {
+                batch,
+                batch_overlap: batch > 1,
+                connections,
+                ..Default::default()
+            };
+            let what = format!("shift {shift}, batch {batch}, connections {connections}");
+            let res =
+                pollster::block_on(Router::new(CpuSolver::default(), options.clone()).route(&b))
+                    .unwrap();
+            assert_eq!(res.failed, vec![], "{what}");
+            let lockstep = crate::SweepSolver {
+                batched: true,
+                ..Default::default()
+            };
+            let sweep = pollster::block_on(Router::new(lockstep, options).route(&b)).unwrap();
+            assert_eq!(res.tracks, sweep.tracks, "{what}");
+            let mut routed = b.clone();
+            routed.tracks = res.tracks;
+            routed.vias = res.vias;
+            let report = drc::check(&routed);
+            assert!(report.is_clean(), "{what}: {report:?}");
+        }
+    }
+}
