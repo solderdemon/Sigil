@@ -431,6 +431,9 @@ fn emit(
 ) {
     for net in nets {
         emit_net(grid, board, net, out);
+        if net.terminals.len() < 2 {
+            continue; // Its planes join it.
+        }
         if net.open == 0 {
             out.routed.push(net.id);
         } else {

@@ -116,7 +116,9 @@ pub(super) fn net_states(
             neighbour_width: neighbour_width(board, id),
             margin: options.window_margin,
         })
-        .filter(|n| n.terminals.len() >= 2)
+        // A net that its planes join completely has nothing to route yet, but the others may
+        // cut them (`Router::settle_planes`).
+        .filter(|n| n.terminals.len() >= 2 || n.planes > 0)
         .collect()
 }
 

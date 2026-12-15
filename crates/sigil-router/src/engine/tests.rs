@@ -860,6 +860,40 @@ fn tracks_cross_full_zones_where_they_must() {
     assert_drc_clean(&b, &res);
 }
 
+/// A net that its zone joins completely is repaired with tracks when another net cuts the
+/// zone.
+#[test]
+fn a_cut_zone_is_repaired() {
+    let mut b = board_with_planes();
+    for l in &mut b.layers {
+        l.kind = sigil_core::LayerKind::Signal;
+    }
+    let through = |x, y, net| Pad {
+        layers: (0..4).map(LayerId).collect(),
+        ..pad(x, y, net, 0)
+    };
+    b.pads = vec![
+        through(3.0, 4.0, 1),
+        through(17.0, 4.0, 1),
+        through(10.0, 4.0, 3),
+        through(10.0, 16.0, 3),
+    ];
+    // Only a neck joins the two halves of the zone, and net 3 has to cross it: a wall is on
+    // every other layer.
+    b.planes[0].holes = vec![
+        keepout((9.0, 11.0), (-1.0, 8.0), vec![]).outline,
+        keepout((9.0, 11.0), (12.0, 21.0), vec![]).outline,
+    ];
+    let mut wall = keepout((-1.0, 21.0), (9.0, 11.0), vec![]);
+    wall.layers = vec![LayerId(0), LayerId(2), LayerId(3)];
+    let side = |x| keepout(x, (9.0, 11.0), vec![LayerId(1)]);
+    b.keepouts = vec![wall, side((7.0, 9.0)), side((11.0, 13.0))];
+    let mut router = Router::new(CpuSolver::default(), RouteOptions::default());
+    let res = pollster::block_on(router.route_once(&b)).unwrap();
+    assert_drc_clean(&b, &res);
+    assert!(res.tracks.iter().any(|t| t.net == NetId(1)));
+}
+
 /// No via so close to a through-hole pad that its drill could meet the hole, also when the
 /// net needs one near by.
 #[test]

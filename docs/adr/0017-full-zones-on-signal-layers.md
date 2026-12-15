@@ -25,6 +25,10 @@ by pad, and left pads with too few thermal spokes (ADR-0016), unless `--plane-la
 - Closing the layers as `--plane-layer` does. 8 boards, 3 seeds: open connections RoyalBlue54L
   8–10 → 23–27 (zones on all six inner layers), elsoff 12–16 → 17–20, rosco_m68k 0 → 1–2.
 - Costs 1 and 3: more tracks in the zones and more pads cut off. 5, 10 and 20 are much alike.
+- The same for zones that fill *outer* layers (costs 0 and 1, via costs 10, 30 and 100, 4 and 10
+  repair rounds). Most tracks run there, so they cut the pours to pieces. 11 boards, 3 seeds: up
+  to 25 % less track, but more vias (flat_hierarchy 0 → 10, m68k-gpio 59 → 100), as many starved
+  pads as before, and z80 stays incomplete in nearly every run. Those nets keep their tracks.
 
 ## Consequences
 - Tracks in the zones, mm: rosco_m68k 7 700 → 570, coldfire 5 300 → 150, v9958video 2 900 → 17,
