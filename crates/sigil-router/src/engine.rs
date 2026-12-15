@@ -405,6 +405,8 @@ fn prepare_grid(
         nx = grid.nx,
         ny = grid.ny,
         nl = grid.nl,
+        shift_x = board.outline.min.x - grid.origin.x,
+        shift_y = board.outline.min.y - grid.origin.y,
         pitch,
         "routing grid built"
     );

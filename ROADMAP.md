@@ -41,7 +41,8 @@ Order matters: each step unblocks the next.
          ([ADR-0017](docs/adr/0017-full-zones-on-signal-layers.md))
    - [x] EasyEDA files (`(PCB`, lengths in 10 mil although they say mil)
    - [ ] EasyEDA: sessions in its own unit (`to_ses` writes µm), checked with an import there
-   - [ ] Issue289 FHT-8086 (EasyEDA, 6 layers): 80 of 637 connections stay open, 94 s
+   - [ ] Issue289 FHT-8086 (EasyEDA, 6 layers): 70–80 of 637 connections stay open, ~50 s. Lack of
+         room, not of ways out (ADR-0018): nets would have to cross the full rows only once
    - [x] Vias keep off the holes of through-hole pads of their own net (KiCad `hole_to_hole`):
          no drills in the DSN, so the hole is taken to be as big as the pad allows
    - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
@@ -84,7 +85,9 @@ Order matters: each step unblocks the next.
          connections in conflict, or less waiting for the longest net of a batch
    - [x] Pads that need more than a straight escape and a jog
          ([ADR-0014](docs/adr/0014-ways-out-around-corners.md))
-   - [ ] Conflicts that stay on dense boards (RoyalBlue54L 10, bm05 1, bm10 2)
+   - [x] Narrow gaps between pins that no grid line ran through
+         ([ADR-0018](docs/adr/0018-where-the-grid-starts.md))
+   - [ ] Conflicts that stay on dense boards (RoyalBlue54L 10)
    - [x] Thermal spokes: counted as KiCad does, missing ones added after routing
          ([ADR-0016](docs/adr/0016-thermal-spokes.md))
    - [ ] Starved thermals that are left (KiCad errors; z80 7–14, Freerouting's z80 0): pads on
@@ -607,3 +610,11 @@ Order matters: each step unblocks the next.
   Of six more such files in holdout, three load and three still end in an error (not looked at), so corpus
   totals change from here on. Not done: sessions that EasyEDA can read back.
   Next: FHT-8086, then moving the tracks that close islands.
+- 2026-12-15 — The grid starts where its lines meet most narrow gaps between pins (ADR-0018). Found on
+  FHT-8086: 13 nets had no way out because no line ran along the board edge. 80 → 75 open there (4
+  seeds). Corpus, seeds 0 and 1: open connections dev 324 → 321, 325 → 317, holdout 712 → 701,
+  710 → 703; bm05 and bm10 complete; vias dev +1.3 / +0.5 %, holdout −0.9 / −4.4 %. z80 unchanged,
+  m68k clean on 4 seeds, mean vias 159 → 168. Learned: the rest of FHT-8086 is lack of room (89 nets over
+  a line with room for 102 tracks); Freerouting 2.4.1 had 273 open and 1 122 violations there
+  after its first pass (12.5 min, then stopped). Not checked: KiCad's DRC, time in the browser.
+  Next: moving the tracks that close islands.

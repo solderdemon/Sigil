@@ -11,6 +11,7 @@
 //! The solver API is `async` because on wasm32/WebGPU we cannot block on GPU readback.
 //! Native callers just use `pollster::block_on`.
 
+mod align;
 pub mod cpu;
 pub mod engine;
 pub mod error;

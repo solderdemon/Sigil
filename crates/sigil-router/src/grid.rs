@@ -116,7 +116,8 @@ impl RoutingGrid {
         })
     }
 
-    /// Rasterise a board:
+    /// Rasterise a board. The grid starts at the outline's corner or up to one cell before
+    /// it, so that its lines run through narrow gaps between pads ([`crate::align`]):
     /// 1. cells outside the board edge polygon are blocked;
     /// 2. pad copper is owned by its net (net-less pads block);
     /// 3. a clearance ring around each pad (exact distance to the pad shape, sized for a
@@ -129,7 +130,20 @@ impl RoutingGrid {
     /// Vias and wider tracks need more room from pads; the router handles that per net
     /// (see `engine`), because the room depends on who is routing.
     pub fn from_board(board: &Board, pitch: Nm) -> Result<Self, RouteError> {
-        let mut g = Self::new(board.outline, pitch, board.copper_layer_count() as u32)?;
+        let layers = board.copper_layer_count() as u32;
+        let mut g = Self::new(board.outline, pitch, layers)?;
+        let half = board.rules.track_width / 2;
+        let shift = crate::align::grid_shift(
+            board,
+            pitch,
+            |clearance| g.track_keepout(clearance + half),
+            g.track_keepout(board.rules.edge_clearance + half),
+        );
+        if shift != Point::new(0, 0) {
+            let o = board.outline;
+            let min = Point::new(o.min.x - shift.x, o.min.y - shift.y);
+            g = Self::new(Rect::new(min, o.max), pitch, layers)?;
+        }
         // Default-width tracks keep `edge_clearance` from the edge; vias and wide tracks
         // get their larger margins as router bans (see `engine::PadBans`).
         let margin = g.track_keepout(board.rules.edge_clearance + board.rules.track_width / 2);

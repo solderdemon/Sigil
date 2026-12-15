@@ -58,6 +58,7 @@ against (via count, total length, DRC).
 | 2026-12-15 | 0.1 ways out around corners | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 4.0 s | — | ADR-0014; mean over 7 seeds 176 vias (was 173). `-a 10`: 154 vias, 9 311 mm, 25.5 s. m68k default 151 vias, 26 508 mm, 14.2 s; `-a 10` 146 vias, 26 611 mm, 119 s. Third-party boards: open connections 353 → 325 (dev), 725 → 662 (holdout) |
 | 2026-12-15 | 0.1 continued searches | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | ADR-0015; byte-identical to the row above on z80, only faster. `-a 10` 16.9 s; m68k 10.5 s, `-a 10` 79 s. Third-party boards: same results, 30–40 % less time |
 | 2026-12-15 | 0.1 full zones as planes | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | ADR-0017; byte-identical on z80 and m68k (no zones), time not measured again. Third-party boards: same open connections, +0.2…3 % vias |
+| 2026-12-15 | 0.1 grid start fitted to pin gaps | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | ADR-0018; z80 unchanged (no shift). m68k default 172 vias, 26 855 mm, 12.6 s (mean of 4 seeds 159 → 168 vias); `-a 10` 150 vias, 26 272 mm, 69 s. CPU = GPU on bm05. Third-party boards: open connections 324 → 321 (dev), 712 → 701 (holdout) |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,
