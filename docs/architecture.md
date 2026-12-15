@@ -56,6 +56,10 @@ f ≤ g*. That finalises every target at distance g* and every cell on any short
 them, so the router's choice of target (`(dist, index)`) and its backtrace see exactly the
 values of the full field — CPU (A*) and GPU (full field) output stay identical.
 
+The bound also counts the layer change or the steps against the layer's direction that are
+still needed, and a growing net continues its last search instead of starting again
+(`solve_more`, [ADR-0015](adr/0015-continued-searches.md)). Neither changes the result.
+
 ## Negotiated congestion (PathFinder)
 
 Routed copper is soft: nets may overlap while they negotiate. Each routed net publishes

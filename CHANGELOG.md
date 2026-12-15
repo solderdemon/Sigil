@@ -5,6 +5,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Changed
+- Faster, with the same results: 30–40 % less time over the test boards, up to 3.5× on boards
+  with very big nets (ADR-0015). Rust: `WavefrontSolver::solve_more`, with a default.
 - Routing results differ from before: nets push each other aside in the clean-up, for 5–20 %
   fewer vias at about 1.5× the time (ADR-0013). Rust: `RouteOptions::push_passes`, CLI:
   `--push-passes`; `0` gives the old result.

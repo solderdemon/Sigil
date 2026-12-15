@@ -1,7 +1,7 @@
 //! What to do when the negotiation ends with conflicts: give up single connections, not
 //! whole nets, and then look for another way for them past everything that stays.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use sigil_core::Board;
 use tracing::info;
@@ -41,7 +41,9 @@ impl Lines {
     }
 
     pub(super) fn add(&mut self, net: &NetState, delta: i32) {
-        let cells: BTreeSet<CellIdx> = net.paths.iter().flatten().copied().collect();
+        let mut cells: Vec<CellIdx> = net.paths.iter().flatten().copied().collect();
+        cells.sort_unstable();
+        cells.dedup();
         for c in cells {
             let n = &mut self.line[c as usize];
             *n = (*n as i32 + delta) as u16;

@@ -56,6 +56,7 @@ against (via count, total length, DRC).
 | 2026-12-15 | 0.1 incomplete boards | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.4 s | — | ADR-0012; byte-identical on both boards (m68k 9.4 s): they converge before the new bound matters. Third-party boards: open connections 1 731 → 384 (dev), 1 940 → 821 (holdout) |
 | 2026-12-15 | 0.1 nets push each other aside | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.9 s | 47.2 s | ADR-0013; mean over 7 seeds 173 vias (was 216). `-a 10`: **154 vias, 9 311 mm, score 0.902**, 24.0 s. m68k default 151 vias, 26 508 mm, 14.4 s; `-a 10` 146 vias, 26 611 mm, 118 s. CPU = GPU. Third-party boards: −5…−11 % vias, none worse |
 | 2026-12-15 | 0.1 ways out around corners | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 4.0 s | — | ADR-0014; mean over 7 seeds 176 vias (was 173). `-a 10`: 154 vias, 9 311 mm, 25.5 s. m68k default 151 vias, 26 508 mm, 14.2 s; `-a 10` 146 vias, 26 611 mm, 119 s. Third-party boards: open connections 353 → 325 (dev), 725 → 662 (holdout) |
+| 2026-12-15 | 0.1 continued searches | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | ADR-0015; byte-identical to the row above on z80, only faster. `-a 10` 16.9 s; m68k 10.5 s, `-a 10` 79 s. Third-party boards: same results, 30–40 % less time |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

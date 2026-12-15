@@ -6,7 +6,7 @@
 //! everybody ends up without a conflict and the nets together are better off; otherwise
 //! nothing changes.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use sigil_core::Board;
 
@@ -138,15 +138,23 @@ fn pieces(net: &NetState) -> Vec<Piece> {
         }
         a
     }
-    let mut at: HashMap<CellIdx, usize> = HashMap::new();
+    let mut join = |a: usize, b: usize| {
+        let (a, b) = (find(&mut root, a), find(&mut root, b));
+        root[a.max(b)] = a.min(b);
+    };
+    // Who is in a cell, sorted by cell: groups in the same one follow each other.
+    let mut at: Vec<(CellIdx, usize)> = Vec::new();
     for (g, cells) in groups.iter().enumerate().skip(net.planes) {
         for &c in cells.iter() {
-            let on_plane = (0..net.planes).filter(|&p| net.terminals[p].binary_search(&c).is_ok());
-            for o in on_plane.chain([*at.entry(c).or_insert(g)]) {
-                let (a, b) = (find(&mut root, g), find(&mut root, o));
-                root[a.max(b)] = a.min(b);
-            }
+            (0..net.planes)
+                .filter(|&p| net.terminals[p].binary_search(&c).is_ok())
+                .for_each(|p| join(g, p));
+            at.push((c, g));
         }
+    }
+    at.sort_unstable();
+    for w in at.windows(2).filter(|w| w[0].0 == w[1].0) {
+        join(w[0].1, w[1].1);
     }
     let mut out: BTreeMap<usize, Piece> = BTreeMap::new();
     for (g, cells) in groups.iter().enumerate() {
@@ -380,9 +388,12 @@ impl<S: WavefrontSolver> Router<S> {
             .flat_map(|(_, p)| p.net.vias.iter().copied())
             .collect();
         let kept = prune(net, |i| {
+            // The cheap test first.
+            if net.paths[i].iter().any(|&c| cong.occ[c as usize] > 0) {
+                return false;
+            }
             let (fp, vfp, own) = footprints(grid, board, net, &net.paths[i..=i]);
-            net.paths[i].iter().all(|&c| cong.occ[c as usize] == 0)
-                && own.iter().all(|&c| cong.vocc[c as usize] == 0)
+            own.iter().all(|&c| cong.vocc[c as usize] == 0)
                 && !fp.iter().any(|c| lines.contains(c))
                 && !vfp.iter().any(|c| vias.contains(c))
         });

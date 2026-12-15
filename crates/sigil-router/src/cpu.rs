@@ -2,11 +2,66 @@
 //! Single-threaded, exact, easy to trust.
 
 use crate::{
-    DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
+    CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
+    parallel::SyncSolver,
     solver::{
-        INF, NO_DIR, diag_cost, dir_slot, dir_states, neighbours, step_cost, step_dir, turn_cost,
+        INF, NO_DIR, Step, diag_cost, dir_slot, dir_states, neighbours, neighbours_at, step_cost,
+        step_cost_at, step_dir, turn_cost,
     },
 };
+
+/// What is left of a search when it stops (see `CpuSolver::expand`).
+#[derive(Debug, Clone)]
+pub(crate) struct Resume {
+    heur: Heuristic,
+    /// Per cell the index in `Heuristic::points` of its nearest target, [`INF`] = not looked
+    /// for yet; empty when the search is cheap.
+    nearest: Vec<u32>,
+    /// Open cells: key f = g + h, g in `dist`. The radix heap takes no key below the
+    /// last one popped, but new sources start at 0 again: those go to `near`.
+    near: RadixHeap<CellIdx>,
+    far: RadixHeap<CellIdx>,
+}
+
+/// With more target positions than this the nearest one to a cell is remembered.
+const FEW_POINTS: usize = 16;
+
+impl Resume {
+    #[inline]
+    fn h(&mut self, i: CellIdx, at: (u32, u32, u32)) -> u32 {
+        if self.nearest.is_empty() || self.heur.left.len() <= FEW_POINTS {
+            return self.heur.h_at(at);
+        }
+        let near = &mut self.nearest[i as usize];
+        if *near == INF || !self.heur.alive[*near as usize] {
+            *near = self.heur.nearest(at);
+        }
+        self.heur.to_spot(at, self.heur.points[*near as usize])
+    }
+
+    #[inline]
+    fn push(&mut self, key: u32, i: CellIdx) {
+        if key >= self.far.last {
+            self.far.push(key, i);
+        } else {
+            self.near.push(key, i);
+        }
+    }
+
+    /// The open cell with the lowest key, if that is at most `max`.
+    #[inline]
+    fn pop(&mut self, max: u32) -> Option<(u32, CellIdx)> {
+        let heap = match self.near.min_key() {
+            None => &mut self.far,
+            Some(n) if self.far.min_key().is_none_or(|f| n < f) => &mut self.near,
+            Some(_) => &mut self.far,
+        };
+        if heap.min_key()? > max {
+            return None;
+        }
+        heap.pop()
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct CpuSolver {
@@ -18,90 +73,193 @@ pub struct CpuSolver {
     is_target: Vec<bool>,
 }
 
-/// Admissible, consistent A* heuristic: `min_step` × Manhattan distance (in cells) to the
-/// nearest target position, ignoring layers — exact per target when there are few
-/// distinct positions, else to the targets' bounding box. Zero on every target, and
-/// 1-Lipschitz per in-plane step (a minimum of such functions is too), hence consistent.
-/// With 45° steps: the octile distance, `unit · (max − min) + diag_cost(unit) · min` of
-/// `(dx, dy)` — a lower bound because every diagonal step costs at least
-/// `diag_cost(min_step)` (monotone), and still consistent (a metric on the 8-grid whose
-/// step weights are at most the real step costs).
+/// Admissible, consistent A* heuristic: a lower bound of the cost to the nearest target —
+/// exact per target when there are few distinct positions, else to the targets' bounding
+/// box. Per target it is the sum of
+///
+/// * `min_step` × Manhattan distance (in cells). With 45° steps the octile distance,
+///   `unit · (max − min) + diag_cost(unit) · min` of `(dx, dy)`: every diagonal step costs at
+///   least `diag_cost(min_step)`;
+/// * a layer change, when the target is not on this layer;
+/// * when it is, the steps against the layer's preferred direction, or a layer change if
+///   that is cheaper (not with 45° steps, which avoid them).
+///
+/// No step lowers a part by more than its share of what the step costs, so each sum is
+/// consistent, and a minimum of such functions is, too. It is zero on every target.
+#[derive(Debug, Clone)]
 struct Heuristic {
     unit: u32,
     /// Lower bound of a 45° step; `0` = no diagonal steps (Manhattan).
     diag: u32,
+    /// Lower bound of what a layer change costs.
+    via: u32,
+    /// Extra cost of a step along x and along y, per layer (a lower bound: capped).
+    extra: Vec<(u32, u32)>,
     nx: u32,
     plane: u32,
-    /// Distinct target (x, y); empty = use the bounding box.
-    points: Vec<(u32, u32)>,
+    /// Distinct target positions, sorted; empty = use the bounding box.
+    points: Vec<Spot>,
+    /// Which of `points` are targets still ([`Heuristic::narrow`]), and those alone.
+    alive: Vec<bool>,
+    left: Vec<Spot>,
     bbox: (u32, u32, u32, u32),
+    /// Layers with a target, one bit each.
+    layers: u32,
+}
+
+/// Targets at one position, on `layers` (one bit each).
+#[derive(Debug, Clone, Copy)]
+struct Spot {
+    x: u32,
+    y: u32,
+    layers: u32,
 }
 
 /// Above this many distinct target positions, fall back to the bounding box.
 const MAX_POINTS: usize = 256;
 
+/// Caps of the layer-change and direction costs in the heuristic: no overflow on any grid.
+const MAX_VIA: u32 = 1 << 24;
+const MAX_EXTRA: u32 = 1 << 10;
+
 impl Heuristic {
     fn new(grid: &RoutingGrid, req: &WaveRequest) -> Self {
         let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
-        let mut points: Vec<(u32, u32)> = Vec::new();
+        let mut points: Vec<Spot> = Vec::new();
         for &t in &req.targets {
-            let (x, y, _) = grid.coords(t);
+            let (x, y, l) = grid.coords(t);
             (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-            points.push((x, y));
+            let layers = 1 << l.min(31);
+            points.push(Spot { x, y, layers });
         }
-        points.sort_unstable();
-        points.dedup();
+        points.sort_unstable_by_key(|p| (p.x, p.y));
+        points.dedup_by(|b, a| {
+            let same = (a.x, a.y) == (b.x, b.y);
+            a.layers |= if same { b.layers } else { 0 };
+            same
+        });
+        let layers = points.iter().fold(0, |m, p| m | p.layers);
         if points.len() > MAX_POINTS {
             points.clear();
         }
+        let unit = if req.targets.is_empty() {
+            0
+        } else {
+            req.min_step
+        };
+        let extra = |k: usize| {
+            let cost = grid.dir_extra.get(k).copied().unwrap_or(0);
+            if unit == 0 || grid.diagonal {
+                0
+            } else {
+                cost.min(MAX_EXTRA)
+            }
+        };
         Self {
-            unit: if req.targets.is_empty() {
-                0
-            } else {
-                req.min_step
-            },
-            diag: if grid.diagonal && !req.targets.is_empty() {
-                diag_cost(req.min_step)
+            unit,
+            diag: if grid.diagonal && unit > 0 {
+                diag_cost(unit)
             } else {
                 0
             },
+            via: if unit > 0 {
+                req.via_cost.saturating_add(unit).min(MAX_VIA)
+            } else {
+                0
+            },
+            extra: (0..grid.nl as usize)
+                .map(|l| (extra(2 * l), extra(2 * l + 1)))
+                .collect(),
             nx: grid.nx,
             plane: grid.nx * grid.ny,
+            alive: vec![true; points.len()],
+            left: points.clone(),
             points,
             bbox: (x0, y0, x1, y1),
+            layers,
         }
+    }
+
+    /// Only the targets of `req` are left. The heuristic can only grow by this.
+    fn narrow(&mut self, grid: &RoutingGrid, req: &WaveRequest) {
+        if self.points.is_empty() {
+            return;
+        }
+        self.alive.fill(false);
+        for &t in &req.targets {
+            let (x, y, _) = grid.coords(t);
+            if let Ok(k) = self.points.binary_search_by_key(&(x, y), |p| (p.x, p.y)) {
+                self.alive[k] = true;
+            }
+        }
+        let left = self.points.iter().zip(&self.alive).filter(|p| *p.1);
+        self.left = left.map(|p| *p.0).collect();
+    }
+
+    #[inline]
+    fn coords(&self, i: u32) -> (u32, u32, u32) {
+        let r = i % self.plane;
+        (r % self.nx, r / self.nx, i / self.plane)
+    }
+
+    /// Index of a nearest point that is left. The minimum first: that loop is vectorised.
+    fn nearest(&self, at: (u32, u32, u32)) -> u32 {
+        let h = self.h_at(at);
+        (0..self.points.len() as u32)
+            .find(|&k| self.alive[k as usize] && self.to_spot(at, self.points[k as usize]) == h)
+            .unwrap_or(0)
     }
 
     #[inline]
     fn h(&self, i: u32) -> u32 {
+        self.h_at(self.coords(i))
+    }
+
+    #[inline]
+    fn h_at(&self, (x, y, l): (u32, u32, u32)) -> u32 {
         if self.unit == 0 {
             return 0;
         }
-        let r = i % self.plane;
-        let (x, y) = (r % self.nx, r / self.nx);
         if self.points.is_empty() {
             let (x0, y0, x1, y1) = self.bbox;
-            return self.cost(
-                x0.saturating_sub(x) + x.saturating_sub(x1),
-                y0.saturating_sub(y) + y.saturating_sub(y1),
-            );
+            let via = if self.layers >> l.min(31) & 1 == 0 {
+                self.via
+            } else {
+                0
+            };
+            return via
+                + self.cost(
+                    x0.saturating_sub(x) + x.saturating_sub(x1),
+                    y0.saturating_sub(y) + y.saturating_sub(y1),
+                );
         }
-        self.points
+        self.left
             .iter()
-            .map(|&(tx, ty)| self.cost(tx.abs_diff(x), ty.abs_diff(y)))
+            .map(|&p| self.to_spot((x, y, l), p))
             .min()
             .unwrap_or(0)
     }
 
     #[inline]
+    fn to_spot(&self, (x, y, l): (u32, u32, u32), p: Spot) -> u32 {
+        let (dx, dy) = (p.x.abs_diff(x), p.y.abs_diff(y));
+        let (h, v) = self.extra[l as usize];
+        let here = p.layers >> l.min(31) & 1 == 1;
+        let more = if here {
+            (dx * h + dy * v).min(self.via)
+        } else {
+            self.via
+        };
+        self.cost(dx, dy) + more
+    }
+
+    #[inline]
     fn cost(&self, dx: u32, dy: u32) -> u32 {
         if self.diag == 0 {
-            (dx + dy).saturating_mul(self.unit)
+            (dx + dy) * self.unit
         } else {
             let (lo, hi) = (dx.min(dy), dx.max(dy));
-            (hi - lo)
-                .saturating_mul(self.unit)
-                .saturating_add(lo.saturating_mul(self.diag))
+            (hi - lo) * self.unit + lo * self.diag
         }
     }
 }
@@ -111,6 +269,7 @@ impl Heuristic {
 /// whose highest bit differing from the last popped key is `b − 1` (bucket 0: equal), so
 /// a push is O(1) and each entry moves down at most 32 times. Pop order among equal keys
 /// is unspecified — the solvers' results do not depend on it (see the stopping rule).
+#[derive(Debug, Clone)]
 struct RadixHeap<V> {
     last: u32,
     len: usize,
@@ -139,7 +298,13 @@ impl<V: Copy> RadixHeap<V> {
         self.len += 1;
     }
 
-    fn pop(&mut self) -> Option<(u32, V)> {
+    fn entries(&self) -> impl Iterator<Item = (u32, V)> {
+        self.buckets.iter().flatten().copied()
+    }
+
+    /// The lowest key; nothing lower may be pushed after this.
+    #[inline]
+    fn min_key(&mut self) -> Option<u32> {
         if self.len == 0 {
             return None;
         }
@@ -157,6 +322,12 @@ impl<V: Copy> RadixHeap<V> {
             moved.clear();
             self.buckets[b] = moved;
         }
+        Some(self.last)
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<(u32, V)> {
+        self.min_key()?;
         self.len -= 1;
         self.buckets[0].pop()
     }
@@ -191,41 +362,86 @@ impl CpuSolver {
         if grid.bend_cost > 0 {
             return self.solve_bends(grid, req);
         }
-        let mut dist = self.fresh(grid);
-        let mut touched = Vec::new();
         let heur = Heuristic::new(grid, req);
-        // Key f = g + h per cell; g lives in `dist`.
-        let mut heap = RadixHeap::new();
-        for &s in &req.sources {
-            if grid.passable(s, req.net) && req.in_window(grid, s) {
+        let nearest = if heur.unit > 0 && heur.points.len() > FEW_POINTS {
+            self.fresh(grid)
+        } else {
+            Vec::new()
+        };
+        let field = DistanceField {
+            dist: self.fresh(grid),
+            states: Vec::new(),
+            touched: Some(Vec::new()),
+            resume: Some(Box::new(Resume {
+                heur,
+                nearest,
+                near: RadixHeap::new(),
+                far: RadixHeap::new(),
+            })),
+        };
+        self.expand(grid, req, field, &req.sources)
+    }
+
+    /// Continue `field` with `added` as further sources, until the nearest target is final.
+    ///
+    /// Distances only get shorter by new sources, so what is in `dist` stays an upper bound
+    /// and the open cells stay open; the search only has to carry on from the new sources
+    /// where they are nearer. With fewer targets the heuristic grows, so the keys of the open
+    /// cells are lower bounds: a cell that comes up with an old key is put back with the new one.
+    fn expand(
+        &mut self,
+        grid: &RoutingGrid,
+        req: &WaveRequest,
+        field: DistanceField,
+        added: &[CellIdx],
+    ) -> DistanceField {
+        let DistanceField {
+            mut dist,
+            states,
+            touched,
+            resume,
+        } = field;
+        let mut touched = touched.expect("a CPU field");
+        let mut open = resume.expect("a field that can be continued");
+        // Open cells nearer than `far` can take; keys start at 0 again.
+        let mut near = RadixHeap::new();
+        for (f, cell) in open.near.entries() {
+            near.push(f, cell);
+        }
+        open.near = near;
+        open.heur.narrow(grid, req);
+        for &s in added {
+            if grid.passable(s, req.net) && req.in_window(grid, s) && dist[s as usize] != 0 {
                 if dist[s as usize] == INF {
                     touched.push(s);
                 }
                 dist[s as usize] = 0;
-                heap.push(heur.h(s), s);
+                let h = open.h(s, grid.coords(s));
+                open.push(h, s);
             }
         }
         self.mark(grid, req);
         let is_target = &self.is_target;
-        let has_targets = !req.targets.is_empty();
-        // g of the first target popped. With a consistent heuristic it is the minimum over
-        // all targets; we keep going while f <= that value, which finalises every target at
-        // the same distance and every cell on a shortest path to them — exactly the cells
-        // the router reads (`(dist, index)` choice of target, then the backtrace).
-        let mut goal: Option<u32> = None;
-        while let Some((f, i)) = heap.pop() {
-            if goal.is_some_and(|g| f > g) {
-                break;
-            }
-            let d = f - heur.h(i);
-            if d > dist[i as usize] {
+        // Shortest distance to a target so far. With a consistent heuristic it is the
+        // minimum over all targets once every key left is larger; by then every target at
+        // that distance and every cell on a shortest path to them is final — exactly the
+        // cells the router reads (`(dist, index)` choice of target, then the backtrace).
+        let mut goal = (req.targets.iter().map(|&t| dist[t as usize]))
+            .min()
+            .unwrap_or(INF);
+        while let Some((f, i)) = open.pop(goal) {
+            let (x, y, l) = grid.coords(i);
+            let d = dist[i as usize];
+            let now = d.saturating_add(open.h(i, (x, y, l)));
+            if now != f {
+                // Lower: the cell was done at a shorter distance. Higher: an old key.
+                if now > f {
+                    open.push(now, i);
+                }
                 continue;
             }
-            if goal.is_none() && has_targets && is_target[i as usize] {
-                goal = Some(d);
-            }
-            for (n, step) in neighbours(grid, i) {
-                let Some(c) = step_cost(grid, req, i, n, step) else {
+            for (n, step) in neighbours_at(grid, i, (x, y, l)) {
+                let Some(c) = step_cost_at(grid, req, i, n, step, l) else {
                     continue;
                 };
                 let nd = d.saturating_add(c);
@@ -234,15 +450,26 @@ impl CpuSolver {
                         touched.push(n);
                     }
                     dist[n as usize] = nd;
-                    heap.push(nd.saturating_add(heur.h(n)), n);
+                    let at = match step {
+                        Step::Via => (x, y, if n > i { l + 1 } else { l - 1 }),
+                        Step::H => (if n > i { x + 1 } else { x - 1 }, y, l),
+                        Step::V => (x, if n > i { y + 1 } else { y - 1 }, l),
+                        Step::D => grid.coords(n),
+                    };
+                    let h = open.h(n, at);
+                    if h == 0 && is_target[n as usize] {
+                        goal = goal.min(nd);
+                    }
+                    open.push(nd.saturating_add(h), n);
                 }
             }
         }
         self.unmark(req);
         DistanceField {
             dist,
-            states: Vec::new(),
+            states,
             touched: Some(touched),
+            resume: Some(open),
         }
     }
 
@@ -320,6 +547,7 @@ impl CpuSolver {
             dist,
             states,
             touched: Some(touched),
+            resume: None,
         }
     }
 }
@@ -337,6 +565,16 @@ impl WavefrontSolver for CpuSolver {
         Ok(self.solve_sync(grid, req))
     }
 
+    async fn solve_more(
+        &mut self,
+        grid: &RoutingGrid,
+        req: &WaveRequest,
+        field: DistanceField,
+        added: &[CellIdx],
+    ) -> Result<DistanceField, RouteError> {
+        Ok(SyncSolver::solve_more_sync(self, grid, req, field, added))
+    }
+
     fn fork(&self) -> Option<Box<dyn crate::parallel::SyncSolver>> {
         Some(Box::new(CpuSolver::default()))
     }
@@ -346,8 +584,22 @@ impl WavefrontSolver for CpuSolver {
     }
 }
 
-impl crate::parallel::SyncSolver for CpuSolver {
+impl SyncSolver for CpuSolver {
     fn solve_sync(&mut self, grid: &RoutingGrid, req: &WaveRequest) -> DistanceField {
+        CpuSolver::solve_sync(self, grid, req)
+    }
+
+    fn solve_more_sync(
+        &mut self,
+        grid: &RoutingGrid,
+        req: &WaveRequest,
+        field: DistanceField,
+        added: &[CellIdx],
+    ) -> DistanceField {
+        if field.resume.is_some() {
+            return self.expand(grid, req, field, added);
+        }
+        self.recycle_field(field);
         CpuSolver::solve_sync(self, grid, req)
     }
 
@@ -360,12 +612,19 @@ impl CpuSolver {
     fn recycle_field(&mut self, field: DistanceField) {
         let Some(touched) = field.touched else { return };
         let mut dist = field.dist;
+        let mut nearest = field.resume.map(|r| r.nearest).unwrap_or_default();
         for c in touched {
             dist[c as usize] = INF;
+            if let Some(n) = nearest.get_mut(c as usize) {
+                *n = INF;
+            }
         }
-        // One or two fields are alive at a time (a window search and its fallback).
-        if self.pool.len() < 2 {
-            self.pool.push(dist);
+        // One or two fields are alive at a time (a window search and its fallback), each
+        // with the nearest targets.
+        for array in [dist, nearest] {
+            if self.pool.len() < 4 && !array.is_empty() {
+                self.pool.push(array);
+            }
         }
     }
 }
@@ -470,6 +729,13 @@ mod tests {
             // Half the cases with 45° steps (and sometimes an extra cost on them).
             grid.diagonal = case % 2 == 1;
             grid.diag_extra = vec![[0, 0, 3][case % 3], 0];
+            // A third of the cases with preferred directions, one with a closed layer.
+            grid.dir_extra = [
+                vec![0; 4],
+                vec![0, 5, 5, 0],
+                vec![0, 40, u32::MAX, u32::MAX],
+            ][case / 2 % 3]
+                .clone();
             // Every fifth pair of cases with a bend cost (direction states).
             grid.bend_cost = [0, 0, 0, 0, 5, 0, 0, 0, 0, 1][case % 10];
             for i in 0..grid.len() {
@@ -483,6 +749,74 @@ mod tests {
             let mut pick = |k: u32| (0..k).map(|_| rnd() % grid.len() as u32).collect();
             let (sources, targets): (Vec<CellIdx>, Vec<CellIdx>) = (pick(2), pick(4));
             check(&grid, &[(sources, targets)]);
+        }
+    }
+
+    /// Growing a net by continuing the last search must give the same targets, distances and
+    /// paths as a new search from the whole tree each time, for any number of targets (the
+    /// heuristic works in different ways for few, many and very many).
+    #[test]
+    fn continued_search_matches_a_new_one() {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(3.0), mm(2.4)));
+        let mut seed = 0x1234_5678_u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for case in 0..150 {
+            let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
+            grid.diagonal = case % 5 == 4;
+            grid.dir_extra = [vec![0; 4], vec![0, 5, 5, 0]][case % 2].clone();
+            for i in 0..grid.len() {
+                grid.cost[i] = match rnd() % 8 {
+                    0 => crate::grid::BLOCKED,
+                    1 | 2 => 10 + rnd() % 200,
+                    _ => 10,
+                };
+                grid.via_penalty[i] = if rnd() % 6 == 0 { INF } else { 0 };
+            }
+            let count = [3, 12, 40, 400][case % 4];
+            let mut targets: Vec<CellIdx> = (0..count).map(|_| rnd() % grid.len() as u32).collect();
+            let mut req = WaveRequest {
+                net: 0,
+                sources: vec![rnd() % grid.len() as u32],
+                via_cost: 60,
+                targets: Vec::new(),
+                min_step: 10,
+                window: None,
+            };
+            // One solver for all: what it reuses must be clean.
+            let mut solver = CpuSolver::default();
+            let mut last: Option<(DistanceField, Vec<CellIdx>)> = None;
+            while !targets.is_empty() {
+                req.targets.clone_from(&targets);
+                let new = CpuSolver::default().solve_sync(&grid, &req);
+                let field = match last.take() {
+                    Some((f, added)) => solver.solve_more_sync(&grid, &req, f, &added),
+                    None => CpuSolver::solve_sync(&mut solver, &grid, &req),
+                };
+                let pick = |f: &DistanceField| {
+                    let best = targets.iter().map(|&t| (f.dist[t as usize], t));
+                    best.min().unwrap()
+                };
+                let (dist, t) = pick(&new);
+                if dist == INF {
+                    assert_eq!(pick(&field).0, INF, "case {case}");
+                    break;
+                }
+                assert_eq!(pick(&field), (dist, t), "case {case}");
+                let path = backtrace(&grid, &req, &new, t);
+                assert_eq!(backtrace(&grid, &req, &field, t), path, "case {case}");
+                req.sources.extend(&path);
+                targets.retain(|&o| o != t);
+                last = Some((field, path));
+            }
+            if let Some((field, _)) = last {
+                solver.recycle_field(field);
+            }
+            assert!(solver.pool.iter().flatten().all(|&d| d == INF));
         }
     }
 

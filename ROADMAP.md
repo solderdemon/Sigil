@@ -70,7 +70,9 @@ Order matters: each step unblocks the next.
    - [x] Boards that do not converge: bounded `present`, single connections given up instead of
          nets ([ADR-0012](docs/adr/0012-incomplete-routings.md))
    - [x] Salvage that may also move neighbours ([ADR-0013](docs/adr/0013-pushing-nets-aside.md))
-   - [ ] Time on boards that stall (Issue103: ~2 min)
+   - [x] Time on boards with big nets ([ADR-0015](docs/adr/0015-continued-searches.md))
+   - [ ] Time on boards that do not converge (Issue103: 108 s, 165 iterations): reroute only the
+         connections in conflict, or less waiting for the longest net of a batch
    - [x] Pads that need more than a straight escape and a jog
          ([ADR-0014](docs/adr/0014-ways-out-around-corners.md))
    - [ ] Conflicts that stay on dense boards (RoyalBlue54L 10, bm05 1, bm10 2)
@@ -530,3 +532,12 @@ Order matters: each step unblocks the next.
   into. Learned: look at each failing pad before naming the cause. Open: bm11 has a `WeakConnection`
   without the neck width (it had before, too). GPU = CPU on z80 and bm05 (SES byte-identical). Not
   checked: KiCad's DRC, time in the browser. Next: boards that stall, planes on signal layers.
+- 2026-12-15 — Faster with the same copper (ADR-0015): a net's next search continues the last one,
+  the A* bound knows about layers, footprints are worked out in rows. Same counts and
+  length on every corpus board with seeds 0 and 1, none over 20 % slower; time dev −41 / −33 %, holdout −30 / −37 %. z80
+  4.0 → 3.1 s, m68k 14.2 → 10.5 s, Issue420 49 → 14 s, LogicBoard 58 → 25 s. z80 byte-identical on
+  1 and 10 threads and on the GPU. Issue103, the reason to start, only went from 132 to 108 s: it does
+  not converge, and the batches wait for their longest net. Learned: a scan over the targets that
+  no longer vectorised cost more than the search it served. Not checked: time in the browser.
+  Next: planes on signal layers; four dev boards that end in an error (Issue070, two Issue289,
+  Issue721).

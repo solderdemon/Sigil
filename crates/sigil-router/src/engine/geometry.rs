@@ -138,39 +138,38 @@ pub(super) fn footprints(
     // default rules there are none), so this costs little.
     let half_diag = grid.pitch as f64 / std::f64::consts::SQRT_2;
     let widen = |d: Nm| ((d as f64).hypot(half_diag)).ceil() as Nm;
-    let (mut fp, mut vfp, mut vias) = (Vec::new(), Vec::new(), Vec::new());
+    let disc = |d: Nm| Disc::new(grid, d);
+    let (tt, tv) = (disc(track_track), disc(track_via));
+    let wide = (grid.diagonal).then(|| (disc(widen(track_track)), disc(widen(track_via))));
+    let (vt, vv) = (disc(via_track), disc(via_via));
+    // A via footprint is the same on every layer: worked out on the first one.
+    let (mut fp, mut vfp, mut vias) = (Spans::default(), Spans::default(), Vec::new());
     for path in paths {
         for (k, &c) in path.iter().enumerate() {
-            let (p, l) = grid.center_of(c);
-            let (x, y, _) = grid.coords(c);
+            let (x, y, l) = grid.coords(c);
             let diagonal_at = |o: Option<&CellIdx>| {
                 o.is_some_and(|&o| {
                     let (ox, oy, ol) = grid.coords(o);
-                    ol == l.0 as u32 && ox != x && oy != y
+                    ol == l && ox != x && oy != y
                 })
             };
-            let diag = diagonal_at(k.checked_sub(1).and_then(|j| path.get(j)))
-                || diagonal_at(path.get(k + 1));
-            let (tt, tv) = if diag {
-                (widen(track_track), widen(track_via))
-            } else {
-                (track_track, track_via)
-            };
-            fp.extend(grid.cells_within(p, tt, l.0 as u32));
-            for layer in 0..grid.nl {
-                vfp.extend(grid.cells_within(p, tv, layer));
-            }
+            let wide = wide.as_ref().filter(|_| {
+                diagonal_at(k.checked_sub(1).and_then(|j| path.get(j)))
+                    || diagonal_at(path.get(k + 1))
+            });
+            let (tt, tv) = wide.map_or((&tt, &tv), |(tt, tv)| (tt, tv));
+            fp.add(grid, tt, (x, y, l));
+            vfp.add(grid, tv, (x, y, 0));
         }
         for s in path.windows(2) {
-            let (p, l0) = grid.center_of(s[0]);
-            let (_, l1) = grid.center_of(s[1]);
-            if l0 != l1 {
+            let (x, y, l0) = grid.coords(s[0]);
+            if l0 != grid.coords(s[1]).2 {
                 // Another net's 45° segment near this via is caught by *its* widened via
                 // footprint (`track_via` is the same distance), so ours stays exact.
+                vfp.add(grid, &vv, (x, y, 0));
                 for layer in 0..grid.nl {
-                    fp.extend(grid.cells_within(p, via_track, layer));
-                    vfp.extend(grid.cells_within(p, via_via, layer));
-                    vias.push(grid.idx(grid.coords(s[0]).0, grid.coords(s[0]).1, layer));
+                    fp.add(grid, &vt, (x, y, layer));
+                    vias.push(grid.idx(x, y, layer));
                 }
             }
         }
@@ -188,22 +187,74 @@ pub(super) fn footprints(
         let thinner = (w - t.width) / 2;
         // 1 nm less: these distances are rounded, and neighbouring escapes may be
         // exactly as far apart as the rules ask.
-        fp.extend(
-            grid.cells_near_stroke(&s, track_track - thinner - 1, t.layer.0 as u32)
-                .map(|(c, _)| c),
-        );
-        for layer in 0..grid.nl {
-            vfp.extend(
-                grid.cells_near_stroke(&s, track_via - thinner - 1, layer)
-                    .map(|(c, _)| c),
-            );
+        let near = |d: Nm, l: u32| {
+            grid.cells_near_stroke(&s, d - thinner - 1, l)
+                .map(|(c, _)| c)
+        };
+        fp.0.extend(near(track_track, t.layer.0 as u32).map(|c| (c, c)));
+        vfp.0.extend(near(track_via, 0).map(|c| (c, c)));
+    }
+    vias.sort_unstable();
+    vias.dedup();
+    (fp.cells(0, 1), vfp.cells(grid.nx * grid.ny, grid.nl), vias)
+}
+
+/// The cells strictly closer than some distance to the centre of a cell, as rows
+/// `(dy, half width)`.
+struct Disc(Vec<(i64, i64)>);
+
+impl Disc {
+    fn new(grid: &RoutingGrid, dist: Nm) -> Self {
+        let inside = |dx: i64, dy: i64| {
+            let (x, y) = ((dx * grid.pitch) as i128, (dy * grid.pitch) as i128);
+            x * x + y * y < (dist as i128) * (dist as i128)
+        };
+        if dist <= 0 {
+            return Self(Vec::new());
+        }
+        let n = dist / grid.pitch;
+        let half = |dy: i64| (0..=n).rev().find(|&dx| inside(dx, dy));
+        Self((-n..=n).filter_map(|dy| Some((dy, half(dy)?))).collect())
+    }
+}
+
+/// A set of cells as runs `(first, last)` along x, in any order and overlapping: the discs
+/// along a track have most of their cells in common.
+#[derive(Default)]
+struct Spans(Vec<(CellIdx, CellIdx)>);
+
+impl Spans {
+    fn add(&mut self, grid: &RoutingGrid, disc: &Disc, (x, y, l): (u32, u32, u32)) {
+        for &(dy, half) in &disc.0 {
+            let row = y as i64 + dy;
+            if (0..grid.ny as i64).contains(&row) {
+                let from = (x as i64 - half).max(0) as u32;
+                let to = (x as i64 + half).min(grid.nx as i64 - 1) as u32;
+                let start = grid.idx(0, row as u32, l);
+                self.0.push((start + from, start + to));
+            }
         }
     }
-    for v in [&mut fp, &mut vfp, &mut vias] {
-        v.sort_unstable();
-        v.dedup();
+
+    /// The cells in ascending order, each once; and again `times - 1` times, `plane` cells
+    /// further on each time.
+    fn cells(mut self, plane: CellIdx, times: u32) -> Vec<CellIdx> {
+        self.0.sort_unstable();
+        let mut runs: Vec<(CellIdx, CellIdx)> = Vec::new();
+        for (a, b) in self.0 {
+            match runs.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => runs.push((a, b)),
+            }
+        }
+        (0..times)
+            .flat_map(|k| {
+                runs.iter()
+                    .map(move |&(a, b)| (a + k * plane, b + k * plane))
+            })
+            .flat_map(|(a, b)| a..=b)
+            .collect()
     }
-    (fp, vfp, vias)
 }
 
 /// In-plane length of `paths` in cells (45° steps count √2).

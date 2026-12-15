@@ -117,10 +117,19 @@ impl<S: WavefrontSolver> Router<S> {
         let mut tree: Vec<CellIdx> = terminals[0].clone();
         let mut remaining: Vec<&Vec<CellIdx>> = terminals[1..].iter().collect();
         let (mut paths, mut open) = (Vec::new(), 0);
+        // The last search and what was added to the tree since, to go on from there.
+        let mut last: Option<(DistanceField, Vec<CellIdx>)> = None;
 
         while !remaining.is_empty() {
             let req = self.wave_request(grid, net, &tree, &remaining, via_cost, margin);
-            let (req, field) = self.search(grid, req, pathfinder, out).await?;
+            let (req, field) = match last.take() {
+                Some((field, added)) => {
+                    let field = self.solver.solve_more(grid, &req, field, &added).await?;
+                    count(grid, &req, pathfinder, out);
+                    (req, field)
+                }
+                None => self.search(grid, req, pathfinder, out).await?,
+            };
 
             // Nearest unconnected terminal; ties by cell index (matches the CPU early exit).
             let best = remaining
@@ -140,11 +149,20 @@ impl<S: WavefrontSolver> Router<S> {
                 continue;
             }
             let path = backtrace(grid, &req, &field, target);
-            self.solver.recycle(field);
+            let old = tree.len();
             tree.extend(path.iter().copied());
             tree.extend(remaining[k].iter().copied());
+            // A window moves with the tree, and a batching solver has its own searches.
+            if margin.is_none() && !self.solver.batched() {
+                last = Some((field, tree[old..].to_vec()));
+            } else {
+                self.solver.recycle(field);
+            }
             remaining.swap_remove(k);
             paths.push(path);
+        }
+        if let Some((field, _)) = last {
+            self.solver.recycle(field);
         }
         Ok(Found { paths, open })
     }
@@ -243,16 +261,7 @@ impl<S: WavefrontSolver> Router<S> {
         out: &mut RouteResult,
     ) -> Result<DistanceField, RouteError> {
         let field = self.solve_one(grid, req).await?;
-        out.expansions += 1;
-        if pathfinder {
-            out.pf_searches += 1;
-            out.pf_window_cells += match req.window {
-                Some((x0, y0, x1, y1)) => {
-                    (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 * grid.nl as u64
-                }
-                None => grid.len() as u64,
-            };
-        }
+        count(grid, req, pathfinder, out);
         Ok(field)
     }
 
@@ -343,6 +352,18 @@ impl<S: WavefrontSolver> Router<S> {
             targets: to.to_vec(),
             min_step: SCALE as u32,
         }
+    }
+}
+
+/// Count one search in `out`.
+fn count(grid: &RoutingGrid, req: &WaveRequest, pathfinder: bool, out: &mut RouteResult) {
+    out.expansions += 1;
+    if pathfinder {
+        out.pf_searches += 1;
+        out.pf_window_cells += match req.window {
+            Some((x0, y0, x1, y1)) => (x1 - x0 + 1) as u64 * (y1 - y0 + 1) as u64 * grid.nl as u64,
+            None => grid.len() as u64,
+        };
     }
 }
 

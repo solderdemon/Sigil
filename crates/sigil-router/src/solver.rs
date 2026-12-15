@@ -47,7 +47,7 @@ impl WaveRequest {
 }
 
 /// Distance from the nearest source to every cell ([`INF`] = unreachable).
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone)]
 pub struct DistanceField {
     pub dist: Vec<u32>,
     /// With a bend cost (`RoutingGrid::bend_cost > 0`): distance of every search state
@@ -61,6 +61,8 @@ pub struct DistanceField {
     /// go back to its solver ([`WavefrontSolver::recycle`]), which resets only these
     /// cells instead of filling a whole new grid-sized array for the next search.
     pub touched: Option<Vec<u32>>,
+    /// Where the search stopped, for [`WavefrontSolver::solve_more`].
+    pub(crate) resume: Option<Box<crate::cpu::Resume>>,
 }
 
 /// Fields are equal if their distances are: `touched` is bookkeeping for reuse.
@@ -70,6 +72,8 @@ impl PartialEq for DistanceField {
     }
 }
 
+impl Eq for DistanceField {}
+
 impl DistanceField {
     /// A field without per-direction states.
     pub fn new(dist: Vec<u32>) -> Self {
@@ -77,6 +81,7 @@ impl DistanceField {
             dist,
             states: Vec::new(),
             touched: None,
+            resume: None,
         }
     }
 
@@ -113,6 +118,23 @@ pub trait WavefrontSolver {
         grid: &RoutingGrid,
         req: &WaveRequest,
     ) -> impl Future<Output = Result<DistanceField, RouteError>>;
+
+    /// The next search of a growing net. `field` came from this solver for the same net on
+    /// the same unchanged grid, with the same costs and window; since then `added` became
+    /// sources (`req.sources` holds all of them) and targets may have been dropped, none
+    /// added. Same answer as [`Self::solve`] wherever `req.targets` lets the caller look.
+    /// Default: search again from the start.
+    fn solve_more(
+        &mut self,
+        grid: &RoutingGrid,
+        req: &WaveRequest,
+        field: DistanceField,
+        added: &[CellIdx],
+    ) -> impl Future<Output = Result<DistanceField, RouteError>> {
+        let _ = added;
+        self.recycle(field);
+        self.solve(grid, req)
+    }
 
     /// Take back a field this solver returned, once the caller is done with it, to reuse
     /// its memory. Default: drop it.
@@ -168,8 +190,18 @@ pub fn diag_cost(c: u32) -> u32 {
 }
 
 /// Neighbours of `i` (no passability check).
+#[inline]
 pub fn neighbours(grid: &RoutingGrid, i: CellIdx) -> impl Iterator<Item = (CellIdx, Step)> {
-    let (x, y, l) = grid.coords(i);
+    neighbours_at(grid, i, grid.coords(i))
+}
+
+/// [`neighbours`] of `i` with its coordinates `(x, y, l)`.
+#[inline(always)]
+pub(crate) fn neighbours_at(
+    grid: &RoutingGrid,
+    i: CellIdx,
+    (x, y, l): (u32, u32, u32),
+) -> impl Iterator<Item = (CellIdx, Step)> {
     let plane = grid.nx * grid.ny;
     let mut out: [(CellIdx, Step); 10] = [(0, Step::H); 10];
     let mut n = 0;
@@ -223,11 +255,24 @@ pub fn step_cost(
     to: CellIdx,
     step: Step,
 ) -> Option<u32> {
+    step_cost_at(grid, req, from, to, step, to / (grid.nx * grid.ny))
+}
+
+/// [`step_cost`] with the layer of `to` (of no interest for a via).
+#[inline(always)]
+pub(crate) fn step_cost_at(
+    grid: &RoutingGrid,
+    req: &WaveRequest,
+    from: CellIdx,
+    to: CellIdx,
+    step: Step,
+    l: u32,
+) -> Option<u32> {
     if !grid.passable(to, req.net) || !req.in_window(grid, to) {
         return None;
     }
     let c = grid.cost[to as usize];
-    let l = (to / (grid.nx * grid.ny)) as usize;
+    let l = l as usize;
     Some(match step {
         Step::H => c.saturating_add(grid.dir_extra[2 * l]),
         Step::V => c.saturating_add(grid.dir_extra[2 * l + 1]),
