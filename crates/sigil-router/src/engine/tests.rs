@@ -1,0 +1,617 @@
+//! Whole-router tests: every mode, judged by the DRC.
+
+use std::sync::Arc;
+
+use sigil_core::{Board, LayerId, Net, NetId, Pad, PadShape, Point, Rect, Track, drc, mm};
+
+use super::{RouteOptions, RouteResult, Router, search::spanning_tree};
+use crate::{CpuSolver, RoutingGrid, parallel::Executor};
+
+fn pad(x: f64, y: f64, net: u32, layer: u8) -> Pad {
+    Pad {
+        name: None,
+        at: Point::new(mm(x), mm(y)),
+        shape: PadShape::Rect {
+            w: mm(1.0),
+            h: mm(1.0),
+        },
+        layers: vec![LayerId(layer)],
+        net: Some(NetId(net)),
+    }
+}
+
+fn board(layers: u8) -> Board {
+    Board::with_signal_layers(
+        Rect::new(Point::new(0, 0), Point::new(mm(20.0), mm(20.0))),
+        layers,
+    )
+}
+
+/// Lockstep batches (a batching solver, here the CPU sweep reference) give exactly the
+/// routing of the one-net-at-a-time loop with A*, for every batching and window mode.
+#[test]
+fn lockstep_batches_match_sequential_routing() {
+    let mut b = board(2);
+    let mut seed = 0x0dd_ba11_u32;
+    let mut rnd = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    b.nets = (1..=7)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    for n in 1..=7 {
+        for _ in 0..2 + rnd(3) {
+            let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+            if b.pads
+                .iter()
+                .all(|p| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6))
+            {
+                b.pads.push(pad(x, y, n, rnd(2) as u8));
+            }
+        }
+    }
+    for (batch, overlap, margin, conn, connections, diagonal) in [
+        (1, false, None, false, false, false),
+        (4, false, None, false, false, false),
+        (8, true, None, false, false, false),
+        (8, true, Some(8), false, false, false),
+        (8, true, Some(8), true, false, false),
+        (1, false, None, false, true, false),
+        (8, true, None, false, true, false),
+        (8, true, Some(8), false, true, false),
+        (1, false, None, false, false, true),
+        (8, true, Some(8), true, false, true),
+        (8, true, Some(8), false, true, true),
+    ] {
+        let options = RouteOptions {
+            batch,
+            batch_overlap: overlap,
+            window_margin: margin,
+            connection_window: conn,
+            connections,
+            diagonal,
+            diagonal_cost: 1.0,
+            ..Default::default()
+        };
+        let want = pollster::block_on(Router::new(CpuSolver::default(), options.clone()).route(&b))
+            .unwrap();
+        let lockstep = crate::SweepSolver {
+            batched: true,
+            ..Default::default()
+        };
+        let got = pollster::block_on(Router::new(lockstep, options).route(&b)).unwrap();
+        let what = format!(
+            "batch {batch}, overlap {overlap}, margin {margin:?}, conn {conn}, \
+             connections {connections}, diagonal {diagonal}"
+        );
+        assert!(!want.routed.is_empty(), "{what}");
+        assert_eq!(got.tracks, want.tracks, "{what}");
+        assert_eq!(got.vias, want.vias, "{what}");
+        assert_eq!(got.failed, want.failed, "{what}");
+        assert_eq!(got.iterations, want.iterations, "{what}");
+    }
+}
+
+/// Scoped threads, as the CLI runs them.
+struct Threads(usize);
+
+impl Executor for Threads {
+    fn threads(&self) -> usize {
+        self.0
+    }
+
+    fn run<'a>(&self, tasks: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+        std::thread::scope(|s| {
+            for t in tasks {
+                s.spawn(t);
+            }
+        });
+    }
+}
+
+/// Parallel batches (ADR-0006) give exactly the one-thread batch routing, for any
+/// number of workers and every search mode the CPU solver has, via clean-up
+/// included (grouped, so independent of the thread count), and stay DRC-clean.
+#[test]
+fn parallel_batches_match_sequential_batches() {
+    let mut b = board(2);
+    let mut seed = 0x5eed_1234_u32;
+    let mut rnd = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    b.nets = (1..=14)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    for n in 1..=14 {
+        for _ in 0..2 + rnd(3) {
+            let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+            if b.pads
+                .iter()
+                .all(|p| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6))
+            {
+                b.pads.push(pad(x, y, n, rnd(2) as u8));
+            }
+        }
+    }
+    for (batch, overlap, margin, connections, diagonal, bend_cost) in [
+        (8, true, None, false, false, 0.0),
+        (4, false, None, false, false, 0.0),
+        (8, true, Some(6), false, false, 0.0),
+        (8, true, None, true, false, 0.0),
+        (8, true, None, false, true, 0.0),
+        (8, true, None, false, false, 1.0),
+    ] {
+        let options = RouteOptions {
+            batch,
+            batch_overlap: overlap,
+            window_margin: margin,
+            connections,
+            diagonal,
+            diagonal_cost: 1.0,
+            bend_cost,
+            ..Default::default()
+        };
+        let want = pollster::block_on(Router::new(CpuSolver::default(), options.clone()).route(&b))
+            .unwrap();
+        assert!(!want.routed.is_empty());
+        assert_drc_clean(&b, &want);
+        let executors: [Arc<dyn Executor>; 3] = [
+            Arc::new(crate::parallel::Sequential(2)),
+            Arc::new(crate::parallel::Sequential(5)),
+            Arc::new(Threads(4)),
+        ];
+        for exec in executors {
+            let n = exec.threads();
+            let got = pollster::block_on(
+                Router::new(CpuSolver::default(), options.clone())
+                    .with_executor(exec)
+                    .route(&b),
+            )
+            .unwrap();
+            let what = format!(
+                "{n} workers, batch {batch}, overlap {overlap}, margin {margin:?}, \
+                 connections {connections}, diagonal {diagonal}, bend {bend_cost}"
+            );
+            assert!(got.parallel_nets > 0, "{what}");
+            assert_eq!(got.tracks, want.tracks, "{what}");
+            assert_eq!(got.vias, want.vias, "{what}");
+            assert_eq!(got.failed, want.failed, "{what}");
+            assert_eq!(got.iterations, want.iterations, "{what}");
+        }
+    }
+}
+
+#[test]
+fn spanning_tree_links_nearest_terminals() {
+    let grid = RoutingGrid::from_board(&board(1), mm(0.5)).unwrap();
+    let at = |x, y| vec![grid.idx(x, y, 0)];
+    // A row 0-10-30 and a terminal above the middle one.
+    let t = [at(0, 0), at(30, 0), at(10, 0), at(10, 5)];
+    assert_eq!(spanning_tree(&grid, &t), vec![(0, 2), (2, 3), (2, 1)]);
+    assert_eq!(spanning_tree(&grid, &t[..1]), vec![]);
+}
+
+/// Connection routing: a multi-pin net still comes out connected and DRC-clean.
+#[test]
+fn connection_routing_connects_every_pin() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+    b.pads = vec![
+        pad(2.0, 2.0, 1, 0),
+        pad(18.0, 2.0, 1, 0),
+        pad(10.0, 18.0, 1, 1),
+        pad(2.0, 18.0, 1, 0),
+        pad(2.0, 10.0, 2, 0),
+        pad(18.0, 10.0, 2, 0),
+    ];
+    let options = RouteOptions {
+        connections: true,
+        ..Default::default()
+    };
+    let res = pollster::block_on(Router::new(CpuSolver::default(), options).route(&b)).unwrap();
+    assert_eq!(res.failed, vec![]);
+    assert_drc_clean(&b, &res);
+}
+
+#[test]
+fn routes_two_nets_on_two_layers() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+    b.pads = vec![
+        pad(2.0, 10.0, 1, 0),
+        pad(18.0, 10.0, 1, 0),
+        pad(10.0, 2.0, 2, 0),
+        pad(10.0, 18.0, 2, 1),
+    ];
+
+    let mut router = Router::new(CpuSolver::default(), RouteOptions::default());
+    let res = pollster::block_on(router.route(&b)).unwrap();
+    assert_eq!(res.failed, vec![]);
+    assert_eq!(res.routed.len(), 2);
+    assert!(!res.tracks.is_empty());
+    assert!(!res.vias.is_empty(), "net B must change layers");
+    assert_drc_clean(&b, &res);
+}
+
+fn assert_drc_clean(board: &Board, res: &RouteResult) {
+    let mut b = board.clone();
+    res.apply(&mut b);
+    let r = drc::check(&b);
+    assert!(r.is_clean(), "{r:#?}");
+}
+
+fn route(b: &Board, options: RouteOptions) -> RouteResult {
+    pollster::block_on(Router::new(CpuSolver::default(), options).route(b)).unwrap()
+}
+
+fn track(a: (f64, f64), b: (f64, f64), layer: u8, net: u32) -> Track {
+    Track {
+        start: Point::new(mm(a.0), mm(a.1)),
+        end: Point::new(mm(b.0), mm(b.1)),
+        width: mm(0.2),
+        layer: LayerId(layer),
+        net: NetId(net),
+    }
+}
+
+fn keepout(x: (f64, f64), y: (f64, f64), layers: Vec<LayerId>) -> sigil_core::Keepout {
+    let p = |x, y| Point::new(mm(x), mm(y));
+    sigil_core::Keepout {
+        outline: vec![p(x.0, y.0), p(x.1, y.0), p(x.1, y.1), p(x.0, y.1)],
+        holes: vec![],
+        grow: 0,
+        layers,
+        tracks: true,
+        vias: true,
+    }
+}
+
+/// A keep-out across the straight line of a default and a wide net: both go around, or
+/// under it where it is on one layer; the DRC sees it when they do not.
+#[test]
+fn routes_stay_out_of_keepouts() {
+    let mut b = board(2);
+    let mut wide = Net::new(NetId(1), "PWR");
+    wide.track_width = Some(mm(0.6));
+    b.nets = vec![wide, Net::new(NetId(2), "SIG")];
+    b.pads = vec![
+        pad(2.0, 9.0, 1, 0),
+        pad(18.0, 9.0, 1, 0),
+        pad(2.0, 11.0, 2, 0),
+        pad(18.0, 11.0, 2, 0),
+    ];
+    let free = route(&b, RouteOptions::default());
+    for layers in [vec![], vec![LayerId(0)]] {
+        let one_layer = !layers.is_empty();
+        let mut k = b.clone();
+        // All but a gap at the bottom; on one layer, the full height of the board.
+        let top = if one_layer { 20.0 } else { 16.0 };
+        k.keepouts = vec![keepout((9.0, 11.0), (0.0, top), layers)];
+        let res = route(&k, RouteOptions::default());
+        assert_eq!(res.failed, vec![]);
+        assert_drc_clean(&k, &res);
+        assert_eq!(!res.vias.is_empty(), one_layer);
+
+        free.apply(&mut k);
+        let r = drc::check(&k);
+        assert!(r.issues.iter().any(|i| i.kind == drc::IssueKind::Keepout));
+        assert!(!r.is_clean());
+    }
+}
+
+/// Areas closed only to vias or only to tracks let the other through.
+#[test]
+fn via_and_track_keepouts_are_separate() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "A")];
+    b.pads = vec![pad(5.0, 10.0, 1, 0), pad(15.0, 10.0, 1, 1)];
+    let mut k = keepout((0.0, 12.0), (0.0, 20.0), vec![LayerId(1)]);
+    k.tracks = false;
+    b.keepouts = vec![k];
+    let res = route(&b, RouteOptions::default());
+    assert_drc_clean(&b, &res);
+    assert!(
+        res.vias.iter().all(|v| v.at.x >= mm(12.5)),
+        "{:?}",
+        res.vias
+    );
+
+    (b.keepouts[0].tracks, b.keepouts[0].vias) = (true, false);
+    b.keepouts[0].layers = vec![LayerId(0)];
+    b.keepouts[0].outline = keepout((8.0, 20.0), (0.0, 20.0), vec![]).outline;
+    let res = route(&b, RouteOptions::default());
+    assert_drc_clean(&b, &res);
+}
+
+/// Copper from before routing: other nets go around it (by layer change here), its own
+/// net is completed from it and nothing is routed twice.
+#[test]
+fn existing_copper_is_kept_and_used() {
+    let mut b = board(2);
+    b.nets = (1..=3)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    b.pads = vec![
+        // Fully routed already: a wall across the board.
+        pad(10.0, 1.0, 1, 0),
+        pad(10.0, 19.0, 1, 0),
+        // Has to cross it.
+        pad(3.0, 5.0, 2, 0),
+        pad(17.0, 5.0, 2, 0),
+        // Two of three pads joined, off the grid.
+        pad(3.0, 12.0, 3, 0),
+        pad(8.0, 12.0, 3, 0),
+        pad(5.5, 17.0, 3, 0),
+    ];
+    b.tracks = vec![
+        track((10.0, 1.0), (10.0, 19.0), 0, 1),
+        track((3.0, 12.0), (5.0, 14.03), 0, 3),
+        track((5.0, 14.03), (8.0, 12.0), 0, 3),
+    ];
+    for diagonal in [false, true] {
+        let res = route(
+            &b,
+            RouteOptions {
+                diagonal,
+                ..Default::default()
+            },
+        );
+        assert_eq!(res.routed, vec![NetId(3), NetId(2)]);
+        assert_drc_clean(&b, &res);
+        // From the existing corner, not from a pad: shorter than pad to pad (≥ 5.6 mm).
+        let len: Vec<Track> = (res.tracks.iter())
+            .filter(|t| t.net == NetId(3))
+            .cloned()
+            .collect();
+        assert!(sigil_core::board::tracks_length(&len) < mm(4.0));
+    }
+    // Its own result is complete: routing again adds nothing.
+    route(&b, RouteOptions::default()).apply(&mut b);
+    let again = route(&b, RouteOptions::default());
+    assert!(again.tracks.is_empty() && again.vias.is_empty() && again.failed.is_empty());
+}
+
+/// Rip out random pieces of a routed board and route again: still clean. Also with the
+/// batching solver.
+#[test]
+fn partly_routed_boards_come_out_clean() {
+    let mut seed = 0x00c0_99e2_u32;
+    let mut rnd = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    for _ in 0..6 {
+        let mut b = board(2);
+        b.nets = (1..=8)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        b.nets[0].track_width = Some(mm(0.4));
+        for n in 1..=8 {
+            for _ in 0..3 {
+                let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+                let far = |p: &Pad| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6);
+                if b.pads.iter().all(far) {
+                    b.pads.push(pad(x, y, n, rnd(2) as u8));
+                }
+            }
+        }
+        route(&b, RouteOptions::default()).apply(&mut b);
+        assert!(drc::check(&b).is_clean());
+        // Whole nets, so that no loose ends stay behind.
+        let gone = [NetId(1 + rnd(8)), NetId(1 + rnd(8)), NetId(1)];
+        b.tracks.retain(|t| !gone.contains(&t.net));
+        b.vias.retain(|v| !gone.contains(&v.net));
+        let res = route(&b, RouteOptions::default());
+        assert_eq!(res.failed, vec![]);
+        assert_drc_clean(&b, &res);
+        let sweep = crate::SweepSolver {
+            batched: true,
+            ..Default::default()
+        };
+        let swept =
+            pollster::block_on(Router::new(sweep, RouteOptions::default()).route(&b)).unwrap();
+        assert_eq!((swept.tracks, swept.vias), (res.tracks, res.vias));
+    }
+}
+
+/// The grid's pad rings are sized for default-width tracks and say nothing about vias.
+/// A wide net squeezed past round pads of another net, and a net that has to drop a
+/// via between pads, must still come out clean under the real-geometry DRC.
+#[test]
+fn wide_tracks_and_vias_keep_clear_of_pads() {
+    let mut b = board(2);
+    let mut wide = Net::new(NetId(1), "PWR");
+    wide.track_width = Some(mm(0.6));
+    b.nets = vec![wide, Net::new(NetId(2), "SIG"), Net::new(NetId(3), "X")];
+    let round = |x: f64, y: f64, net: u32, layers: Vec<LayerId>| Pad {
+        name: None,
+        at: Point::new(mm(x), mm(y)),
+        shape: PadShape::Circle { d: mm(1.6) },
+        layers,
+        net: Some(NetId(net)),
+    };
+    let both = || vec![LayerId(0), LayerId(1)];
+    b.pads = vec![
+        pad(2.0, 10.0, 1, 0),
+        pad(18.0, 10.0, 1, 0),
+        // A row of through-hole pads of net X across the wide net's straight line,
+        // with gaps a 0.6 mm track fits through only with exact keep-outs.
+        round(10.0, 6.0, 3, both()),
+        round(10.0, 8.54, 3, both()),
+        round(10.0, 11.08, 3, both()),
+        round(10.0, 13.62, 3, both()),
+        // SIG: from a top-layer pad to a bottom-layer pad on the other side of the row.
+        pad(8.0, 2.0, 2, 0),
+        pad(12.0, 2.0, 2, 1),
+    ];
+    // Also with 45° steps: diagonals must not cut past the pads' keep-outs.
+    for (diagonal, diagonal_cost) in [(false, 0.0), (true, 0.0), (true, 1.0)] {
+        let options = RouteOptions {
+            diagonal,
+            diagonal_cost,
+            ..Default::default()
+        };
+        let res = pollster::block_on(Router::new(CpuSolver::default(), options).route(&b)).unwrap();
+        assert_eq!(
+            res.failed,
+            vec![],
+            "diagonal {diagonal}, iterations: {}",
+            res.iterations
+        );
+        assert_drc_clean(&b, &res);
+    }
+}
+
+/// 45° routing on a crowded random board: every net routed, real-geometry DRC clean,
+/// and some copper actually diagonal.
+#[test]
+fn diagonal_routing_is_drc_clean() {
+    let mut b = board(2);
+    let mut seed = 0x0d1a_60a1_u32;
+    let mut rnd = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    b.nets = (1..=10)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    for n in 1..=10 {
+        for _ in 0..2 + rnd(2) {
+            let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+            if b.pads
+                .iter()
+                .all(|p| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6))
+            {
+                b.pads.push(pad(x, y, n, rnd(2) as u8));
+            }
+        }
+    }
+    let options = RouteOptions {
+        diagonal: true,
+        ..Default::default()
+    };
+    let res = pollster::block_on(Router::new(CpuSolver::default(), options).route(&b)).unwrap();
+    assert_eq!(res.failed, vec![], "iterations: {}", res.iterations);
+    assert!(
+        res.tracks
+            .iter()
+            .any(|t| t.start.x != t.end.x && t.start.y != t.end.y),
+        "no diagonal track"
+    );
+    assert_drc_clean(&b, &res);
+}
+
+/// Bend cost (ADR-0004), with and without 45° steps: routes everything DRC-clean;
+/// the sweep solver refuses it. (Fewer bends: `cpu::tests`; on a board this small
+/// the plain search's straight-first backtrace is already near the minimum.)
+#[test]
+fn bend_cost_routing_is_drc_clean() {
+    let mut b = board(2);
+    let mut seed = 0x0bed_c057_u32;
+    let mut rnd = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed % n
+    };
+    b.nets = (1..=10)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    for n in 1..=10 {
+        for _ in 0..2 + rnd(2) {
+            let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+            if b.pads
+                .iter()
+                .all(|p| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6))
+            {
+                b.pads.push(pad(x, y, n, rnd(2) as u8));
+            }
+        }
+    }
+    for diagonal in [false, true] {
+        let options = RouteOptions {
+            diagonal,
+            bend_cost: 2.0,
+            ..Default::default()
+        };
+        let res = pollster::block_on(Router::new(CpuSolver::default(), options).route(&b)).unwrap();
+        assert_eq!(res.failed, vec![], "diagonal {diagonal}");
+        assert_drc_clean(&b, &res);
+    }
+    let options = RouteOptions {
+        bend_cost: 1.0,
+        ..Default::default()
+    };
+    let sweep = crate::SweepSolver::default();
+    assert!(pollster::block_on(Router::new(sweep, options).route(&b)).is_err());
+}
+
+/// Single layer, two nets whose straight lines cross, but there is room to detour:
+/// negotiation must push one around the other instead of failing.
+#[test]
+fn negotiation_resolves_a_crossing_with_a_detour() {
+    let mut b = board(1);
+    b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+    // A: left→right through the middle. B: from just above the middle to the bottom-right,
+    // so B's shortest path would cut through A.
+    b.pads = vec![
+        pad(2.0, 10.0, 1, 0),
+        pad(18.0, 10.0, 1, 0),
+        pad(6.0, 6.0, 2, 0),
+        pad(6.0, 14.0, 2, 0),
+    ];
+    // B can go around A's left pad; both nets must end up routed and conflict-free:
+    // sequentially, in batches (ADR-0002), and on the sweep solver.
+    let run = |batch, sweep: bool, window_margin, connection_window| {
+        let options = RouteOptions {
+            batch,
+            window_margin,
+            connection_window,
+            // `connection_window` doubles as "route by connections" here: both are
+            // per-connection windows, and the detour must work in either mode.
+            connections: connection_window,
+            ..Default::default()
+        };
+        if sweep {
+            pollster::block_on(Router::new(crate::SweepSolver::default(), options).route(&b))
+        } else {
+            pollster::block_on(Router::new(CpuSolver::default(), options).route(&b))
+        }
+        .unwrap()
+    };
+    let reference = run(1, false, None, false);
+    // The detour leaves a 10-cell window: it must grow while B stays in conflict.
+    for (batch, sweep, window, conn) in [
+        (1, false, None, false),
+        (2, false, None, false),
+        (2, true, None, false),
+        (1, false, Some(10), false),
+        (2, true, Some(10), false),
+        (1, false, Some(10), true),
+        (2, true, Some(10), true),
+    ] {
+        let res = run(batch, sweep, window, conn);
+        assert_eq!(
+            res.failed,
+            vec![],
+            "batch {batch}, sweep {sweep}, window {window:?} ({conn}), iterations: {}",
+            res.iterations
+        );
+        assert_eq!(res.routed.len(), 2);
+        assert_drc_clean(&b, &res);
+        // Exact full-field sweeps reproduce the reference routing.
+        if sweep && window.is_none() {
+            assert_eq!(res.tracks, reference.tracks);
+        }
+    }
+}

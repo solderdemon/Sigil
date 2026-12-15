@@ -426,3 +426,10 @@ Order matters: each step unblocks the next.
   copper kept: 30 % of the nets kept → all routed; 90 % → 10/12 (11/12 at pitch 0.1); never a
   violation. Learned: gaps between off-grid tracks at minimum spacing often have no free
   grid cell. Next: check the SES in KiCad, planes, more and different boards.
+- 2026-12-15 — `engine.rs` (2 582 lines) split into `engine/` by stage: options, nets,
+  congestion, negotiate, search, lockstep, workers, cleanup, geometry, tests;
+  `Router::route` now only runs the stages. Code moved, not changed; the public API is the
+  same. Output byte-identical on z80 (default, 1 thread, `--batch 1`, `--connections`,
+  `--diagonal --bend-cost 1`), m68k and the demo board (sweep, GPU). Left to do: "lift the
+  net's own copper → search → put it back" still exists in four places (`negotiate`,
+  `lockstep`, `workers`, `cleanup`) and should become one.

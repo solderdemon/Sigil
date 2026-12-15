@@ -24,6 +24,11 @@
  RouteResult { tracks, vias, routed, failed }  →  Board  →  file
 ```
 
+`Router::route` runs the stages in order; each is a module of `sigil-router/src/engine/`:
+`nets` (terminals, net order) → `negotiate` (PathFinder loop on `congestion`; nets searched
+by `search`, `lockstep` or `workers`) → `cleanup` → `geometry` (cells → copper), then the
+post-passes `vias` and `smooth`.
+
 ## Why a grid + wavefront
 
 Maze routing (Lee / Dijkstra on a grid) is the oldest autorouting technique and still the
