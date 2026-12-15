@@ -1,5 +1,6 @@
 use crate::{
     geom::{Point, Rect},
+    keepout::Keepout,
     rules::DesignRules,
     units::Nm,
 };
@@ -162,6 +163,14 @@ pub struct Board {
     pub layers: Vec<Layer>,
     pub nets: Vec<Net>,
     pub pads: Vec<Pad>,
+    /// Areas closed to tracks and / or vias.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub keepouts: Vec<Keepout>,
+    /// Routed copper. What is here before routing is fixed: the router keeps it, routes
+    /// around it and uses it to connect its own net.
     #[cfg_attr(feature = "serde", serde(default))]
     pub tracks: Vec<Track>,
     #[cfg_attr(feature = "serde", serde(default))]

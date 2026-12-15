@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 
-use sigil_core::{Board, LayerId, Point, Track, Via, drc::ClearanceIndex};
+use sigil_core::{Board, LayerId, Point, Track, Via, drc::ClearanceIndex, point_segment_distance};
 
 /// Merge too-close vias of the same net in `vias` (with `tracks`, the result's copper not
 /// yet on `board`). Returns the number of vias removed. Pairs that cannot be merged
@@ -91,6 +91,14 @@ fn try_merge(
     for t in tracks.iter() {
         if t.net == net && (t.start == d.at || t.end == d.at) && !is_jog(t) {
             add(t.layer, t.width);
+        }
+    }
+    // Copper from before routing that the dropped via joins.
+    for s in crate::grid::existing_copper(board).filter(|s| s.net == net) {
+        if point_segment_distance(d.at, s.a, s.b) <= s.width as f64 / 2.0 {
+            for &l in &s.layers {
+                add(LayerId(l as u8), board.track_width_of(net));
+            }
         }
     }
     for p in &board.pads {

@@ -29,7 +29,8 @@ Order matters: each step unblocks the next.
    - [x] S-expression lexer/parser (generic, reused later for `.kicad_pcb`)
    - [x] DSN → Board: boundary polygon, layers, padstacks (rect/circle/polygon/path, per layer),
          components with placement + rotation + side, nets, net classes, rules, pre-routed wiring
-   - [ ] DSN keep-outs (`keepout`, `via_keepout`, `wire_keepout`), typed clearances (`smd_smd`)
+   - [x] DSN keep-outs (`keepout`, `via_keepout`, `wire_keepout`; [ADR-0008](docs/adr/0008-keepouts-and-existing-copper.md))
+   - [ ] Typed clearances (`smd_smd`); copper planes (`plane`), still silently ignored
    - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
          stay bounding boxes — needed for a DRC that agrees with KiCad
    - [ ] Pads on the back side: implemented (mirror + layer flip) but no test board has any
@@ -143,7 +144,8 @@ Order matters: each step unblocks the next.
 
 - [ ] `.kicad_pcb` import (reuse the S-expr parser): footprints, pads, zones, keep-outs, net classes
 - [ ] Write routed `segment` / `via` back into `.kicad_pcb` (no DSN/SES round-trip needed)
-- [ ] Respect pre-routed (locked) copper; incremental routing of selected nets
+- [x] Respect pre-routed copper and complete partly routed nets (ADR-0008)
+- [ ] Routing of selected nets; rip-up of existing copper that is not locked
 - [ ] Blind/buried vias, micro-vias
 
 ## Phase 3 — Quality
@@ -415,3 +417,12 @@ Order matters: each step unblocks the next.
   checks; Sigil now 0/0/0 errors/0 warnings on 30 runs. Cost: m68k `-a 10` 177 vias (was 162).
   Next quality levers: power-net handling (width, short decoupling paths), DFM (teardrops,
   pad entry), evolutionary search over net order + cost weights in place of `--attempts`.
+- 2026-12-15 — Keep-outs and existing copper (ADR-0008). Both were ignored silently: a
+  keep-out on z80 got 114 wires in it with a clean DRC, a foreign track on the demo board 16
+  shorts. Now hard obstacles in grid, via/wide bans, post-passes and DRC; partly routed nets
+  are completed from their copper. Reference boards: identical output. Checked: 12 random
+  keep-outs on z80 and m68k (all nets, DRC clean, GPU = CPU on z80); z80 with ~30 % of the nets
+  of Sigil's own result ripped out (3 seeds: all nets, clean). With Freerouting's off-grid
+  copper kept: 30 % of the nets kept → all routed; 90 % → 10/12 (11/12 at pitch 0.1); never a
+  violation. Learned: gaps between off-grid tracks at minimum spacing often have no free
+  grid cell. Next: check the SES in KiCad, planes, more and different boards.

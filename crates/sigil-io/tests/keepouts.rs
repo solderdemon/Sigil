@@ -1,0 +1,88 @@
+//! Keep-outs and pre-routed copper in a small hand-written DSN.
+
+use sigil_core::{LayerId, Point, mm};
+use sigil_io::specctra;
+
+fn dsn(structure: &str, wiring: &str) -> String {
+    format!(
+        r#"(pcb test.dsn
+  (parser (string_quote ") (space_in_quoted_tokens on))
+  (resolution um 10) (unit um)
+  (structure
+    (layer F.Cu (type signal)) (layer B.Cu (type signal))
+    (boundary (path pcb 0 0 0 20000 0 20000 -20000 0 -20000 0 0))
+    {structure}
+    (via "Via[0-1]_600:300_um")
+    (rule (width 200) (clearance 200)))
+  (placement (component IMG (place U1 5000 -5000 back 90 (PN x))))
+  (library
+    (image IMG
+      (pin P 1 0 0)
+      (keepout "" (circle F.Cu 1000 2000 500)))
+    (padstack P (shape (circle F.Cu 800)) (attach off))
+    (padstack "Via[0-1]_600:300_um" (shape (circle F.Cu 600)) (shape (circle B.Cu 600)))
+    (padstack "Via[0-1]_900:400_um" (shape (circle F.Cu 900)) (shape (circle B.Cu 900))))
+  (network (net A (pins U1-1)))
+  (wiring {wiring}))"#
+    )
+}
+
+#[test]
+fn keepouts_load() {
+    let b = specctra::dsn_from_str(&dsn(
+        r#"(keepout "a" (polygon F.Cu 0 1000 -1000 3000 -1000 3000 -3000 1000 -3000)
+             (window (polygon F.Cu 0 1500 -1500 2500 -1500 2500 -2500 1500 -2500)))
+           (via_keepout "" (rect signal 10000 -10000 12000 -12000))
+           (wire_keepout "" (path B.Cu 400 0 -15000 5000 -15000 5000 -18000))
+           (place_keepout "" (rect signal 0 0 1 -1))"#,
+        "",
+    ))
+    .unwrap();
+    // Four shapes in the structure (a path is one per segment) and one in the footprint.
+    assert_eq!(b.keepouts.len(), 5);
+    let [area, via, wire, _, hole] = &b.keepouts[..] else {
+        unreachable!()
+    };
+    let at = |k: &sigil_core::Keepout, x: f64, y: f64| {
+        let p = Point::new(mm(x), mm(y));
+        k.distance(p, p)
+    };
+    assert!((area.tracks, area.vias) == (true, true) && area.layers == [LayerId(0)]);
+    assert!(at(area, 1.2, 1.2) <= 0.0);
+    assert_eq!(at(area, 2.0, 2.0), mm(0.5) as f64, "inside the window");
+    assert!((via.tracks, via.vias) == (false, true) && via.on_layer(LayerId(1)));
+    assert!((wire.tracks, wire.vias) == (true, false) && wire.layers == [LayerId(1)]);
+    assert_eq!(at(wire, 2.0, 15.7), mm(0.5) as f64);
+    // Footprint on the back, turned by 90°: (2, 0.5) → mirrored (-2, 0.5) → (-0.5, -2)
+    // in DSN axes (y up), on the other layer.
+    assert_eq!(hole.layers, [LayerId(1)]);
+    assert_eq!(hole.outline, [Point::new(mm(4.5), mm(7.0))]);
+    assert_eq!(hole.grow, mm(0.5));
+}
+
+#[test]
+fn unknown_keepout_shape_is_an_error() {
+    let r = specctra::dsn_from_str(&dsn(r#"(keepout "" (qarc F.Cu 0 0 0 1 1 1 0))"#, ""));
+    assert!(r.is_err());
+}
+
+/// Via sizes come from the padstack and survive the session; copper without a net is an
+/// obstacle.
+#[test]
+fn prerouted_copper_loads() {
+    let b = specctra::dsn_from_str(&dsn(
+        "",
+        r#"(wire (path F.Cu 250 5000 -5000 9000 -5000) (net A) (type protect))
+           (via "Via[0-1]_900:400_um" 9000 -5000 (net A) (type protect))
+           (wire (path F.Cu 300 1000 -18000 9000 -18000) (type protect))"#,
+    ))
+    .unwrap();
+    assert_eq!((b.tracks.len(), b.vias.len()), (1, 1));
+    assert_eq!((b.vias[0].diameter, b.vias[0].drill), (mm(0.9), mm(0.4)));
+    let bare = b.keepouts.last().unwrap();
+    assert_eq!((bare.outline.len(), bare.grow), (2, mm(0.15)));
+
+    let mut again = b.clone();
+    specctra::apply_ses(&mut again, &specctra::to_ses(&b)).unwrap();
+    assert_eq!((&again.tracks, &again.vias), (&b.tracks, &b.vias));
+}

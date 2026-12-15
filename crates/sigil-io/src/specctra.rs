@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 
 use sigil_core::{
-    Board, DesignRules, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape, Point, Rect,
-    Track, Via,
+    Board, DesignRules, Keepout, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape, Point,
+    Rect, Track, Via,
 };
 
 use crate::{
@@ -132,6 +132,25 @@ struct Ctx {
     frame: Frame,
     layers: HashMap<String, u8>,
     n_layers: u8,
+    /// `(diameter, drill)` of the round padstacks, by name.
+    vias: HashMap<String, (Nm, Option<Nm>)>,
+}
+
+/// Sizes of the round padstacks in a `(library …)` / `(library_out …)`.
+fn via_sizes(library: Option<&Sexpr>, f: Frame) -> HashMap<String, (Nm, Option<Nm>)> {
+    library
+        .into_iter()
+        .flat_map(|l| l.children("padstack"))
+        .filter_map(|ps| {
+            let name = ps.atom(0)?;
+            let d = ps
+                .children("shape")
+                .filter_map(|s| s.child("circle"))
+                .filter_map(|c| c.atom(1)?.parse::<f64>().ok())
+                .reduce(f64::max)?;
+            Some((name.to_string(), (f.len(d), via_drill_from_name(name))))
+        })
+        .collect()
 }
 
 impl Ctx {
@@ -193,6 +212,7 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
             .map(|l| (l.name.clone(), l.id.0))
             .collect(),
         n_layers: board.layers.len() as u8,
+        vias: via_sizes(root.child("library"), frame),
     };
 
     // Board edge.
@@ -237,6 +257,7 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         padstacks.insert(ps.atom(0).unwrap_or_default(), stack);
     }
     let mut images: HashMap<&str, Vec<ImagePin>> = HashMap::new();
+    let mut image_keepouts: HashMap<&str, Vec<LocalKeepout>> = HashMap::new();
     for img in library.children("image") {
         let mut pins = Vec::new();
         for pin in img.children("pin") {
@@ -261,6 +282,11 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
             });
         }
         images.insert(img.atom(0).unwrap_or_default(), pins);
+        image_keepouts.insert(img.atom(0).unwrap_or_default(), read_keepouts(img)?);
+    }
+
+    for k in read_keepouts(structure)? {
+        board.keepouts.push(k.place(&ctx, (0.0, 0.0), false, 0.0));
     }
 
     // Rules.
@@ -302,6 +328,10 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
                     pad_by_name.insert(format!("{refdes}-{}", pin.id), board.pads.len());
                     board.pads.push(pad);
                 }
+                // Footprint keep-outs, e.g. non-plated holes.
+                for k in &image_keepouts[image] {
+                    board.keepouts.push(k.place(&ctx, (px, py), back, angle));
+                }
             }
         }
     }
@@ -339,18 +369,142 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
 
     // Pre-routed copper.
     if let Some(wiring) = root.child("wiring") {
+        // Copper of no (known) net cannot be a track in the model, but it is in the way.
+        let nobody = NetId(0);
         for item in wiring.args() {
-            let Some(net) = item
+            let net = item
                 .child("net")
                 .and_then(|n| n.atom(0))
                 .and_then(|n| net_by_name.get(n))
-            else {
-                continue;
-            };
+                .unwrap_or(&nobody);
             read_route_item(item, *net, &ctx, ctx.frame, &mut board)?;
         }
+        let Board {
+            tracks,
+            vias,
+            keepouts,
+            ..
+        } = &mut board;
+        let obstacle = |outline, width, layers| Keepout {
+            outline,
+            holes: Vec::new(),
+            grow: width / 2,
+            layers,
+            tracks: true,
+            vias: true,
+        };
+        tracks.retain(|t| {
+            if t.net == nobody {
+                keepouts.push(obstacle(vec![t.start, t.end], t.width, vec![t.layer]));
+            }
+            t.net != nobody
+        });
+        vias.retain(|v| {
+            if v.net == nobody {
+                keepouts.push(obstacle(vec![v.at], v.diameter, Vec::new()));
+            }
+            v.net != nobody
+        });
     }
     Ok(board)
+}
+
+/// A keep-out in the coordinates of its image (or of the board, in `(structure …)`).
+struct LocalKeepout {
+    /// Layer name as written: a copper layer, or `signal` / `pcb` for all of them.
+    layer: String,
+    outline: Vec<(f64, f64)>,
+    holes: Vec<Vec<(f64, f64)>>,
+    grow: f64,
+    tracks: bool,
+    vias: bool,
+}
+
+impl LocalKeepout {
+    /// On the board, for a component placed at `at` (see [`make_pad`]).
+    fn place(&self, ctx: &Ctx, at: (f64, f64), back: bool, angle: f64) -> Keepout {
+        let ring = |pts: &[(f64, f64)]| -> Vec<Point> {
+            pts.iter()
+                .map(|&(x, y)| {
+                    let q = rot((if back { -x } else { x }, y), angle);
+                    ctx.frame.pt(at.0 + q.0, at.1 + q.1)
+                })
+                .collect()
+        };
+        Keepout {
+            outline: ring(&self.outline),
+            holes: self.holes.iter().map(|h| ring(h)).collect(),
+            grow: ctx.frame.len(self.grow),
+            layers: match ctx.layer(&self.layer) {
+                Some(l) if back => vec![LayerId(ctx.n_layers - 1 - l.0)],
+                Some(l) => vec![l],
+                None => Vec::new(),
+            },
+            tracks: self.tracks,
+            vias: self.vias,
+        }
+    }
+}
+
+/// `(keepout NAME SHAPE (window SHAPE)…)`, `(via_keepout …)` and `(wire_keepout …)` in an
+/// image or the structure. `place_keepout` is about components, not routing.
+fn read_keepouts(parent: &Sexpr) -> Result<Vec<LocalKeepout>, IoError> {
+    let mut out = Vec::new();
+    for k in parent.args() {
+        let (tracks, vias) = match k.head() {
+            Some("keepout") => (true, true),
+            Some("wire_keepout") => (true, false),
+            Some("via_keepout") => (false, true),
+            _ => continue,
+        };
+        let mut holes = Vec::new();
+        for shape in k.children("window").filter_map(|w| w.args().first()) {
+            if let Some((_, Geom::Points { pts, .. })) = parse_geom(shape)? {
+                holes.push(pts);
+            }
+        }
+        let shapes = k.args().iter().filter(|s| {
+            matches!(
+                s.head(),
+                Some("circle" | "rect" | "polygon" | "path" | "qarc")
+            )
+        });
+        let mut found = false;
+        for shape in shapes {
+            found = true;
+            // Dropping a keep-out silently would give a board that looks fine and is not.
+            let (layer, geom) = parse_geom(shape)?.ok_or_else(|| {
+                bad(format!(
+                    "unsupported keep-out shape ({} …)",
+                    shape.head().unwrap_or_default()
+                ))
+            })?;
+            let mut add = |outline, grow| {
+                out.push(LocalKeepout {
+                    layer: layer.clone(),
+                    outline,
+                    holes: holes.clone(),
+                    grow,
+                    tracks,
+                    vias,
+                })
+            };
+            match geom {
+                Geom::Circle { d, cx, cy } => add(vec![(cx, cy)], d / 2.0),
+                // A path is a line drawn with a round aperture, not an area.
+                Geom::Points { pts, grow } if shape.head() == Some("path") && pts.len() > 2 => {
+                    for s in pts.windows(2) {
+                        add(s.to_vec(), grow);
+                    }
+                }
+                Geom::Points { pts, grow } => add(pts, grow),
+            }
+        }
+        if !found {
+            return Err(bad("keep-out without a shape"));
+        }
+    }
+    Ok(out)
 }
 
 fn apply_rule(r: &Sexpr, f: Frame, width: &mut Nm, clearance: &mut Nm) -> Result<(), IoError> {
@@ -563,10 +717,17 @@ fn read_route_item(
         }
         Some("via") => {
             let (x, y) = (num(item.atom(1))?, num(item.atom(2))?);
+            let (diameter, drill) = match item.atom(0).and_then(|name| ctx.vias.get(name)) {
+                Some(&(d, drill)) if d == board.rules.via_diameter => {
+                    (d, drill.unwrap_or(board.rules.via_drill))
+                }
+                Some(&(d, drill)) => (d, drill.unwrap_or(d / 2)),
+                None => (board.rules.via_diameter, board.rules.via_drill),
+            };
             board.vias.push(Via {
                 at: f.pt(x, y),
-                diameter: board.rules.via_diameter,
-                drill: board.rules.via_drill,
+                diameter,
+                drill,
                 from: LayerId(0),
                 to: LayerId(ctx.n_layers - 1),
                 net,
@@ -578,7 +739,9 @@ fn read_route_item(
 }
 
 /// Load the routes of a session file (e.g. Freerouting's result) onto `board`.
-/// Nets are matched by name. Returns the number of nets found.
+/// Nets are matched by name. A session holds the complete routing, so it replaces the
+/// tracks and vias already on `board` (as KiCad's import does). Returns the number of nets
+/// found.
 pub fn apply_ses(board: &mut Board, src: &str) -> Result<usize, IoError> {
     let root = sexpr::parse(src)?;
     if root.head() != Some("session") {
@@ -603,8 +766,11 @@ pub fn apply_ses(board: &mut Board, src: &str) -> Result<usize, IoError> {
             .map(|l| (l.name.clone(), l.id.0))
             .collect(),
         n_layers: board.layers.len() as u8,
+        vias: via_sizes(routes.child("library_out"), frame),
     };
     let names: HashMap<String, NetId> = board.nets.iter().map(|n| (n.name.clone(), n.id)).collect();
+    board.tracks.clear();
+    board.vias.clear();
     let mut found = 0;
     if let Some(network) = routes.child("network_out") {
         for n in network.children("net") {
@@ -636,12 +802,21 @@ pub fn to_ses(board: &Board) -> String {
             .unwrap_or_else(|| format!("L{}", l.0))
     };
     let r = &board.rules;
-    let via_name = format!(
-        "Via[0-{}]_{}:{}_um",
-        board.layers.len().saturating_sub(1),
-        r.via_diameter / 1000,
-        r.via_drill / 1000
-    );
+    let via_name = |(diameter, drill): (Nm, Nm)| {
+        format!(
+            "Via[0-{}]_{}:{}_um",
+            board.layers.len().saturating_sub(1),
+            diameter as f64 / 1000.0,
+            drill as f64 / 1000.0
+        )
+    };
+    // The router's via, then the other sizes of vias that were there before routing.
+    let mut via_sizes = vec![(r.via_diameter, r.via_drill)];
+    for v in &board.vias {
+        if !via_sizes.contains(&(v.diameter, v.drill)) {
+            via_sizes.push((v.diameter, v.drill));
+        }
+    }
     let name = board.name.trim_end_matches(".dsn");
 
     let mut s = String::new();
@@ -656,16 +831,15 @@ pub fn to_ses(board: &Board) -> String {
         "    (parser\n      (host_cad \"Sigil\")\n      (host_version \"{}\")\n    )",
         env!("CARGO_PKG_VERSION")
     );
-    let _ = writeln!(s, "    (library_out\n      (padstack {}", q(&via_name));
-    for l in &board.layers {
-        let _ = writeln!(
-            s,
-            "        (shape (circle {} {} 0 0))",
-            l.name,
-            c(r.via_diameter)
-        );
+    let _ = writeln!(s, "    (library_out");
+    for size in via_sizes {
+        let _ = writeln!(s, "      (padstack {}", q(&via_name(size)));
+        for l in &board.layers {
+            let _ = writeln!(s, "        (shape (circle {} {} 0 0))", l.name, c(size.0));
+        }
+        let _ = writeln!(s, "        (attach off)\n      )");
     }
-    let _ = writeln!(s, "        (attach off)\n      )\n    )\n    (network_out");
+    let _ = writeln!(s, "    )\n    (network_out");
     for net in &board.nets {
         let tracks: Vec<&Track> = board.tracks.iter().filter(|t| t.net == net.id).collect();
         let vias: Vec<&Via> = board.vias.iter().filter(|v| v.net == net.id).collect();
@@ -689,7 +863,7 @@ pub fn to_ses(board: &Board) -> String {
             let _ = writeln!(
                 s,
                 "        (via {} {} {})",
-                q(&via_name),
+                q(&via_name((v.diameter, v.drill))),
                 c(v.at.x),
                 -c(v.at.y)
             );

@@ -110,9 +110,21 @@ pub fn smooth(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> SmoothSta
             *deg.entry(t.start).or_default() += 1;
             *deg.entry(t.end).or_default() += 1;
         }
-        // Points on an own pad stay: a path through a pad connects it there.
+        // Points on an own pad stay: a path through a pad connects it there. So do points
+        // on copper from before routing: new copper joins it exactly there.
+        let &(net, layer) = &*key;
+        let on_existing = |p: Point| {
+            let near = |a, b, w: Nm| sigil_core::point_segment_distance(p, a, b) <= w as f64 / 2.0;
+            let mut tracks = board.tracks.iter();
+            tracks.any(|t| t.net == net && t.layer == layer && near(t.start, t.end, t.width))
+                || (board.vias.iter()).any(|v| v.net == net && near(v.at, v.at, v.diameter))
+        };
+        let existing: HashSet<Point> = deg.keys().copied().filter(|&p| on_existing(p)).collect();
         let is_fixed = |p: &Point| {
-            fixed.contains(p) || deg.get(p) != Some(&2) || boxes.iter().any(|b| b.contains(*p))
+            fixed.contains(p)
+                || deg.get(p) != Some(&2)
+                || existing.contains(p)
+                || boxes.iter().any(|b| b.contains(*p))
         };
         let mut at: HashMap<Point, Vec<usize>> = HashMap::new();
         for (k, t) in ts.iter().enumerate() {

@@ -14,6 +14,9 @@ const routedBoardJson = await routeJson(boardJson, JSON.stringify({ backend: "au
 `routeJson(board, options?)` — `board` is Sigil JSON (see `examples/boards`), options:
 `{ backend: "auto" | "cpu" | "gpu", pitchMm?: number, viaCost?: number }`.
 Returns the board with `tracks` and `vias` filled in. Rejects with an `Error` on bad input.
+Tracks and vias already on the board are kept and routed around; clear them to route from
+scratch. Optional `keepouts`: `[{ outline: [{x, y}], holes?, grow?, layers?, tracks?, vias? }]`
+(nm; no `layers` = all, `tracks` / `vias` default to `true` = not allowed there).
 
 `dsnToJson(dsnText)` — Specctra DSN (what KiCad exports for Freerouting) → board JSON.
 `boardToSes(boardJson)` — routed board → Specctra session text (KiCad: File → Import → Specctra Session).

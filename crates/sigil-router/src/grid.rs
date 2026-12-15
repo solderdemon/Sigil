@@ -4,7 +4,9 @@
 //! ([`NO_OWNER`] = free). A cell owned by another net is impassable for the net being
 //! routed. Both arrays are flat `Vec<u32>` so they upload to the GPU as-is.
 
-use sigil_core::{Board, LayerId, NetId, Nm, Pad, Point, Rect, point_in_polygon};
+use sigil_core::{
+    Board, Keepout, LayerId, NetId, Nm, Pad, Point, Rect, point_in_polygon, point_segment_distance,
+};
 
 use crate::RouteError;
 
@@ -39,6 +41,41 @@ pub struct RoutingGrid {
     /// twice this); `0` = no bend cost. Makes the search state (cell, direction): see
     /// `solver::turn_cost`. CPU A* only.
     pub bend_cost: u32,
+}
+
+/// A track or via that was on the board before routing: the segment `a`–`b` drawn with a
+/// round pen of `width`, on `layers`.
+pub struct Stroke {
+    pub net: NetId,
+    pub a: Point,
+    pub b: Point,
+    pub width: Nm,
+    pub layers: Vec<u32>,
+    /// `0` for a track.
+    pub drill: Nm,
+}
+
+/// Tracks, then vias of `board`, in board order.
+pub fn existing_copper(board: &Board) -> impl Iterator<Item = Stroke> + '_ {
+    let tracks = board.tracks.iter().map(|t| Stroke {
+        net: t.net,
+        a: t.start,
+        b: t.end,
+        width: t.width,
+        layers: vec![t.layer.0 as u32],
+        drill: 0,
+    });
+    let vias = board.vias.iter().map(|v| Stroke {
+        net: v.net,
+        a: v.at,
+        b: v.at,
+        width: v.diameter,
+        layers: (v.from.0.min(v.to.0)..=v.from.0.max(v.to.0))
+            .map(u32::from)
+            .collect(),
+        drill: v.drill,
+    });
+    tracks.chain(vias)
 }
 
 impl RoutingGrid {
@@ -84,7 +121,9 @@ impl RoutingGrid {
     /// 2. pad copper is owned by its net (net-less pads block);
     /// 3. a clearance ring around each pad (exact distance to the pad shape, sized for a
     ///    track of the default width) is owned by its net; where rings of different nets
-    ///    overlap, and around a net-less pad, it is blocked.
+    ///    overlap, and around a net-less pad, it is blocked;
+    /// 4. tracks and vias already on the board get the same ring (owned by their net);
+    /// 5. cells where a default-width track would be too close to a keep-out are blocked.
     ///
     /// Vias and wider tracks need more room from pads; the router handles that per net
     /// (see `engine`), because the room depends on who is routing.
@@ -146,7 +185,74 @@ impl RoutingGrid {
                 }
             }
         }
+        for s in existing_copper(board) {
+            let exact = board.clearance_of(s.net) + board.rules.track_width / 2;
+            for &layer in &s.layers {
+                let cells: Vec<_> = g
+                    .cells_near_stroke(&s, g.track_keepout(exact), layer)
+                    .collect();
+                for (c, d) in cells {
+                    let c = c as usize;
+                    let own = g.owner[c] == s.net.0;
+                    if copper[c] {
+                        // A pad of another net stays reachable unless a track there
+                        // would really be too close.
+                        if !own && d < exact as f64 {
+                            g.cost[c] = BLOCKED;
+                        }
+                    } else if own || g.owner[c] == NO_OWNER {
+                        g.owner[c] = s.net.0;
+                    } else {
+                        g.cost[c] = BLOCKED;
+                    }
+                }
+            }
+        }
+        let keepout = g.track_keepout(board.rules.clearance + board.rules.track_width / 2);
+        for k in board.keepouts.iter().filter(|k| k.tracks) {
+            for l in (0..g.nl).filter(|&l| k.on_layer(LayerId(l as u8))) {
+                for c in g.cells_near_keepout(k, keepout, l) {
+                    g.cost[c as usize] = BLOCKED;
+                }
+            }
+        }
         Ok(g)
+    }
+
+    /// Cells of `layer` whose centre is strictly closer than `dist` to the copper of `s`,
+    /// with that distance (`<= 0` inside).
+    pub fn cells_near_stroke<'a>(
+        &'a self,
+        s: &'a Stroke,
+        dist: Nm,
+        layer: u32,
+    ) -> impl Iterator<Item = (CellIdx, f64)> + 'a {
+        let r = Rect::new(
+            Point::new(s.a.x.min(s.b.x), s.a.y.min(s.b.y)),
+            Point::new(s.a.x.max(s.b.x), s.a.y.max(s.b.y)),
+        );
+        self.cells_in_rect(r.inflate(dist + s.width / 2), layer)
+            .map(move |c| {
+                let p = self.center_of(c).0;
+                (
+                    c,
+                    point_segment_distance(p, s.a, s.b) - s.width as f64 / 2.0,
+                )
+            })
+            .filter(move |&(_, d)| d < dist as f64)
+    }
+
+    /// Cells of `layer` whose centre is strictly closer than `dist` to the area `k`.
+    pub fn cells_near_keepout(&self, k: &Keepout, dist: Nm, layer: u32) -> Vec<CellIdx> {
+        let Some(r) = k.bbox() else {
+            return Vec::new();
+        };
+        self.cells_in_rect(r.inflate(dist), layer)
+            .filter(|&c| {
+                let p = self.center_of(c).0;
+                k.distance(p, p) < dist as f64
+            })
+            .collect()
     }
 
     /// Centre-to-obstacle distance a track's cells must keep so that the **whole** track

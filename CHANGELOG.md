@@ -5,6 +5,17 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Sigil JSON: optional `keepouts` (ADR-0008). `dsnToJson` fills it from DSN keep-outs;
+  `routeJson` respects it; `drcJson` reports the new issue kind `keepout`.
+
+### Changed
+- **`routeJson` keeps `tracks` and `vias` already on the board**: it routes around them and
+  only adds what is missing. It used to ignore them and add a second routing on top. Clear
+  them first to route from scratch.
+- `dsnToJson` rejects a DSN with an unsupported keep-out shape.
+- `specctra::apply_ses` replaces the copper on the board; vias keep their own size in SES.
+
+### Added
 - `drcJson` output: new `issues` array (manufacturing / quality issues: `kind`, `layer`,
   `net`, `at`, `measured`, `required`; ADR-0007). Additive, but a result with error-level
   issues is no longer reported clean.

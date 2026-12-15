@@ -20,7 +20,8 @@
 //!
 //! Manufacturing and quality checks ([`Issue`]), on routed copper only (pads are placement):
 //!
-//! * errors (they make [`DrcReport::is_clean`] false): copper too close to the board edge,
+//! * errors (they make [`DrcReport::is_clean`] false): copper too close to the board edge
+//!   or to a keep-out area (or inside it),
 //!   via drills too close together, via rings too thin, track ends that touch nothing of
 //!   their net (antenna stubs), and *weak connections* — same-net copper that only grazes
 //!   (the centre line of the thinner item does not reach the other's copper) where that
@@ -33,7 +34,7 @@
 
 use crate::{
     board::{Board, LayerId, NetId, PadShape, Track, Via},
-    geom::{Point, Rect},
+    geom::{Point, Rect, point_segment_distance as point_seg, segment_distance as seg_seg},
     units::Nm,
 };
 
@@ -78,6 +79,8 @@ pub enum IssueKind {
     EdgeClearance,
     /// Two via drills closer than `hole_to_hole` (wall to wall), any nets.
     HoleSpacing,
+    /// Track or via in a keep-out area, or closer to it than the default clearance.
+    Keepout,
     /// Via ring `(diameter - drill) / 2` below `min_annular_ring`.
     AnnularRing,
     /// A track end that touches nothing of its net: an antenna stub.
@@ -188,6 +191,26 @@ impl Item {
         }
         bits
     }
+}
+
+/// Which pads the copper on `board` already joins: one label per pad, equal for pads of a
+/// net connected by tracks and vias that really overlap (a graze does not count, see
+/// [`IssueKind::WeakConnection`]), then one per track and one per via, in board order.
+pub fn connected_groups(board: &Board) -> Vec<usize> {
+    let items = collect(board);
+    let boxes: Vec<Rect> = items.iter().map(|i| i.bbox.inflate(1)).collect();
+    let mut dsu = Dsu::new(items.len());
+    for_each_candidate_pair(&boxes, |i, j| {
+        let (a, b) = (&items[i], &items[j]);
+        if a.net.is_some()
+            && a.net == b.net
+            && a.layers & b.layers != 0
+            && distance(a.shape, b.shape) <= TOUCH_TOL - a.radius().min(b.radius())
+        {
+            dsu.union(i, j);
+        }
+    });
+    (0..items.len()).map(|i| dsu.find(i)).collect()
 }
 
 /// Run the DRC on everything currently on `board` (pads, tracks, vias).
@@ -335,6 +358,7 @@ pub fn check(board: &Board) -> DrcReport {
         }
     }
     edge_issues(board, &mut issues);
+    keepout_issues(board, &mut issues);
     via_issues(board, &mut issues);
     acute_angle_issues(board, &mut issues);
     issues.sort_by_key(|i| (i.kind, i.layer, i.at.x, i.at.y));
@@ -408,6 +432,53 @@ fn edge_issues(board: &Board, issues: &mut Vec<Issue>) {
     for v in &board.vias {
         check(v.at, v.at, v.diameter as f64 / 2.0, None, v.net);
     }
+}
+
+/// Tracks and vias in a keep-out area, or within the default clearance of it.
+fn keepout_issues(board: &Board, issues: &mut Vec<Issue>) {
+    let required = board.rules.clearance;
+    for k in &board.keepouts {
+        let Some(reach) = k.bbox().map(|b| b.inflate(required)) else {
+            continue;
+        };
+        let mut check = |item: Item, a: Point, b: Point, r: f64, layer: Option<LayerId>| {
+            if !overlap(reach, item.bbox) {
+                return;
+            }
+            let gap = k.distance(a, b) - r;
+            if gap < required as f64 - GAP_TOL {
+                issues.push(Issue {
+                    kind: IssueKind::Keepout,
+                    layer,
+                    net: item.net,
+                    at: Point::new(
+                        (reach.min.x.max(item.bbox.min.x) + reach.max.x.min(item.bbox.max.x)) / 2,
+                        (reach.min.y.max(item.bbox.min.y) + reach.max.y.min(item.bbox.max.y)) / 2,
+                    ),
+                    measured: gap.floor() as Nm,
+                    required,
+                });
+            }
+        };
+        for t in board
+            .tracks
+            .iter()
+            .filter(|t| k.tracks && k.on_layer(t.layer))
+        {
+            let r = t.width as f64 / 2.0;
+            check(track_item(t), t.start, t.end, r, Some(t.layer));
+        }
+        for v in board.vias.iter().filter(|_| k.vias) {
+            let (lo, hi) = (v.from.0.min(v.to.0), v.from.0.max(v.to.0));
+            if (lo..=hi).any(|l| k.on_layer(LayerId(l))) {
+                check(via_item(v), v.at, v.at, v.diameter as f64 / 2.0, None);
+            }
+        }
+    }
+}
+
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
 }
 
 /// Via rings and drill-to-drill spacing.
@@ -611,52 +682,6 @@ fn distance(a: Shape, b: Shape) -> f64 {
     }
 }
 
-fn point_seg(p: Point, a: Point, b: Point) -> f64 {
-    let (dx, dy) = ((b.x - a.x) as f64, (b.y - a.y) as f64);
-    let (px, py) = ((p.x - a.x) as f64, (p.y - a.y) as f64);
-    let len2 = dx * dx + dy * dy;
-    let t = if len2 == 0.0 {
-        0.0
-    } else {
-        ((px * dx + py * dy) / len2).clamp(0.0, 1.0)
-    };
-    (px - t * dx).hypot(py - t * dy)
-}
-
-fn orient(a: Point, b: Point, c: Point) -> i128 {
-    (b.x - a.x) as i128 * (c.y - a.y) as i128 - (b.y - a.y) as i128 * (c.x - a.x) as i128
-}
-
-/// Exact proper-or-touching intersection test.
-fn segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool {
-    let (o1, o2, o3, o4) = (
-        orient(a, b, c),
-        orient(a, b, d),
-        orient(c, d, a),
-        orient(c, d, b),
-    );
-    if o1.signum() * o2.signum() < 0 && o3.signum() * o4.signum() < 0 {
-        return true;
-    }
-    let on = |p: Point, q: Point, r: Point| {
-        r.x >= p.x.min(q.x) && r.x <= p.x.max(q.x) && r.y >= p.y.min(q.y) && r.y <= p.y.max(q.y)
-    };
-    (o1 == 0 && on(a, b, c))
-        || (o2 == 0 && on(a, b, d))
-        || (o3 == 0 && on(c, d, a))
-        || (o4 == 0 && on(c, d, b))
-}
-
-fn seg_seg(a: Point, b: Point, c: Point, d: Point) -> f64 {
-    if segments_intersect(a, b, c, d) {
-        return 0.0;
-    }
-    point_seg(a, c, d)
-        .min(point_seg(b, c, d))
-        .min(point_seg(c, a, b))
-        .min(point_seg(d, a, b))
-}
-
 fn seg_rect(a: Point, b: Point, r: Rect) -> f64 {
     let inside = |p: Point| p.x >= r.min.x && p.x <= r.max.x && p.y >= r.min.y && p.y <= r.max.y;
     if inside(a) || inside(b) {
@@ -770,8 +795,8 @@ impl<'a> ClearanceIndex<'a> {
         out
     }
 
-    /// Would `t` keep its clearance from every item of another net on its layer, and
-    /// `edge_clearance` from the board edge (inside it)?
+    /// Would `t` keep its clearance from every item of another net on its layer and from
+    /// keep-out areas, and `edge_clearance` from the board edge (inside it)?
     pub fn track_fits(&self, t: &Track) -> bool {
         let item = track_item(t);
         let own = self.board.clearance_of(t.net);
@@ -788,6 +813,16 @@ impl<'a> ClearanceIndex<'a> {
         }
         if self.edges.iter().any(|&(a, b)| {
             seg_seg(t.start, t.end, a, b) - r < self.board.rules.edge_clearance as f64 - GAP_TOL
+        }) {
+            return false;
+        }
+        let clearance = self.board.rules.clearance;
+        if self.board.keepouts.iter().any(|k| {
+            k.tracks
+                && k.on_layer(t.layer)
+                && k.bbox()
+                    .is_some_and(|b| overlap(b.inflate(clearance), item.bbox))
+                && k.distance(t.start, t.end) - r < clearance as f64 - GAP_TOL
         }) {
             return false;
         }

@@ -37,8 +37,8 @@ Stepping into cell `c` on layer `l` costs `cost[c]`, plus `dir_extra[2l]` for a 
 or `dir_extra[2l + 1]` for a vertical step (preferred direction per layer); changing layer
 instead adds `via_cost + via_penalty[c]` (saturating, so `via_penalty = INF` means "no via
 here").
-Cells with `cost = BLOCKED` or owned by another net (pads and their clearance rings) are
-walls. Neighbourhood: 4 in-plane + up/down.
+Cells with `cost = BLOCKED` (board edge, keep-outs) or owned by another net (pads and
+copper from before routing, with their clearance rings; ADR-0008) are walls. Neighbourhood: 4 in-plane + up/down.
 Source: `sigil_router::solver::step_cost`, mirrored in `sigil-gpu/src/shaders/wavefront.wgsl`.
 
 ## Goal-directed search (CPU A*)
@@ -90,8 +90,9 @@ The router's "0 conflicts" is a claim about its grid model; the DRC is the judge
 It was validated on Freerouting's z80 result, which KiCad reports clean: 0 / 0.
 `sigil drc`, `sigil bench` and `sigil route` print it.
 
-Not checked yet: board-edge clearance, hole-to-hole, typed clearances (`smd_smd`),
-pad-to-pad (placement, not routing).
+It also checks keep-outs (ADR-0008) and manufacturability (ADR-0007).
+
+Not checked yet: pad drills, typed clearances (`smd_smd`), pad-to-pad (placement, not routing).
 
 ## GPU solver (v0)
 

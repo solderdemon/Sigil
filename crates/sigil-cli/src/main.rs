@@ -327,6 +327,7 @@ fn main() -> Result<()> {
                     match i.kind {
                         IssueKind::AcuteAngle => format!(", {:.1}°", i.measured as f64 / 1000.0),
                         IssueKind::EdgeClearance
+                        | IssueKind::Keepout
                         | IssueKind::HoleSpacing
                         | IssueKind::AnnularRing => format!(
                             ", {:.4} mm < {:.4} mm",

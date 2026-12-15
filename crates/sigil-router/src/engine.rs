@@ -27,6 +27,11 @@
 //!   default track no centre line closer than `clearance + max_width / 2` to another
 //!   net's pad (the grid's pad rings are sized for the default width).
 //!
+//! * Tracks and vias that are on the board before routing are hard obstacles like pads and
+//!   are never moved. Pads they already join are one terminal, and their own net may
+//!   connect anywhere on them (see [`terminals`]).
+//! * Keep-out areas are hard for every net: blocked cells for tracks, bans for vias.
+//!
 //! TODO(phase 1): track–track footprints test cell centres only; a track end next to
 //! another net's segment can be up to ~16 µm short (see `RoutingGrid::track_keepout`).
 //! Not seen on the reference boards; the DRC in `sigil bench` would report it.
@@ -45,7 +50,7 @@ use tracing::{debug, info};
 
 use crate::{
     CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
-    grid::{BLOCKED, NO_OWNER},
+    grid::{BLOCKED, NO_OWNER, Stroke, existing_copper},
     parallel::{Executor, Fork, SyncSolver, block_ready},
     solver::{INF, NO_DIR, dir_slot, dir_states, neighbours, step_cost, step_dir, turn_cost},
 };
@@ -282,6 +287,51 @@ impl PadBans {
                 }
             }
         }
+        // Copper from before routing: the same, plus room between the drills of vias, also
+        // of the same net.
+        for s in existing_copper(board) {
+            let clr = board.clearance_of(s.net);
+            for (c, _) in grid.cells_near_stroke(&s, clr + r.via_diameter / 2, 0) {
+                for l in 0..grid.nl {
+                    mark(&mut via, c + l * plane, s.net.0);
+                }
+            }
+            if s.drill > 0 {
+                let d = (s.drill + r.via_drill) / 2 + r.hole_to_hole;
+                for l in 0..grid.nl {
+                    for c in grid.cells_within(s.a, d, l) {
+                        via[c as usize] = MULTI;
+                    }
+                }
+            }
+            if !wide.is_empty() {
+                for &l in &s.layers {
+                    let keepout = grid.track_keepout(clr + max_w / 2);
+                    for (c, _) in grid.cells_near_stroke(&s, keepout, l) {
+                        mark(&mut wide, c, s.net.0);
+                    }
+                }
+            }
+        }
+        for k in &board.keepouts {
+            let layers = || (0..grid.nl).filter(|&l| k.on_layer(LayerId(l as u8)));
+            // A through via is on every layer, so one layer of the area is enough.
+            if k.vias && layers().next().is_some() {
+                for c in grid.cells_near_keepout(k, r.clearance + r.via_diameter / 2, 0) {
+                    for l in 0..grid.nl {
+                        via[(c + l * plane) as usize] = MULTI;
+                    }
+                }
+            }
+            if k.tracks && !wide.is_empty() {
+                let keepout = grid.track_keepout(r.clearance + max_w / 2);
+                for l in layers() {
+                    for c in grid.cells_near_keepout(k, keepout, l) {
+                        wide[c as usize] = MULTI;
+                    }
+                }
+            }
+        }
         // Board edge: vias and wide tracks keep `edge_clearance` from it, for every net.
         let edge = grid.edge_distances(board);
         let via_edge = (r.edge_clearance + r.via_diameter / 2) as f64;
@@ -467,14 +517,13 @@ impl<S: WavefrontSolver> Router<S> {
             }
             (hp * (unit(seed, n.0 as u64) - 0.5).exp2()) as i64
         });
+        let bans = PadBans::new(&grid, board);
+        let mut terminals = terminals(&grid, board, &bans);
         let mut nets: Vec<NetState> = order
             .into_iter()
             .map(|id| NetState {
                 id,
-                terminals: board
-                    .pads_of(id)
-                    .map(|p| p.layers.iter().map(|&l| grid.cell_of(p.at, l)).collect())
-                    .collect(),
+                terminals: terminals.remove(&id).unwrap_or_default(),
                 paths: Vec::new(),
                 fp: Vec::new(),
                 vfp: Vec::new(),
@@ -491,7 +540,7 @@ impl<S: WavefrontSolver> Router<S> {
             occ: vec![0; grid.len()],
             vocc: vec![0; grid.len()],
             present: self.options.present_factor,
-            bans: PadBans::new(&grid, board),
+            bans,
             cur: NO_OWNER,
             cur_wide: false,
         };
@@ -1413,6 +1462,66 @@ impl Worker {
     }
 }
 
+/// What has to be connected, per net: groups of cells, one group per pad. Pads that
+/// tracks and vias on `board` already join are one group, which also has the cells on that
+/// copper where a new track can end: centre inside the copper (so the joint is a real
+/// overlap, not a graze) and far enough from other nets.
+fn terminals(
+    grid: &RoutingGrid,
+    board: &Board,
+    bans: &PadBans,
+) -> HashMap<NetId, Vec<Vec<CellIdx>>> {
+    let groups = if board.tracks.is_empty() && board.vias.is_empty() {
+        (0..board.pads.len()).collect()
+    } else {
+        sigil_core::drc::connected_groups(board)
+    };
+    let mut out: HashMap<NetId, Vec<Vec<CellIdx>>> = HashMap::new();
+    // Group label → position in the net's list.
+    let mut at: HashMap<usize, usize> = HashMap::new();
+    for (pad, &g) in board.pads.iter().zip(&groups) {
+        let Some(net) = pad.net else { continue };
+        let list = out.entry(net).or_default();
+        let k = *at.entry(g).or_insert(list.len());
+        if k == list.len() {
+            list.push(Vec::new());
+        }
+        list[k].extend(pad.layers.iter().map(|&l| grid.cell_of(pad.at, l)));
+    }
+    for (s, g) in existing_copper(board).zip(&groups[board.pads.len()..]) {
+        // Copper that reaches no pad is only an obstacle.
+        let Some(&k) = at.get(g) else { continue };
+        let Some(list) = out.get_mut(&s.net) else {
+            continue;
+        };
+        let wide = !bans.wide.is_empty() && board.track_width_of(s.net) > board.rules.track_width;
+        list[k].extend(landing_cells(grid, &s).into_iter().filter(|&c| {
+            grid.passable(c, s.net.0)
+                && (!wide || [NO_OWNER, s.net.0].contains(&bans.wide[c as usize]))
+        }));
+    }
+    for cells in out.values_mut().flatten() {
+        let mut seen = HashSet::new();
+        cells.retain(|&c| seen.insert(c));
+    }
+    out
+}
+
+/// Cells whose centre lies in the copper of `s`; for a via only the one at its centre.
+fn landing_cells(grid: &RoutingGrid, s: &Stroke) -> Vec<CellIdx> {
+    let mut cells = Vec::new();
+    for &l in &s.layers {
+        let inside = grid.cells_near_stroke(s, 1, l).map(|(c, _)| c);
+        if s.drill > 0 {
+            let centre = grid.cell_of(s.a, LayerId(l as u8));
+            cells.extend(inside.filter(|&c| c == centre));
+        } else {
+            cells.extend(inside);
+        }
+    }
+    cells
+}
+
 fn max_track_width(board: &Board) -> Nm {
     board
         .nets
@@ -2096,6 +2205,183 @@ mod tests {
         res.apply(&mut b);
         let r = drc::check(&b);
         assert!(r.is_clean(), "{r:#?}");
+    }
+
+    fn route(b: &Board, options: RouteOptions) -> RouteResult {
+        pollster::block_on(Router::new(CpuSolver::default(), options).route(b)).unwrap()
+    }
+
+    fn track(a: (f64, f64), b: (f64, f64), layer: u8, net: u32) -> Track {
+        Track {
+            start: Point::new(mm(a.0), mm(a.1)),
+            end: Point::new(mm(b.0), mm(b.1)),
+            width: mm(0.2),
+            layer: LayerId(layer),
+            net: NetId(net),
+        }
+    }
+
+    fn keepout(x: (f64, f64), y: (f64, f64), layers: Vec<LayerId>) -> sigil_core::Keepout {
+        let p = |x, y| Point::new(mm(x), mm(y));
+        sigil_core::Keepout {
+            outline: vec![p(x.0, y.0), p(x.1, y.0), p(x.1, y.1), p(x.0, y.1)],
+            holes: vec![],
+            grow: 0,
+            layers,
+            tracks: true,
+            vias: true,
+        }
+    }
+
+    /// A keep-out across the straight line of a default and a wide net: both go around, or
+    /// under it where it is on one layer; the DRC sees it when they do not.
+    #[test]
+    fn routes_stay_out_of_keepouts() {
+        let mut b = board(2);
+        let mut wide = Net::new(NetId(1), "PWR");
+        wide.track_width = Some(mm(0.6));
+        b.nets = vec![wide, Net::new(NetId(2), "SIG")];
+        b.pads = vec![
+            pad(2.0, 9.0, 1, 0),
+            pad(18.0, 9.0, 1, 0),
+            pad(2.0, 11.0, 2, 0),
+            pad(18.0, 11.0, 2, 0),
+        ];
+        let free = route(&b, RouteOptions::default());
+        for layers in [vec![], vec![LayerId(0)]] {
+            let one_layer = !layers.is_empty();
+            let mut k = b.clone();
+            // All but a gap at the bottom; on one layer, the full height of the board.
+            let top = if one_layer { 20.0 } else { 16.0 };
+            k.keepouts = vec![keepout((9.0, 11.0), (0.0, top), layers)];
+            let res = route(&k, RouteOptions::default());
+            assert_eq!(res.failed, vec![]);
+            assert_drc_clean(&k, &res);
+            assert_eq!(!res.vias.is_empty(), one_layer);
+
+            free.apply(&mut k);
+            let r = drc::check(&k);
+            assert!(r.issues.iter().any(|i| i.kind == drc::IssueKind::Keepout));
+            assert!(!r.is_clean());
+        }
+    }
+
+    /// Areas closed only to vias or only to tracks let the other through.
+    #[test]
+    fn via_and_track_keepouts_are_separate() {
+        let mut b = board(2);
+        b.nets = vec![Net::new(NetId(1), "A")];
+        b.pads = vec![pad(5.0, 10.0, 1, 0), pad(15.0, 10.0, 1, 1)];
+        let mut k = keepout((0.0, 12.0), (0.0, 20.0), vec![LayerId(1)]);
+        k.tracks = false;
+        b.keepouts = vec![k];
+        let res = route(&b, RouteOptions::default());
+        assert_drc_clean(&b, &res);
+        assert!(
+            res.vias.iter().all(|v| v.at.x >= mm(12.5)),
+            "{:?}",
+            res.vias
+        );
+
+        (b.keepouts[0].tracks, b.keepouts[0].vias) = (true, false);
+        b.keepouts[0].layers = vec![LayerId(0)];
+        b.keepouts[0].outline = keepout((8.0, 20.0), (0.0, 20.0), vec![]).outline;
+        let res = route(&b, RouteOptions::default());
+        assert_drc_clean(&b, &res);
+    }
+
+    /// Copper from before routing: other nets go around it (by layer change here), its own
+    /// net is completed from it and nothing is routed twice.
+    #[test]
+    fn existing_copper_is_kept_and_used() {
+        let mut b = board(2);
+        b.nets = (1..=3)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        b.pads = vec![
+            // Fully routed already: a wall across the board.
+            pad(10.0, 1.0, 1, 0),
+            pad(10.0, 19.0, 1, 0),
+            // Has to cross it.
+            pad(3.0, 5.0, 2, 0),
+            pad(17.0, 5.0, 2, 0),
+            // Two of three pads joined, off the grid.
+            pad(3.0, 12.0, 3, 0),
+            pad(8.0, 12.0, 3, 0),
+            pad(5.5, 17.0, 3, 0),
+        ];
+        b.tracks = vec![
+            track((10.0, 1.0), (10.0, 19.0), 0, 1),
+            track((3.0, 12.0), (5.0, 14.03), 0, 3),
+            track((5.0, 14.03), (8.0, 12.0), 0, 3),
+        ];
+        for diagonal in [false, true] {
+            let res = route(
+                &b,
+                RouteOptions {
+                    diagonal,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(res.routed, vec![NetId(3), NetId(2)]);
+            assert_drc_clean(&b, &res);
+            // From the existing corner, not from a pad: shorter than pad to pad (≥ 5.6 mm).
+            let len: Vec<Track> = (res.tracks.iter())
+                .filter(|t| t.net == NetId(3))
+                .cloned()
+                .collect();
+            assert!(sigil_core::board::tracks_length(&len) < mm(4.0));
+        }
+        // Its own result is complete: routing again adds nothing.
+        route(&b, RouteOptions::default()).apply(&mut b);
+        let again = route(&b, RouteOptions::default());
+        assert!(again.tracks.is_empty() && again.vias.is_empty() && again.failed.is_empty());
+    }
+
+    /// Rip out random pieces of a routed board and route again: still clean. Also with the
+    /// batching solver.
+    #[test]
+    fn partly_routed_boards_come_out_clean() {
+        let mut seed = 0x00c0_99e2_u32;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n
+        };
+        for _ in 0..6 {
+            let mut b = board(2);
+            b.nets = (1..=8)
+                .map(|n| Net::new(NetId(n), format!("N{n}")))
+                .collect();
+            b.nets[0].track_width = Some(mm(0.4));
+            for n in 1..=8 {
+                for _ in 0..3 {
+                    let (x, y) = (1.5 + rnd(17) as f64, 1.5 + rnd(17) as f64);
+                    let far =
+                        |p: &Pad| (p.at.x - mm(x)).abs().max((p.at.y - mm(y)).abs()) > mm(1.6);
+                    if b.pads.iter().all(far) {
+                        b.pads.push(pad(x, y, n, rnd(2) as u8));
+                    }
+                }
+            }
+            route(&b, RouteOptions::default()).apply(&mut b);
+            assert!(drc::check(&b).is_clean());
+            // Whole nets, so that no loose ends stay behind.
+            let gone = [NetId(1 + rnd(8)), NetId(1 + rnd(8)), NetId(1)];
+            b.tracks.retain(|t| !gone.contains(&t.net));
+            b.vias.retain(|v| !gone.contains(&v.net));
+            let res = route(&b, RouteOptions::default());
+            assert_eq!(res.failed, vec![]);
+            assert_drc_clean(&b, &res);
+            let sweep = crate::SweepSolver {
+                batched: true,
+                ..Default::default()
+            };
+            let swept =
+                pollster::block_on(Router::new(sweep, RouteOptions::default()).route(&b)).unwrap();
+            assert_eq!((swept.tracks, swept.vias), (res.tracks, res.vias));
+        }
     }
 
     /// The grid's pad rings are sized for default-width tracks and say nothing about vias.

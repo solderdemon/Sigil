@@ -8,11 +8,13 @@
 pub mod board;
 pub mod drc;
 pub mod geom;
+pub mod keepout;
 pub mod quality;
 pub mod rules;
 pub mod units;
 
 pub use board::{Board, Layer, LayerId, LayerKind, Net, NetId, Pad, PadShape, Track, Via};
-pub use geom::{Point, Rect, point_in_polygon};
+pub use geom::{Point, Rect, point_in_polygon, point_segment_distance, segment_distance};
+pub use keepout::Keepout;
 pub use rules::DesignRules;
 pub use units::{Nm, mm, to_mm};
