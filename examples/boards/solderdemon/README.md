@@ -52,6 +52,7 @@ against (via count, total length, DRC).
 | 2026-12-15 | 0.1 `engine.rs` split into modules | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.4 s | — | refactoring only: byte-identical output on z80 and m68k, same speed (one thread, CPU time: 4.4 s before and after). GPU checked on the demo board only |
 | 2026-12-15 | 0.1 fine-pitch escapes | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.3 s | — | byte-identical on z80 and m68k (no sealed pads); ADR-0009. Third-party DAC2020 bm01 (TQFP, 0.5 mm pitch): 63 → 99 / 99 nets, 160 vias, 1.2 s, `-a 10` 131 vias |
 | 2026-12-15 | 0.1 copper planes | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.3 s | — | ADR-0010; identical copper on both boards (no planes and no SMD pads in them); m68k 215 vias, 26 431 mm, 9.3 s |
+| 2026-12-15 | 0.1 clearance per net class | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.4 s | — | ADR-0011; byte-identical on both boards (one clearance for all nets). With `--edge-clearance-mm 0.5`: z80 220 vias, `-a 10` 177 vias, 9 244 mm; m68k 216 vias, `-a 10` 175 vias, 26 234 mm, 0 errors in KiCad |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

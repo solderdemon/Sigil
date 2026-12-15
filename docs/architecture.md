@@ -81,9 +81,10 @@ until a pass removes nothing (at most `cleanup_passes`).
 
 Pad keep-outs that depend on who is routing are hard and lifted only for the pad's own
 net while it is being routed: `via_penalty = INF` within `clearance + via radius` of a pad
-(every layer — vias are through), and for nets wider than the default track `cost =
-BLOCKED` within `clearance + max width / 2`. The grid's own pad rings are sized for the
-default width and use the exact pad shape plus a small margin so that the straight
+(every layer — vias are through). Nets that are wider than the default track or ask for more
+clearance than others have the extra bans of their rule class (ADR-0011): between two nets
+the larger clearance counts. The grid's own pad rings are sized for the pad's clearance and
+the default width and use the exact pad shape plus a small margin so that the straight
 segments *between* cell centres keep clearance too (`RoutingGrid::track_keepout`).
 
 ## DRC (`sigil_core::drc`)

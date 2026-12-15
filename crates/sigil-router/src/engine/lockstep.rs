@@ -1,7 +1,5 @@
 //! Lockstep batches for batching solvers (GPU, ADR-0002).
 
-use sigil_core::Board;
-
 use super::{
     Router, congestion::Congestion, nets::NetState, options::RouteResult, search::spanning_tree,
 };
@@ -20,7 +18,6 @@ impl<S: WavefrontSolver> Router<S> {
     pub(super) async fn route_lockstep(
         &mut self,
         grid: &mut RoutingGrid,
-        board: &Board,
         nets: &[NetState],
         cong: &mut Congestion,
         chunk: &[usize],
@@ -76,7 +73,7 @@ impl<S: WavefrontSolver> Router<S> {
         let snapshot =
             |grid: &mut RoutingGrid, cong: &mut Congestion, k: usize, reqs: &[&WaveRequest]| {
                 let net = &nets[k];
-                cong.lift(grid, board, net);
+                cong.lift(grid, net);
                 let ps: Vec<WindowProblem> = reqs
                     .iter()
                     .map(|req| WindowProblem::extract(grid, req))

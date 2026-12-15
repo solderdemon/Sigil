@@ -23,10 +23,10 @@
 //!   and left out of the output, so the result is clearance-clean on the grid.
 //! * Pad keep-outs that depend on who is routing are hard and lifted only for the pad's
 //!   own net: no via closer than `clearance + via_radius` to another net's pad (grid
-//!   `via_penalty = INF`, on every layer: vias are through), and for nets wider than the
-//!   default track no centre line closer than `clearance + max_width / 2` to another
-//!   net's pad (the grid's pad rings are sized for the default width).
-//!
+//!   `via_penalty = INF`, on every layer: vias are through), and no centre line closer
+//!   than `clearance + width / 2`. The clearance is the larger one of the two nets. The
+//!   grid's pad rings are sized for the pad's clearance and the default width; nets that
+//!   need more get the bans of their rule class on top (`congestion`, ADR-0011).
 //! * Tracks and vias that are on the board before routing are hard obstacles like pads and
 //!   are never moved. Pads they already join are one terminal, and their own net may
 //!   connect anywhere on them (see `nets::terminals`).

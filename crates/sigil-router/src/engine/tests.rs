@@ -470,6 +470,83 @@ fn wide_tracks_and_vias_keep_clear_of_pads() {
     }
 }
 
+/// Between two nets the larger clearance counts, whoever is routed: a net that asks for
+/// more than its neighbours keeps it from their pads, from copper that was there before and
+/// from their tracks, also from wide ones; a class below the default changes nothing.
+#[test]
+fn the_larger_clearance_of_two_nets_is_kept() {
+    let mut b = board(2);
+    let net = |id, width: Option<f64>, clearance: Option<f64>| {
+        let mut n = Net::new(NetId(id), format!("N{id}"));
+        n.track_width = width.map(mm);
+        n.clearance = clearance.map(mm);
+        n
+    };
+    b.nets = vec![
+        net(1, None, Some(0.7)),
+        net(2, Some(0.8), None),
+        net(3, None, None),
+        net(4, None, Some(0.1)),
+        net(5, Some(0.5), Some(0.4)),
+    ];
+    // Crossing pairs of pads on both sides, and rows of other nets' pads in between whose
+    // gaps are passable only for the nets that ask for little.
+    for n in 1..=5u32 {
+        let y = 2.0 + 3.0 * n as f64;
+        b.pads.push(pad(2.0, y, n, 0));
+        b.pads.push(pad(18.0, 20.0 - y, n, (n % 2) as u8));
+        b.pads.push(pad(8.0, 1.0 + 1.9 * n as f64, 6 - n, 0));
+        b.pads.push(pad(11.0, 9.0 + 1.9 * n as f64, n, 1));
+    }
+    let mut partly = b.clone();
+    partly.tracks = vec![track((2.0, 14.0), (5.0, 14.0), 0, 4)];
+    partly.pads.push(pad(5.0, 14.0, 4, 0));
+    for b in [b, partly] {
+        for (batch, connections, window_margin) in
+            [(1, false, None), (16, false, None), (16, true, Some(10))]
+        {
+            let options = RouteOptions {
+                batch,
+                batch_overlap: batch > 1,
+                connections,
+                window_margin,
+                ..Default::default()
+            };
+            let what = format!("batch {batch}, connections {connections}");
+            let res = route(&b, options.clone());
+            assert_eq!(res.failed, vec![], "{what}");
+            assert_drc_clean(&b, &res);
+            let lockstep = crate::SweepSolver {
+                batched: true,
+                ..Default::default()
+            };
+            let sweep = pollster::block_on(Router::new(lockstep, options).route(&b)).unwrap();
+            assert_eq!(res.tracks, sweep.tracks, "{what}");
+        }
+    }
+}
+
+/// Tracks and vias keep a larger `edge_clearance`, too.
+#[test]
+fn edge_clearance_is_a_rule_of_the_board() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+    b.nets[1].track_width = Some(mm(0.6));
+    // Along the edge; B has to cross A.
+    b.pads = vec![
+        pad(2.0, 2.0, 1, 0),
+        pad(18.0, 2.0, 1, 0),
+        pad(10.0, 2.0, 2, 0),
+        pad(10.0, 18.0, 2, 1),
+    ];
+    for clearance in [0.0, 0.3, 0.5, 1.2] {
+        b.rules.edge_clearance = mm(clearance);
+        let res = route(&b, RouteOptions::default());
+        assert_eq!(res.failed, vec![], "{clearance}");
+        assert_drc_clean(&b, &res);
+    }
+}
+
 /// 45° routing on a crowded random board: every net routed, real-geometry DRC clean,
 /// and some copper actually diagonal.
 #[test]

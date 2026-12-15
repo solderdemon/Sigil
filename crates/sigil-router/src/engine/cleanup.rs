@@ -81,22 +81,20 @@ impl<S: WavefrontSolver> Router<S> {
                 let found = if workers.is_empty() {
                     let mut found = Vec::with_capacity(chunk.len());
                     for &k in chunk {
-                        found.push(self.search_net(grid, board, cong, &nets[k], search).await);
+                        found.push(self.search_net(grid, cong, &nets[k], search).await);
                     }
                     found
                 } else {
-                    self.run_workers(board, nets, chunk, workers, &log, search, false)
+                    self.run_workers(nets, chunk, workers, &log, search, false)
                 };
                 for (&k, spec) in chunk.iter().zip(found) {
-                    let id = nets[k].id;
                     let old = [nets[k].fp.clone(), nets[k].vfp.clone()];
                     cong.add(grid, &nets[k], -1);
                     count(&mut lines, &mut nets[k].paths.iter().flatten().copied(), -1);
                     count(&mut vias, &mut nets[k].vias.iter().copied(), -1);
                     spec.count_in(out);
                     if let Some(paths) = spec.paths? {
-                        let (fp, vfp, new_vias) =
-                            footprints(grid, board, id, &paths, &nets[k].escapes);
+                        let (fp, vfp, new_vias) = footprints(grid, board, &nets[k], &paths);
                         let (old_v, new_v) = (nets[k].vias.len(), new_vias.len());
                         let better = new_v < old_v
                             || (self.options.cleanup_length

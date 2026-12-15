@@ -100,6 +100,10 @@ struct RouteArgs {
     /// Clearance of the planes (zones) in mm; a DSN does not say it. Default: KiCad's.
     #[arg(long)]
     plane_clearance_mm: Option<f64>,
+    /// Copper-to-edge clearance in mm; a DSN does not say it, so give the board's own rule
+    /// here (KiCad: Board Setup > Constraints).
+    #[arg(long)]
+    edge_clearance_mm: Option<f64>,
     /// PathFinder iteration budget.
     #[arg(long, default_value_t = 40)]
     max_iterations: u32,
@@ -420,6 +424,9 @@ fn main() -> Result<()> {
                         "window_fraction": s.window_fraction(),
                     })),
                 },
+                // What was wrong before routing (boards can come with copper): not the
+                // router's doing.
+                "input": metrics(&pristine, &drc::check(&pristine)),
                 "result": metrics(&board, &report),
             });
             if args.attempts > 1 {
@@ -610,6 +617,12 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
     }
     if let Some(c) = args.plane_clearance_mm {
         board.rules.plane_clearance = mm(c);
+    }
+    if let Some(c) = args.edge_clearance_mm {
+        if !(c >= 0.0 && c.is_finite()) {
+            bail!("--edge-clearance-mm must be 0 or more");
+        }
+        board.rules.edge_clearance = mm(c);
     }
     let n = args.attempts.max(1);
     let backend = match args.backend {

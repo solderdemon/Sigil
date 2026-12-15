@@ -12,7 +12,7 @@ use super::{
 };
 use crate::{
     CellIdx, RoutingGrid,
-    grid::{NO_OWNER, Stroke, existing_copper},
+    grid::{Stroke, existing_copper},
 };
 
 #[derive(Clone)]
@@ -33,6 +33,8 @@ pub(super) struct NetState {
     /// Cells (on every layer) where this net has a via.
     pub(super) vias: Vec<CellIdx>,
     pub(super) routed: bool,
+    /// Width of the other nets' tracks that its footprint makes room for.
+    pub(super) neighbour_width: Nm,
     /// Current search-window margin (see [`RouteOptions::window_margin`]).
     pub(super) margin: Option<u32>,
 }
@@ -49,7 +51,7 @@ pub(super) fn install(
     (net.fp, net.vfp, net.vias, net.paths, net.routed) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
     if let Some(paths) = paths {
-        let (fp, vfp, vias) = footprints(grid, board, net.id, &paths, &net.escapes);
+        let (fp, vfp, vias) = footprints(grid, board, net, &paths);
         (net.fp, net.vfp, net.vias, net.paths, net.routed) = (fp, vfp, vias, paths, true);
         cong.add(grid, net, 1);
     }
@@ -97,6 +99,7 @@ pub(super) fn net_states(
             vfp: Vec::new(),
             vias: Vec::new(),
             routed: false,
+            neighbour_width: neighbour_width(board, id),
             margin: options.window_margin,
         })
         .filter(|n| n.terminals.len() >= 2)
@@ -150,11 +153,11 @@ fn terminals(
         let Some(list) = out.get_mut(&s.net) else {
             continue;
         };
-        let wide = !bans.wide.is_empty() && board.track_width_of(s.net) > board.rules.track_width;
-        list[k].extend(landing_cells(grid, &s).into_iter().filter(|&c| {
-            grid.passable(c, s.net.0)
-                && (!wide || [NO_OWNER, s.net.0].contains(&bans.wide[c as usize]))
-        }));
+        list[k].extend(
+            landing_cells(grid, &s)
+                .into_iter()
+                .filter(|&c| grid.passable(c, s.net.0) && bans.track_ok(s.net, c)),
+        );
     }
     // Positions of the groups that are on a plane, per net.
     let mut on_plane: HashMap<NetId, BTreeSet<usize>> = HashMap::new();
@@ -164,8 +167,7 @@ fn terminals(
         let mut cells: Vec<Vec<CellIdx>> = vec![Vec::new(); fill.parts()];
         let plane = grid.nx * grid.ny;
         for c in (0..plane).map(|c| c + fill.layer.0 as u32 * plane) {
-            let via = [NO_OWNER, fill.net.0].contains(&bans.via[c as usize]);
-            if via && grid.passable(c, fill.net.0) {
+            if bans.via_ok(fill.net, c) && grid.passable(c, fill.net.0) {
                 if let Some(part) = fill.part_at(grid.center_of(c).0) {
                     cells[part].push(c);
                 }
@@ -226,12 +228,23 @@ fn landing_cells(grid: &RoutingGrid, s: &Stroke) -> Vec<CellIdx> {
     cells
 }
 
-pub(super) fn max_track_width(board: &Board) -> Nm {
+/// The track width of other nets that the footprint of `net` must make room for, so that
+/// for every two nets at least one of the footprints keeps the larger clearance between
+/// them. A footprint always has room for default-width tracks, so a pair is safe already
+/// when the net with the larger clearance is next to a default-width track, or when the
+/// wider of two nets with the same clearance is looked at.
+fn neighbour_width(board: &Board, net: NetId) -> Nm {
+    let default = board.rules.track_width;
+    let (w, clr) = (board.track_width_of(net), board.clearance_of(net));
     board
         .nets
         .iter()
-        .map(|n| board.track_width_of(n.id))
-        .fold(board.rules.track_width, Nm::max)
+        .filter(|n| {
+            let c = n.clearance.unwrap_or(board.rules.clearance);
+            c < clr || (c == clr && w > default)
+        })
+        .map(|n| n.track_width.unwrap_or(default))
+        .fold(default, Nm::max)
 }
 
 /// Pseudo-random number in `[0, 1)` from `(seed, key)` (SplitMix64): the same on every

@@ -53,13 +53,7 @@ impl Worker {
     }
 
     /// Search `net` against the copy, which is as before on return.
-    fn route(
-        &mut self,
-        opts: &RouteOptions,
-        board: &Board,
-        net: &NetState,
-        search: Search,
-    ) -> Spec {
+    fn route(&mut self, opts: &RouteOptions, net: &NetState, search: Search) -> Spec {
         let mut router = Router {
             solver: Fork {
                 inner: &mut *self.solver,
@@ -67,7 +61,7 @@ impl Worker {
             options: opts.clone(),
             executor: None,
         };
-        block_ready(router.search_net(&mut self.grid, board, &mut self.cong, net, search))
+        block_ready(router.search_net(&mut self.grid, &mut self.cong, net, search))
     }
 }
 
@@ -115,7 +109,7 @@ impl<S: WavefrontSolver> Router<S> {
             margin: None,
             pathfinder: true,
         };
-        let results = self.run_workers(board, nets, chunk, workers, log, search, true);
+        let results = self.run_workers(nets, chunk, workers, log, search, true);
         for (i, spec) in results.into_iter().enumerate() {
             let k = chunk[i];
             spec.count_in(out);
@@ -133,7 +127,6 @@ impl<S: WavefrontSolver> Router<S> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_workers(
         &self,
-        board: &Board,
         nets: &[NetState],
         chunk: &[usize],
         workers: &mut [Worker],
@@ -162,7 +155,7 @@ impl<S: WavefrontSolver> Router<S> {
                             if own_margin {
                                 search.margin = net.margin;
                             }
-                            let spec = w.route(opts, board, net, search);
+                            let spec = w.route(opts, net, search);
                             w.done.push((i, spec));
                         }
                     }) as Box<dyn FnOnce() + Send + '_>

@@ -1,15 +1,11 @@
 //! Congestion state of the negotiation and the pad keep-outs that depend on who is
 //! routing; both end up as effective costs in the grid.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use sigil_core::{Board, Fill, LayerId, NetId, Pad, plane::MIN_FILL_WIDTH};
+use sigil_core::{Board, Fill, LayerId, NetId, Nm, Pad, plane::MIN_FILL_WIDTH};
 
-use super::{
-    SCALE,
-    nets::{NetState, max_track_width},
-    options::RouteOptions,
-};
+use super::{SCALE, nets::NetState, options::RouteOptions};
 use crate::{
     CellIdx, RoutingGrid,
     grid::{BLOCKED, NO_OWNER, existing_copper},
@@ -30,27 +26,129 @@ pub(super) struct Congestion {
     pub(super) occ: Vec<u16>,
     pub(super) vocc: Vec<u16>,
     pub(super) present: f32,
-    pub(super) bans: PadBans,
+    pub(super) bans: Arc<PadBans>,
     /// Net being routed (its own pad bans are lifted), or `NO_OWNER`.
     cur: u32,
-    /// Whether the net being routed is wide (wide bans apply).
-    cur_wide: bool,
+    /// The bans of the rule class of the net being routed, per cell; all `NO_OWNER` in
+    /// between. Empty when no net has a class.
+    cur_track: Vec<u32>,
+    cur_via: Vec<u32>,
 }
 
-/// Per-cell pad keep-outs for vias and wide tracks: the net whose pad it is (only that
+/// Per-cell keep-outs that depend on who is routing: the net whose pad it is (only that
 /// net may use the cell), [`MULTI`], or `NO_OWNER`.
-#[derive(Clone)]
 pub(super) struct PadBans {
-    pub(super) via: Vec<u32>,
-    /// Empty when no net is wider than the default track.
-    pub(super) wide: Vec<u32>,
+    /// For the vias of every net: the clearance of the pad's net.
+    via: Vec<u32>,
+    /// Nets that need more room than the grid and `via` give them.
+    classes: Vec<RuleClass>,
+    /// Net id → index into `classes`.
+    class_of: HashMap<u32, usize>,
     /// Extra cost of a via in a small SMD pad (`RouteOptions::via_in_pad_cost`) or at a
     /// thermal spoke (`RouteOptions::via_at_spoke_cost`); empty when there are neither.
-    pub(super) via_extra: Vec<u32>,
+    via_extra: Vec<u32>,
     /// Cells where `via == net`, per net.
-    pub(super) own_via: HashMap<u32, Vec<CellIdx>>,
-    /// Every cell with a wide ban.
-    pub(super) wide_cells: Vec<CellIdx>,
+    own_via: HashMap<u32, Vec<CellIdx>>,
+}
+
+/// The bans of all nets with the same track width and clearance, on top of what holds for
+/// every net: between two nets the larger clearance counts, and a wide track needs more
+/// room. Cells ascending, only those where the class changes anything.
+struct RuleClass {
+    width: Nm,
+    clearance: Nm,
+    track: Vec<(CellIdx, u32)>,
+    via: Vec<(CellIdx, u32)>,
+}
+
+/// Is a cell with this ban closed to `net`?
+#[inline]
+fn closed(ban: u32, net: u32) -> bool {
+    ban != NO_OWNER && ban != net
+}
+
+fn mark(ban: &mut [u32], c: CellIdx, v: u32) {
+    let b = &mut ban[c as usize];
+    *b = if *b == NO_OWNER || *b == v { v } else { MULTI };
+}
+
+/// Cells where a via of a net with `clearance` is too close to a pad or to copper from
+/// before routing, into `via`.
+fn via_bans(grid: &RoutingGrid, board: &Board, clearance: Nm, via: &mut [u32]) {
+    let r = &board.rules;
+    let plane = grid.nx * grid.ny;
+    // Through vias span every layer: a pad on any layer bans them on all.
+    let mut all_layers =
+        |c: CellIdx, v: u32| (0..grid.nl).for_each(|l| mark(via, c + l * plane, v));
+    for pad in &board.pads {
+        let v = pad.net.map_or(MULTI, |n| n.0);
+        let clr = pad_clearance(board, pad).max(clearance);
+        for c in grid.cells_near_pad(pad, clr + r.via_diameter / 2, 0) {
+            all_layers(c, v);
+        }
+    }
+    for s in existing_copper(board) {
+        let clr = board.clearance_of(s.net).max(clearance);
+        for (c, _) in grid.cells_near_stroke(&s, clr + r.via_diameter / 2, 0) {
+            all_layers(c, s.net.0);
+        }
+    }
+}
+
+/// Cells where a track `width` wide of a net with `clearance` is too close to a pad, to
+/// copper from before routing, to a keep-out or to the board edge, into `track`.
+fn track_bans(
+    grid: &RoutingGrid,
+    board: &Board,
+    (width, clearance): (Nm, Nm),
+    edge: &[f64],
+    track: &mut [u32],
+) {
+    let r = &board.rules;
+    let plane = grid.nx * grid.ny;
+    for pad in &board.pads {
+        let v = pad.net.map_or(MULTI, |n| n.0);
+        let clr = pad_clearance(board, pad).max(clearance);
+        let keepout = grid.track_keepout(clr + width / 2);
+        for &l in &pad.layers {
+            for c in grid.cells_near_pad(pad, keepout, l.0 as u32) {
+                mark(track, c, v);
+            }
+        }
+    }
+    for s in existing_copper(board) {
+        let clr = board.clearance_of(s.net).max(clearance);
+        let keepout = grid.track_keepout(clr + width / 2);
+        for &l in &s.layers {
+            for (c, _) in grid.cells_near_stroke(&s, keepout, l) {
+                mark(track, c, s.net.0);
+            }
+        }
+    }
+    let keepout = grid.track_keepout(r.clearance + width / 2);
+    for k in board.keepouts.iter().filter(|k| k.tracks) {
+        for l in (0..grid.nl).filter(|&l| k.on_layer(LayerId(l as u8))) {
+            for c in grid.cells_near_keepout(k, keepout, l) {
+                track[c as usize] = MULTI;
+            }
+        }
+    }
+    let margin = grid.track_keepout(r.edge_clearance + width / 2) as f64;
+    for (i, _) in edge.iter().enumerate().filter(|&(_, &d)| d < margin) {
+        for l in 0..grid.nl {
+            track[(i as CellIdx + l * plane) as usize] = MULTI;
+        }
+    }
+}
+
+fn pad_clearance(board: &Board, pad: &Pad) -> Nm {
+    pad.net
+        .map_or(board.rules.clearance, |n| board.clearance_of(n))
+}
+
+fn open_in(bans: &[(CellIdx, u32)], net: NetId, c: CellIdx) -> bool {
+    let at = bans.binary_search_by_key(&c, |b| b.0);
+    at.map_or(true, |i| !closed(bans[i].1, net.0))
 }
 
 impl PadBans {
@@ -61,33 +159,9 @@ impl PadBans {
         fills: &[Fill],
     ) -> Self {
         let r = &board.rules;
-        let max_w = max_track_width(board);
-        let mut via = vec![NO_OWNER; grid.len()];
-        let mut wide = vec![NO_OWNER; if max_w > r.track_width { grid.len() } else { 0 }];
-        let mark = |ban: &mut [u32], c: CellIdx, v: u32| {
-            let b = &mut ban[c as usize];
-            *b = if *b == NO_OWNER || *b == v { v } else { MULTI };
-        };
         let plane = grid.nx * grid.ny;
-        for pad in &board.pads {
-            let v = pad.net.map_or(MULTI, |n| n.0);
-            // TODO(phase 1): use max(pad, routing net) clearance, not only the pad's.
-            let clr = pad.net.map_or(r.clearance, |n| board.clearance_of(n));
-            // Through vias span every layer: a pad on any layer bans them on all.
-            for c in grid.cells_near_pad(pad, clr + r.via_diameter / 2, 0) {
-                for l in 0..grid.nl {
-                    mark(&mut via, c + l * plane, v);
-                }
-            }
-            if !wide.is_empty() {
-                for &l in &pad.layers {
-                    let keepout = grid.track_keepout(clr + max_w / 2);
-                    for c in grid.cells_near_pad(pad, keepout, l.0 as u32) {
-                        mark(&mut wide, c, v);
-                    }
-                }
-            }
-        }
+        let mut via = vec![NO_OWNER; grid.len()];
+        via_bans(grid, board, 0, &mut via);
         // Big pads (thermal pads, tabs) have room for a via.
         let small = |p: &&Pad| {
             let b = p.shape.bbox(p.at);
@@ -119,63 +193,33 @@ impl PadBans {
                 }
             }
         }
-        // Copper from before routing: the same, plus room between the drills of vias, also
-        // of the same net.
-        for s in existing_copper(board) {
-            let clr = board.clearance_of(s.net);
-            for (c, _) in grid.cells_near_stroke(&s, clr + r.via_diameter / 2, 0) {
-                for l in 0..grid.nl {
-                    mark(&mut via, c + l * plane, s.net.0);
-                }
-            }
-            if s.drill > 0 {
-                let d = (s.drill + r.via_drill) / 2 + r.hole_to_hole;
-                for l in 0..grid.nl {
-                    for c in grid.cells_within(s.a, d, l) {
-                        via[c as usize] = MULTI;
-                    }
-                }
-            }
-            if !wide.is_empty() {
-                for &l in &s.layers {
-                    let keepout = grid.track_keepout(clr + max_w / 2);
-                    for (c, _) in grid.cells_near_stroke(&s, keepout, l) {
-                        mark(&mut wide, c, s.net.0);
-                    }
+        // Room between the drills of vias, also of the same net.
+        for s in existing_copper(board).filter(|s| s.drill > 0) {
+            let d = (s.drill + r.via_drill) / 2 + r.hole_to_hole;
+            for l in 0..grid.nl {
+                for c in grid.cells_within(s.a, d, l) {
+                    via[c as usize] = MULTI;
                 }
             }
         }
         for k in &board.keepouts {
-            let layers = || (0..grid.nl).filter(|&l| k.on_layer(LayerId(l as u8)));
             // A through via is on every layer, so one layer of the area is enough.
-            if k.vias && layers().next().is_some() {
+            if k.vias && (0..grid.nl).any(|l| k.on_layer(LayerId(l as u8))) {
                 for c in grid.cells_near_keepout(k, r.clearance + r.via_diameter / 2, 0) {
                     for l in 0..grid.nl {
                         via[(c + l * plane) as usize] = MULTI;
                     }
                 }
             }
-            if k.tracks && !wide.is_empty() {
-                let keepout = grid.track_keepout(r.clearance + max_w / 2);
-                for l in layers() {
-                    for c in grid.cells_near_keepout(k, keepout, l) {
-                        wide[c as usize] = MULTI;
-                    }
-                }
-            }
         }
-        // Board edge: vias and wide tracks keep `edge_clearance` from it, for every net.
+        // Board edge: vias keep `edge_clearance` from it, for every net.
         let edge = grid.edge_distances(board);
         let via_edge = (r.edge_clearance + r.via_diameter / 2) as f64;
-        let wide_edge = grid.track_keepout(r.edge_clearance + max_w / 2) as f64;
         for (i, &d) in edge.iter().enumerate() {
             for l in 0..grid.nl {
                 let c = i as CellIdx + l * plane;
                 if d < via_edge {
                     via[c as usize] = MULTI;
-                }
-                if !wide.is_empty() && d < wide_edge {
-                    wide[c as usize] = MULTI;
                 }
             }
         }
@@ -185,16 +229,72 @@ impl PadBans {
                 own_via.entry(v).or_default().push(c as CellIdx);
             }
         }
-        let wide_cells = (0..wide.len() as CellIdx)
-            .filter(|&c| wide[c as usize] != NO_OWNER)
-            .collect();
+        // The grid and `via` keep the clearance of the obstacle's net, for the default
+        // width. That is enough for a net unless it is wider or asks for more clearance
+        // than some obstacle.
+        let least = (board.pads.iter().map(|p| pad_clearance(board, p)))
+            .chain(existing_copper(board).map(|s| board.clearance_of(s.net)))
+            .fold(r.clearance, Nm::min);
+        let mut classes: Vec<RuleClass> = Vec::new();
+        let mut class_of = HashMap::new();
+        for net in &board.nets {
+            let (width, clearance) = (board.track_width_of(net.id), board.clearance_of(net.id));
+            if width <= r.track_width && clearance <= least {
+                continue;
+            }
+            let same = |c: &RuleClass| (c.width, c.clearance) == (width, clearance);
+            let k = classes.iter().position(same).unwrap_or_else(|| {
+                let mut ban = vec![NO_OWNER; grid.len()];
+                track_bans(grid, board, (width, clearance), &edge, &mut ban);
+                // Not where the grid says the same already.
+                let track = (0..).zip(ban.iter().copied());
+                let track = track.filter(|&(c, v)| {
+                    let c = c as usize;
+                    v != NO_OWNER && grid.cost[c] != BLOCKED && grid.owner[c] != v
+                });
+                let track = track.collect();
+                let mut more = Vec::new();
+                if clearance > least {
+                    ban.fill(NO_OWNER);
+                    via_bans(grid, board, clearance, &mut ban);
+                    let cells = (0..).zip(ban.iter().copied().zip(via.iter().copied()));
+                    more = cells
+                        .filter(|&(_, (v, base))| v != NO_OWNER && v != base && base != MULTI)
+                        .map(|(c, (v, _))| (c, v))
+                        .collect();
+                }
+                classes.push(RuleClass {
+                    width,
+                    clearance,
+                    track,
+                    via: more,
+                });
+                classes.len() - 1
+            });
+            class_of.insert(net.id.0, k);
+        }
         Self {
             via,
-            wide,
+            classes,
+            class_of,
             via_extra,
             own_via,
-            wide_cells,
         }
+    }
+
+    fn class(&self, net: u32) -> Option<&RuleClass> {
+        self.class_of.get(&net).map(|&k| &self.classes[k])
+    }
+
+    /// May the centre line of `net` be in `c`, as far as the bans go?
+    pub(super) fn track_ok(&self, net: NetId, c: CellIdx) -> bool {
+        self.class(net.0).is_none_or(|k| open_in(&k.track, net, c))
+    }
+
+    /// May `net` have a via in `c`, as far as the bans go?
+    pub(super) fn via_ok(&self, net: NetId, c: CellIdx) -> bool {
+        !closed(self.via[c as usize], net.0)
+            && self.class(net.0).is_none_or(|k| open_in(&k.via, net, c))
     }
 }
 
@@ -202,70 +302,68 @@ impl Congestion {
     /// No copper yet; writes the initial effective costs into `grid`, whose `cost` so far
     /// is the base cost.
     pub(super) fn new(grid: &mut RoutingGrid, bans: PadBans, present: f32) -> Self {
+        let dense = if bans.classes.is_empty() {
+            0
+        } else {
+            grid.len()
+        };
         let cong = Self {
             base: grid.cost.clone(),
             history: vec![0.0; grid.len()],
             occ: vec![0; grid.len()],
             vocc: vec![0; grid.len()],
             present,
-            bans,
+            bans: Arc::new(bans),
             cur: NO_OWNER,
-            cur_wide: false,
+            cur_track: vec![NO_OWNER; dense],
+            cur_via: vec![NO_OWNER; dense],
         };
         cong.refresh_all(grid);
         cong
     }
 
     /// Show the board as `net` sees it: without its own copper, its own pad bans lifted
-    /// and, for a wide net, the wide bans in force. Undone by [`Self::put_back`]; between
-    /// the two, only read.
-    pub(super) fn lift(&mut self, grid: &mut RoutingGrid, board: &Board, net: &NetState) {
+    /// and the bans of its rule class in force. Undone by [`Self::put_back`]; between the
+    /// two, only read.
+    pub(super) fn lift(&mut self, grid: &mut RoutingGrid, net: &NetState) {
         self.add(grid, net, -1);
-        let wide = board.track_width_of(net.id) > board.rules.track_width;
-        self.begin(grid, net.id, wide);
+        self.cur = net.id.0;
+        self.refresh_bans(grid, net.id.0, true);
     }
 
     /// Undo [`Self::lift`] of `net`.
     pub(super) fn put_back(&mut self, grid: &mut RoutingGrid, net: &NetState) {
         debug_assert_eq!(self.cur, net.id.0, "put back a net that was not lifted");
-        self.end(grid);
+        self.cur = NO_OWNER;
+        self.refresh_bans(grid, net.id.0, false);
         self.add(grid, net, 1);
     }
 
-    /// Lift `net`'s own pad bans (and apply wide bans if `wide`) for the next search.
-    fn begin(&mut self, grid: &mut RoutingGrid, net: NetId, wide: bool) {
-        (self.cur, self.cur_wide) = (net.0, wide && !self.bans.wide.is_empty());
-        self.refresh_bans(grid, net.0, self.cur_wide);
-    }
-
-    fn end(&mut self, grid: &mut RoutingGrid) {
-        let net = self.cur;
-        let was_wide = self.cur_wide;
-        (self.cur, self.cur_wide) = (NO_OWNER, false);
-        self.refresh_bans(grid, net, was_wide);
-    }
-
-    /// Recompute the cells whose cost depends on `net`'s bans (and the wide bans).
-    fn refresh_bans(&self, grid: &mut RoutingGrid, net: u32, wide: bool) {
-        for &c in self.bans.own_via.get(&net).into_iter().flatten() {
-            self.update(grid, c as usize);
-        }
-        if wide {
-            for &c in &self.bans.wide_cells {
+    /// Put the bans of `net`'s rule class in force (or out of it) and recompute the cells
+    /// whose cost depends on them or on `net`'s own bans.
+    fn refresh_bans(&mut self, grid: &mut RoutingGrid, net: u32, on: bool) {
+        let bans = self.bans.clone();
+        if let Some(class) = bans.class(net) {
+            for &(c, v) in &class.track {
+                self.cur_track[c as usize] = if on { v } else { NO_OWNER };
+            }
+            for &(c, v) in &class.via {
+                self.cur_via[c as usize] = if on { v } else { NO_OWNER };
+            }
+            for &(c, _) in class.track.iter().chain(&class.via) {
                 self.update(grid, c as usize);
             }
         }
-    }
-
-    #[inline]
-    fn banned(&self, ban: &[u32], c: usize) -> bool {
-        let b = ban[c];
-        b != NO_OWNER && b != self.cur
+        for &c in bans.own_via.get(&net).into_iter().flatten() {
+            self.update(grid, c as usize);
+        }
     }
 
     #[inline]
     fn update(&self, grid: &mut RoutingGrid, c: usize) {
-        if self.base[c] == BLOCKED || (self.cur_wide && self.banned(&self.bans.wide, c)) {
+        // The class bans of the net being routed; none without classes.
+        let class = |ban: &[u32]| ban.get(c).is_some_and(|&b| closed(b, self.cur));
+        if self.base[c] == BLOCKED || class(&self.cur_track) {
             grid.cost[c] = BLOCKED;
             return;
         }
@@ -274,7 +372,7 @@ impl Congestion {
         // Never below SCALE: `WaveRequest::min_step` (A*) relies on it.
         grid.cost[c] = v.clamp(SCALE, MAX_CELL_COST) as u32;
         let vp = SCALE * h * self.present * self.vocc[c] as f32;
-        grid.via_penalty[c] = if self.banned(&self.bans.via, c) {
+        grid.via_penalty[c] = if closed(self.bans.via[c], self.cur) || class(&self.cur_via) {
             INF
         } else {
             let extra = self.bans.via_extra.get(c).copied().unwrap_or(0);

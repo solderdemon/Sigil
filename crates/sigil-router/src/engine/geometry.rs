@@ -2,11 +2,7 @@
 
 use sigil_core::{Board, LayerId, NetId, Nm, Point, Track, Via};
 
-use super::{
-    escape::{self, Escape},
-    nets::max_track_width,
-    options::RouteResult,
-};
+use super::{escape, nets::NetState, options::RouteResult};
 use crate::{
     CellIdx, DistanceField, RoutingGrid, WaveRequest,
     grid::Stroke,
@@ -117,26 +113,19 @@ fn backtrace_states(
     path
 }
 
-/// `(track footprint, via footprint, via cells)` of a routed net; see the module docs.
-/// The used `escapes` are part of the tracks.
+/// `(track footprint, via footprint, via cells)` of `net` routed along `paths`; see the
+/// module docs. The used escapes are part of the tracks.
 /// Exact on the grid: a cell is in a footprint iff its centre is strictly closer than the
 /// required centre-to-centre distance.
 pub(super) fn footprints(
     grid: &RoutingGrid,
     board: &Board,
-    net: NetId,
+    net: &NetState,
     paths: &[Vec<CellIdx>],
-    escapes: &[Escape],
 ) -> (Vec<CellIdx>, Vec<CellIdx>, Vec<CellIdx>) {
     let r = &board.rules;
-    let (w, clr) = (board.track_width_of(net), board.clearance_of(net));
-    // A thin net next to a wide one is caught by the wide net's footprint; two wide nets
-    // only if the wide footprint assumes the widest neighbour.
-    let other_w = if w > r.track_width {
-        max_track_width(board)
-    } else {
-        r.track_width
-    };
+    let (w, clr) = (board.track_width_of(net.id), board.clearance_of(net.id));
+    let other_w = net.neighbour_width;
     // Centre-to-centre distances that must be kept.
     let track_track = w / 2 + clr + other_w / 2;
     let via_track = r.via_diameter / 2 + clr + other_w / 2; // our via ↔ their track
@@ -186,9 +175,9 @@ pub(super) fn footprints(
             }
         }
     }
-    for t in escape::used(escapes, paths).flat_map(|e| &e.tracks) {
+    for t in escape::used(&net.escapes, paths).flat_map(|e| &e.tracks) {
         let s = Stroke {
-            net,
+            net: net.id,
             a: t.start,
             b: t.end,
             width: 0,

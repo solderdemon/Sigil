@@ -63,12 +63,13 @@ Order matters: each step unblocks the next.
    - [x] Net-class track width/clearance in claim + emitted geometry
    - [x] Fine-pitch pads between grid lines: exact escapes ([ADR-0009](docs/adr/0009-fine-pitch-escapes.md))
    - [ ] Neck-down: wide nets at pins too tight for their width
-   - [ ] Clearance to pads: the larger of the pad's and the routing net's class (now only the
-         pad's: 11 violations on Freerouting's Issue217 board, 3 on Issue039)
+   - [x] The larger clearance of two nets counts, bans per rule class
+         ([ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
+   - [ ] Boards that do not converge (Issue039: 4–22 of 74 nets open, depending on the seed)
    - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
    - [ ] Pads on or over the board edge (Issue110): cannot be reached
-   - [ ] Copper-to-edge default: KiCad checks 0.5 mm, Sigil keeps 0.3 mm (DSN has no rule);
-         m68k has 1–4 such errors in KiCad
+   - [x] Copper-to-edge: `--edge-clearance-mm` (the DSN has no rule). Default stays 0.3 mm;
+         KiCad's 0.5 mm as the default would leave 3 more nets open on the dev boards
    - [x] Wide (power) tracks: pad keep-outs per net width (hard), wide-vs-wide footprints
    - [x] Vias keep `clearance + via radius` from other nets' pads (hard, all layers)
    - [x] Net-less pads get a clearance ring; pad rings use the exact pad shape and a
@@ -473,3 +474,14 @@ Order matters: each step unblocks the next.
   the DSN has no zone settings, so the fill must assume KiCad's defaults. KiCad also reports
   10–20 edge errors there: its board asks for more than our 0.3 mm edge clearance, which the
   DSN does not carry either. Next: edge clearance as a CLI option, open items above.
+- 2026-12-15 — Clearance between net classes (ADR-0011), `--edge-clearance-mm`, and a way to see
+  whether a change is general: `scripts/corpus.py` runs 199 boards of the Freerouting
+  repository, split into dev and holdout by a hash (holdout: totals only, never tuned on; not
+  quite untouched, some of these boards were run before the split existed). Both runs, old →
+  new: dev 1 902 → 1 738 violations, 9 boards better, 1 worse; holdout 3 better, 0 worse; z80
+  and m68k byte-identical. The worse one, Issue039, is noise: over 16 seeds 10.7 → 11.2 open
+  nets, 3.0 → 0 violations. What the router itself adds now: no clearance violation on any
+  board; via rings too small on 3 dev boards, as their padstacks say. KiCad 10 on m68k with
+  `--edge-clearance-mm 0.5`: 0 errors (was 1 edge error), also with `-a 10` (175 vias). GPU = CPU on
+  Issue217. Sobering: only 85 of 113 dev and 50 of 74 holdout boards are complete without a
+  new fault, while z80 and m68k have been perfect for days. Next: the incomplete boards.

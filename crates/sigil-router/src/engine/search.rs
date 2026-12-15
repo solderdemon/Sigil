@@ -1,6 +1,6 @@
 //! Searches of one net: requests, windows and tree growth.
 
-use sigil_core::{Board, NetId};
+use sigil_core::NetId;
 
 use super::{
     Router, SCALE, congestion::Congestion, geometry::backtrace, nets::NetState,
@@ -51,13 +51,12 @@ impl<S: WavefrontSolver> Router<S> {
     pub(super) async fn search_net(
         &mut self,
         grid: &mut RoutingGrid,
-        board: &Board,
         cong: &mut Congestion,
         net: &NetState,
         search: Search,
     ) -> Spec {
         let mut out = RouteResult::default();
-        cong.lift(grid, board, net);
+        cong.lift(grid, net);
         let paths = self.route_net(grid, net, search, &mut out).await;
         cong.put_back(grid, net);
         Spec { paths, out }

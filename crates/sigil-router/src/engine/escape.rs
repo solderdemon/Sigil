@@ -49,8 +49,7 @@ pub(super) fn escapes(
     let mut index: Option<ClearanceIndex> = None;
     for (k, pad) in board.pads.iter().enumerate() {
         let Some(net) = pad.net else { continue };
-        let wide = !bans.wide.is_empty() && board.track_width_of(net) > board.rules.track_width;
-        let open = |c| open(grid, bans, net, wide, c);
+        let open = |c| open(grid, bans, net, c);
         if pad.layers.iter().any(|&l| open(grid.cell_of(pad.at, l))) {
             continue;
         }
@@ -75,10 +74,9 @@ pub(super) fn escapes(
 
 /// Can `net` get from `start` out of its own pad rings: to a free cell, or to one where it
 /// may place a via?
-fn open(grid: &RoutingGrid, bans: &PadBans, net: NetId, wide: bool, start: CellIdx) -> bool {
+fn open(grid: &RoutingGrid, bans: &PadBans, net: NetId, start: CellIdx) -> bool {
     let plane = grid.nx * grid.ny;
-    let own = |ban: u32| ban == NO_OWNER || ban == net.0;
-    let usable = |c: CellIdx| grid.passable(c, net.0) && (!wide || own(bans.wide[c as usize]));
+    let usable = |c: CellIdx| grid.passable(c, net.0) && bans.track_ok(net, c);
     if !usable(start) {
         return false;
     }
@@ -86,8 +84,8 @@ fn open(grid: &RoutingGrid, bans: &PadBans, net: NetId, wide: bool, start: CellI
     let mut queue = VecDeque::from([start]);
     while let Some(c) = queue.pop_front() {
         let (x, y, l) = grid.coords(c);
-        let via = own(bans.via[c as usize])
-            && (0..grid.nl).any(|o| o != l && usable(c % plane + o * plane));
+        let via =
+            bans.via_ok(net, c) && (0..grid.nl).any(|o| o != l && usable(c % plane + o * plane));
         if via || grid.owner[c as usize] == NO_OWNER {
             return true;
         }

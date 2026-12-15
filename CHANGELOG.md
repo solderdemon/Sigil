@@ -4,7 +4,13 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+### Fixed
+- `routeJson`: a net with a larger `clearance` than its neighbours keeps it from their pads,
+  too (ADR-0011). Boards where all nets have the same clearance and at most one width besides
+  the default route as before.
+
 ### Added
+- CLI: `--edge-clearance-mm` for `route` and `bench` (JSON boards: `rules.edge_clearance`).
 - Sigil JSON: optional `planes` (copper zones: `net`, `layer`, `outline`, `holes`; ADR-0010)
   and `rules.plane_clearance` / `rules.thermal_gap` (default 0.5 mm). `dsnToJson` fills
   `planes`; `routeJson` connects nets to planes on layers of kind `plane` and draws no

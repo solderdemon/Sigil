@@ -120,9 +120,7 @@ impl<S: WavefrontSolver> Router<S> {
         let lockstep = self.solver.batched();
         let mut found = Vec::with_capacity(chunk.len());
         if lockstep {
-            found = self
-                .route_lockstep(grid, board, nets, cong, chunk, out)
-                .await?;
+            found = self.route_lockstep(grid, nets, cong, chunk, out).await?;
         }
         for &k in chunk.iter().filter(|_| !lockstep) {
             let search = Search {
@@ -130,7 +128,7 @@ impl<S: WavefrontSolver> Router<S> {
                 margin: nets[k].margin,
                 pathfinder: true,
             };
-            let spec = self.search_net(grid, board, cong, &nets[k], search).await;
+            let spec = self.search_net(grid, cong, &nets[k], search).await;
             spec.count_in(out);
             found.push(spec.paths?);
         }

@@ -50,6 +50,10 @@ sigil-router  ←  sigil-gpu
    change (`sigil bench <dsn>`) and add a row to the progress table in its README.
    The built-in DRC (`sigil_core::drc`) is the judge: a router change that leaves DRC
    violations or unconnected connections on z80 is a regression, whatever the router says.
+9. **Do not fit the router to two boards.** Run `scripts/corpus.py` over many third-party
+   boards (e.g. the `fixtures/` of the Freerouting repository) before and after a router
+   change. Debug and tune on the *dev* set only; a change counts as better if the *holdout*
+   totals agree. One seed on one board is noise: compare several `--seed`s.
 
 ## Verify before you say "done"
 
