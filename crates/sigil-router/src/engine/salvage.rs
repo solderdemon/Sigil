@@ -13,6 +13,8 @@ use super::{
     nets::{Found, NetState, install},
     options::RouteResult,
     search::Search,
+    shove::{Goal, Move, loose_ends},
+    workers::Worker,
 };
 use crate::{CellIdx, RouteError, RoutingGrid, WavefrontSolver};
 
@@ -77,6 +79,7 @@ struct Item {
 impl<S: WavefrontSolver> Router<S> {
     /// Make the routing conflict-free: take out as few connections as possible, then try
     /// to route their nets again with everybody else's copper as walls.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn salvage(
         &mut self,
         grid: &mut RoutingGrid,
@@ -84,6 +87,7 @@ impl<S: WavefrontSolver> Router<S> {
         nets: &mut [NetState],
         conflicted: &[bool],
         cong: &mut Congestion,
+        workers: &mut [Worker],
         out: &mut RouteResult,
     ) -> Result<(), RouteError> {
         out.conflicts = 0;
@@ -152,6 +156,28 @@ impl<S: WavefrontSolver> Router<S> {
         }
         cong.hard = false;
         cong.refresh_all(grid);
+        let around = missing(nets, &lost);
+        let goal = Goal {
+            search_via: self.options.via_cost,
+            via_value: self.options.via_cost as f64,
+            present: 50.0,
+            // More than in the clean-up: there are few of these moves, and they count more.
+            max_searches: 100,
+            max_nets: 30,
+        };
+        for _ in 0..self.options.push_passes {
+            let mut moves = Vec::new();
+            for &(k, _) in lost.iter().filter(|&&(k, open)| nets[k].open > open) {
+                let ends = loose_ends(&nets[k]);
+                moves.extend(ends.into_iter().map(|c| Move::Join(k, c)));
+            }
+            let taken = self
+                .push_all(grid, board, nets, cong, workers, moves, goal, out)
+                .await?;
+            if taken == 0 {
+                break;
+            }
+        }
         let left = missing(nets, &lost);
         out.conflicts = lost
             .iter()
@@ -160,7 +186,8 @@ impl<S: WavefrontSolver> Router<S> {
         info!(
             nets = lost.len(),
             connections = given_up,
-            rerouted = given_up - left,
+            rerouted = given_up - around,
+            pushed = around - left,
             "conflicts salvaged"
         );
         Ok(())
@@ -169,7 +196,7 @@ impl<S: WavefrontSolver> Router<S> {
 
 /// The paths of `net` that `keep` says, without those that then end in the open (on a path
 /// that is gone).
-fn prune(net: &NetState, keep: impl Fn(usize) -> bool) -> Found {
+pub(super) fn prune(net: &NetState, keep: impl Fn(usize) -> bool) -> Found {
     let mut copper: HashSet<CellIdx> = net.terminals.iter().flatten().copied().collect();
     let mut found = Found {
         paths: Vec::new(),

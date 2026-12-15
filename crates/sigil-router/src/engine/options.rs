@@ -97,6 +97,9 @@ pub struct RouteOptions {
     /// Clean-up also takes a reroute with as many vias and a shorter path, and visits
     /// nets without vias: Freerouting-style optimisation against fixed copper.
     pub cleanup_length: bool,
+    /// Passes of moves that push other nets aside (ADR-0013): for connections given up to
+    /// a conflict, and in the clean-up. `0` = other nets' copper stays where it is.
+    pub push_passes: u32,
 }
 
 impl Default for RouteOptions {
@@ -131,6 +134,7 @@ impl Default for RouteOptions {
             seed: 0,
             smooth: true,
             cleanup_length: true,
+            push_passes: 4,
         }
     }
 }

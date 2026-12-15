@@ -5,6 +5,9 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Changed
+- Routing results differ from before: nets push each other aside in the clean-up, for 5–20 %
+  fewer vias at about 1.5× the time (ADR-0013). Rust: `RouteOptions::push_passes`, CLI:
+  `--push-passes`; `0` gives the old result.
 - `routeJson` returns the copper of nets that could be routed only in part, and gives up
   single connections instead of whole nets when a conflict cannot be solved (ADR-0012). Use
   `drcJson` (`unconnected`) to see whether something is missing. Boards that were routed

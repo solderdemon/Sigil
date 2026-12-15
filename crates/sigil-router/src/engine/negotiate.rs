@@ -108,7 +108,7 @@ impl<S: WavefrontSolver> Router<S> {
                 .min(self.options.present_max.max(cong.present));
             cong.refresh_all(grid);
         }
-        self.salvage(grid, board, nets, &conflicted, cong, out)
+        self.salvage(grid, board, nets, &conflicted, cong, workers, out)
             .await
     }
 

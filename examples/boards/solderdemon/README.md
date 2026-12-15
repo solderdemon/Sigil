@@ -54,6 +54,7 @@ against (via count, total length, DRC).
 | 2026-12-15 | 0.1 copper planes | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.3 s | — | ADR-0010; identical copper on both boards (no planes and no SMD pads in them); m68k 215 vias, 26 431 mm, 9.3 s |
 | 2026-12-15 | 0.1 clearance per net class | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.4 s | — | ADR-0011; byte-identical on both boards (one clearance for all nets). With `--edge-clearance-mm 0.5`: z80 220 vias, `-a 10` 177 vias, 9 244 mm; m68k 216 vias, `-a 10` 175 vias, 26 234 mm, 0 errors in KiCad |
 | 2026-12-15 | 0.1 incomplete boards | **95/95** | **0 / 0 / 0 err / 0 warn** | 220 | 9 571 mm | 2.4 s | — | ADR-0012; byte-identical on both boards (m68k 9.4 s): they converge before the new bound matters. Third-party boards: open connections 1 731 → 384 (dev), 1 940 → 821 (holdout) |
+| 2026-12-15 | 0.1 nets push each other aside | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.9 s | 47.2 s | ADR-0013; mean over 7 seeds 173 vias (was 216). `-a 10`: **154 vias, 9 311 mm, score 0.902**, 24.0 s. m68k default 151 vias, 26 508 mm, 14.4 s; `-a 10` 146 vias, 26 611 mm, 118 s. CPU = GPU. Third-party boards: −5…−11 % vias, none worse |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

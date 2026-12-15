@@ -68,7 +68,9 @@ Order matters: each step unblocks the next.
          ([ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
    - [x] Boards that do not converge: bounded `present`, single connections given up instead of
          nets ([ADR-0012](docs/adr/0012-incomplete-routings.md))
-   - [ ] Salvage that may also move neighbours; time on boards that stall (Issue103: 125 s)
+   - [x] Salvage that may also move neighbours ([ADR-0013](docs/adr/0013-pushing-nets-aside.md))
+   - [ ] Time on boards that stall (Issue103: ~2 min)
+   - [ ] Pads without any way out: most of what is still open on the dev boards (RoyalBlue54L, Box0, bm11)
    - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
    - [x] Pads on or over the board edge (Issue110): reached at the inner part of their copper
    - [x] Copper-to-edge: `--edge-clearance-mm` (the DSN has no rule). Default stays 0.3 mm;
@@ -102,7 +104,7 @@ Order matters: each step unblocks the next.
    - [x] Quality: bend cost (opt-in, ADR-0004)
    - [x] Clean-up also takes shorter paths with as many vias, on every net (default;
          `--no-cleanup-length`)
-   - [ ] Quality: clean-up that may also move neighbours
+   - [x] Quality: clean-up that may also move neighbours (ADR-0013)
    - [x] Via counts swing ±15 % with any change of tie-breaking: restarts with seeded net
          orders (`--seed`, `--attempts N`, `sigil_router::optimize`), best by
          `quality::best`, attempts in parallel threads in the CLI
@@ -502,3 +504,15 @@ Order matters: each step unblocks the next.
   off the board, overlapping pads) or need panel support. Learned: neck-down showed that smoothing gave a
   whole chain the width of its first track (fixed). Next: what is left on dev is Issue103 (28),
   RoyalBlue54L (23), and a few each on bm05, bm10, bm11, Box0.
+- 2026-12-15 — Nets push each other aside (ADR-0013, `engine::shove`, `--push-passes`), in the
+  clean-up and for connections given up to a conflict. Mean vias z80 216 → 173 (7 seeds), m68k
+  204 → 161 (4 seeds); `-a 10`: z80 **154 vias, 9 311 mm, score 0.902** (24 s), m68k **146 vias**,
+  26 611 mm (118 s; length +1.6 %). Corpus, seeds 0 and 1: dev −11 / −9 % vias, 5 and 9 boards better,
+  0 worse; holdout −5 / −5 % vias, 2 and 0 better, 0 worse. All DRC clean, GPU = CPU on z80 (SES
+  byte-identical), 1 thread = 10. Price: single runs ~1.5× slower (z80 3.9 s, m68k 14.4 s).
+  Learned: repair only the paths in the way, not the pushed net; the price of foreign copper
+  decides everything (too low: every move fails at the limit). The first version made one holdout
+  board worse in each seed: presumably moved vias that cut planes, since the router itself saw nothing
+  missing; the clean-up now checks that and falls back. Open connections hardly moved (dev 356 → 353):
+  the conflicts were only a small part of them, the rest are pads without any way out. Not checked:
+  KiCad's DRC on the new results, time in the browser. Next: those pads, time on boards that stall.

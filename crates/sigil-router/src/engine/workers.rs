@@ -9,7 +9,7 @@ use super::{
     Router,
     congestion::Congestion,
     nets::{NetState, install},
-    options::{RouteOptions, RouteResult},
+    options::RouteResult,
     search::{Search, Spec},
 };
 use crate::{
@@ -25,8 +25,6 @@ pub(super) struct Worker {
     pub(super) solver: Box<dyn SyncSolver>,
     /// Entries of the iteration's commit log already replayed.
     pub(super) applied: usize,
-    /// Results of the current batch: (position in the batch, result).
-    pub(super) done: Vec<(usize, Spec)>,
 }
 
 /// Copy the main state into every worker and reset their commit-log position.
@@ -51,18 +49,6 @@ impl Worker {
         }
         self.applied = log.len();
     }
-
-    /// Search `net` against the copy, which is as before on return.
-    fn route(&mut self, opts: &RouteOptions, net: &NetState, search: Search) -> Spec {
-        let mut router = Router {
-            solver: Fork {
-                inner: &mut *self.solver,
-            },
-            options: opts.clone(),
-            executor: None,
-        };
-        block_ready(router.search_net(&mut self.grid, &mut self.cong, net, search))
-    }
 }
 
 impl<S: WavefrontSolver> Router<S> {
@@ -82,7 +68,6 @@ impl<S: WavefrontSolver> Router<S> {
                     cong: cong.clone(),
                     solver,
                     applied: 0,
-                    done: Vec::new(),
                 });
             }
         }
@@ -134,38 +119,61 @@ impl<S: WavefrontSolver> Router<S> {
         search: Search,
         own_margin: bool,
     ) -> Vec<Spec> {
+        self.on_workers(chunk.len(), workers, log, |router, grid, cong, i| {
+            let net = &nets[chunk[i]];
+            let mut search = search;
+            if own_margin {
+                search.margin = net.margin;
+            }
+            block_ready(router.search_net(grid, cong, net, search))
+        })
+    }
+
+    /// Run `job` for `0..jobs` on `workers`, each with its copy of the state brought up to
+    /// `log`; results in order. `job` must leave the copy as it was.
+    pub(super) fn on_workers<T: Send>(
+        &self,
+        jobs: usize,
+        workers: &mut [Worker],
+        log: &[[Vec<CellIdx>; 4]],
+        job: impl Fn(&mut Router<Fork<'_>>, &mut RoutingGrid, &mut Congestion, usize) -> T + Sync,
+    ) -> Vec<T> {
         let exec = self
             .executor
             .clone()
             .expect("workers exist only with an executor");
+        let mut done: Vec<Vec<(usize, T)>> = workers.iter().map(|_| Vec::new()).collect();
         {
             let next = AtomicUsize::new(0);
-            let (opts, next) = (&self.options, &next);
+            let (opts, next, job) = (&self.options, &next, &job);
             let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = workers
                 .iter_mut()
-                .take(chunk.len())
-                .map(|w| {
+                .zip(&mut done)
+                .take(jobs)
+                .map(|(w, done)| {
                     Box::new(move || {
                         w.replay(log);
+                        let mut router = Router {
+                            solver: Fork {
+                                inner: &mut *w.solver,
+                            },
+                            options: opts.clone(),
+                            executor: None,
+                        };
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&k) = chunk.get(i) else { break };
-                            let net = &nets[k];
-                            let mut search = search;
-                            if own_margin {
-                                search.margin = net.margin;
+                            if i >= jobs {
+                                break;
                             }
-                            let spec = w.route(opts, net, search);
-                            w.done.push((i, spec));
+                            done.push((i, job(&mut router, &mut w.grid, &mut w.cong, i)));
                         }
                     }) as Box<dyn FnOnce() + Send + '_>
                 })
                 .collect();
             exec.run(tasks);
         }
-        let mut results: Vec<(usize, Spec)> =
-            workers.iter_mut().flat_map(|w| w.done.drain(..)).collect();
+        let mut results: Vec<(usize, T)> = done.into_iter().flatten().collect();
         results.sort_unstable_by_key(|r| r.0);
-        results.into_iter().map(|(_, spec)| spec).collect()
+        results.into_iter().map(|(_, r)| r).collect()
     }
 }

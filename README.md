@@ -48,13 +48,13 @@ Benchmark: the real 2-layer [SolderDemon Z80 mainboard](examples/boards/solderde
 | Router | Unconnected | DRC | Vias | Length | Time |
 |---|:-:|:-:|--:|--:|--:|
 | Freerouting 2.4.1 (`-mp 40`) | 0 | 0 | 194 | 9 220 mm | 210.8 s |
-| **Sigil**, CPU, default | 0 | 0 | 213 | 9 371 mm | **2.2 s** |
-| **Sigil**, CPU, `--attempts 10` | 0 | 0 | **181** | **9 203 mm** | 14.9 s |
+| **Sigil**, CPU, default | 0 | 0 | 196 | 9 506 mm | **3.9 s** |
+| **Sigil**, CPU, `--attempts 10` | 0 | 0 | **154** | 9 311 mm | 24.0 s |
 
-With 10 attempts Sigil beats Freerouting on both vias and length (quality score 0.966,
-where 1.0 = as good as Freerouting). The default run uses all CPU cores; the GPU backend
-(`-b gpu`) takes 34.4 s for now. The 4-layer `m68k-030-cpu` board routes completely too
-(139/139 nets, DRC clean) in 9.3 s.
+With 10 attempts Sigil needs 21 % fewer vias than Freerouting for 1 % more length (quality
+score 0.902, where 1.0 = as good as Freerouting, lower is better). The default run uses all CPU cores; the GPU backend
+(`-b gpu`) takes 47.2 s for now. The 4-layer `m68k-030-cpu` board routes completely too
+(139/139 nets, DRC clean) in 14.4 s.
 
 Full history: [progress table](examples/boards/solderdemon/README.md#sigil-progress).
 

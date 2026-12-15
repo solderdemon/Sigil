@@ -75,13 +75,19 @@ centre line in someone else's track footprint and no via in someone else's via f
 
 If it does not converge, `salvage` takes out single connections until no conflict is left
 and searches them again with all other copper as walls; pads that cannot be reached are left
-out and the rest of their net is routed ([ADR-0012](adr/0012-incomplete-routings.md)).
+out and the rest of their net is routed ([ADR-0012](adr/0012-incomplete-routings.md)). What is
+still missing may push other nets aside (`shove`, below).
 
 Via clean-up (after that): `present` is raised to the cap so foreign footprints are
 effectively walls; each net with vias (most first) is rerouted with `cleanup_via_cost` and
 kept only if it has fewer vias and is conflict-free in both directions (its line/vias
 outside others' footprints, others' lines/vias outside its new footprints). Repeated
 until a pass removes nothing (at most `cleanup_passes`).
+
+Then `shove` tries each net with vias with foreign copper as a cost instead of a wall; the
+nets in its way are repaired and may push others in turn. The whole move is committed only if
+it ends without a conflict and the nets together are better off
+([ADR-0013](adr/0013-pushing-nets-aside.md)).
 
 Pad keep-outs that depend on who is routing are hard and lifted only for the pad's own
 net while it is being routed: `via_penalty = INF` within `clearance + via radius` of a pad

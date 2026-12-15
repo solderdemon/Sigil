@@ -4,7 +4,14 @@ use std::sync::Arc;
 
 use sigil_core::{Board, LayerId, Net, NetId, Pad, PadShape, Point, Rect, Track, drc, mm};
 
-use super::{RouteOptions, RouteResult, Router, search::spanning_tree};
+use super::{
+    RouteOptions, RouteResult, Router,
+    congestion::{Congestion, PadBans},
+    nets::{install, net_states},
+    prepare_grid,
+    search::{Search, spanning_tree},
+    shove::{Goal, Move, loose_ends},
+};
 use crate::{CpuSolver, RoutingGrid, parallel::Executor};
 
 fn pad(x: f64, y: f64, net: u32, layer: u8) -> Pad {
@@ -998,4 +1005,76 @@ fn pads_over_the_edge_are_reached_inside() {
         };
     }
     assert_open(&b, RouteOptions::default(), &[], 0);
+}
+
+/// Net 2 runs from edge to edge between the pads of net 1, which is open. Joining net 1
+/// pushes net 2 around one of the pads if there is room; if there is none, nothing changes.
+#[test]
+fn a_connection_pushes_another_net_aside() {
+    for way_around in [true, false] {
+        let mut b = board(1);
+        b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+        let (left, right) = if way_around { (4.0, 16.0) } else { (0.8, 19.2) };
+        b.pads = vec![
+            pad(left, 10.0, 1, 0),
+            pad(right, 10.0, 1, 0),
+            pad(10.0, 0.8, 2, 0),
+            pad(10.0, 19.2, 2, 0),
+        ];
+        let options = RouteOptions::default();
+        let mut grid = prepare_grid(&b, &options, "cpu").unwrap();
+        let bans = PadBans::new(&grid, &b, &options, &[]);
+        let mut nets = net_states(&grid, &b, &bans, &options, &[]);
+        let mut cong = Congestion::new(&mut grid, bans, options.present_factor);
+        let mut router = Router::new(CpuSolver::default(), options);
+        let at = |id| nets.iter().position(|n| n.id == NetId(id)).unwrap();
+        let (one, two) = (at(1), at(2));
+        let search = Search {
+            via_cost: 30,
+            margin: None,
+            pathfinder: false,
+        };
+        let straight =
+            pollster::block_on(router.search_net(&mut grid, &mut cong, &nets[two], search));
+        let straight = straight.found.unwrap();
+        install(&mut grid, &b, &mut cong, &mut nets[two], Some(straight));
+        (nets[one].routed, nets[one].open) = (true, 1);
+
+        let before = (nets[two].paths.clone(), grid.cost.clone(), cong.occ.clone());
+        let moves = vec![Move::Join(one, loose_ends(&nets[one])[0])];
+        let goal = Goal {
+            search_via: 30,
+            via_value: 30.0,
+            present: 50.0,
+            max_searches: 24,
+            max_nets: 12,
+        };
+        let mut out = RouteResult::default();
+        let push = router.push_all(
+            &mut grid,
+            &b,
+            &mut nets,
+            &mut cong,
+            &mut [],
+            moves,
+            goal,
+            &mut out,
+        );
+        let taken = pollster::block_on(push).unwrap();
+        assert_eq!(taken, way_around as usize);
+        assert_eq!(nets[one].open, !way_around as usize);
+        assert_eq!(nets[two].open, 0);
+        if way_around {
+            assert_ne!(nets[two].paths, before.0);
+            // Nobody's line is in a footprint of the other.
+            for net in &nets {
+                let mut line = net.paths.iter().flatten();
+                assert!(line.all(|&c| cong.occ[c as usize] == 1));
+            }
+        } else {
+            assert!(nets[one].paths.is_empty());
+            let after = (nets[two].paths.clone(), grid.cost, cong.occ);
+            assert!(after == before, "a move that does not pay left a trace");
+        }
+    }
 }

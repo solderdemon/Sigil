@@ -65,6 +65,7 @@ mod nets;
 mod options;
 mod salvage;
 mod search;
+mod shove;
 #[cfg(test)]
 mod tests;
 mod workers;
@@ -144,17 +145,7 @@ impl<S: WavefrontSolver> Router<S> {
             &mut out,
         )
         .await?;
-        self.cleanup_vias(
-            &mut grid,
-            board,
-            &mut nets,
-            &mut cong,
-            &mut workers,
-            &mut out,
-        )
-        .await?;
-        // The clean-up moves vias, too.
-        self.settle_planes(
+        self.tidy(
             &mut grid,
             board,
             &mut nets,
@@ -166,6 +157,46 @@ impl<S: WavefrontSolver> Router<S> {
         emit(&grid, board, &nets, &self.options, &mut out);
         out.sweep = self.solver.sweep_stats();
         Ok(out)
+    }
+
+    /// The clean-up, and then the planes again: it moves vias, too. When that leaves more
+    /// pads cut off than there were, once more without pushing nets aside (which moves more
+    /// vias).
+    #[allow(clippy::too_many_arguments)]
+    async fn tidy(
+        &mut self,
+        grid: &mut RoutingGrid,
+        board: &Board,
+        nets: &mut [NetState],
+        cong: &mut Congestion,
+        workers: &mut [Worker],
+        out: &mut RouteResult,
+    ) -> Result<(), RouteError> {
+        let pushes = self.options.push_passes;
+        if pushes == 0 || nets.iter().all(|n| n.planes == 0) {
+            self.cleanup(grid, board, nets, cong, workers, pushes, out)
+                .await?;
+            return self
+                .settle_planes(grid, board, nets, cong, workers, out)
+                .await;
+        }
+        let before = nets.to_vec();
+        let (present, history) = (cong.present, cong.history.clone());
+        let open = missing(grid, board, nets).connections;
+        for pushes in [pushes, 0] {
+            self.cleanup(grid, board, nets, cong, workers, pushes, out)
+                .await?;
+            self.settle_planes(grid, board, nets, cong, workers, out)
+                .await?;
+            if pushes == 0 || missing(grid, board, nets).connections <= open {
+                break;
+            }
+            info!("planes cut up by the clean-up: again without pushing");
+            restore(grid, board, cong, nets, before.clone());
+            (cong.present, cong.history) = (present, history.clone());
+            cong.refresh_all(grid);
+        }
+        Ok(())
     }
 
     /// Vias of other nets make holes in the planes. Look at what is left of them, and
@@ -216,19 +247,30 @@ impl<S: WavefrontSolver> Router<S> {
             let after = self::missing(grid, board, nets);
             if after.connections >= missing.connections {
                 // No better: put everything back.
-                for (net, old) in nets.iter_mut().zip(before) {
-                    let found = Found {
-                        paths: old.paths,
-                        open: old.open,
-                    };
-                    (net.terminals, net.planes) = (old.terminals, old.planes);
-                    install(grid, board, cong, net, Some(found));
-                }
+                restore(grid, board, cong, nets, before);
                 break;
             }
             missing = after;
         }
         Ok(())
+    }
+}
+
+/// Back to the nets as they were `before`.
+fn restore(
+    grid: &mut RoutingGrid,
+    board: &Board,
+    cong: &mut Congestion,
+    nets: &mut [NetState],
+    before: Vec<NetState>,
+) {
+    for (net, old) in nets.iter_mut().zip(before) {
+        let found = Found {
+            paths: old.paths,
+            open: old.open,
+        };
+        (net.terminals, net.planes) = (old.terminals, old.planes);
+        install(grid, board, cong, net, Some(found));
     }
 }
 

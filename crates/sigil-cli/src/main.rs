@@ -116,6 +116,10 @@ struct RouteArgs {
     /// Via clean-up passes after convergence (0 = off).
     #[arg(long, default_value_t = RouteOptions::default().cleanup_passes)]
     cleanup_passes: u32,
+    /// Passes of moves that push other nets aside: to place connections that were given up
+    /// and in the clean-up (0 = off).
+    #[arg(long, default_value_t = RouteOptions::default().push_passes)]
+    push_passes: u32,
     /// Layer-change cost (in grid cells) during via clean-up.
     #[arg(long, default_value_t = RouteOptions::default().cleanup_via_cost)]
     cleanup_via_cost: u32,
@@ -197,6 +201,7 @@ impl RouteArgs {
             stall_iterations: self.stall_iterations,
             wrong_way_cost: self.wrong_way_cost,
             cleanup_passes: self.cleanup_passes,
+            push_passes: self.push_passes,
             cleanup_via_cost: self.cleanup_via_cost,
             batch: self.batch,
             batch_overlap: !self.no_batch_overlap,

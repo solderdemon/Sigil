@@ -258,7 +258,7 @@ impl<S: WavefrontSolver> Router<S> {
 
     /// One search, repeated on the whole grid if no target is inside the window; counts
     /// it in `out`.
-    async fn search(
+    pub(super) async fn search(
         &mut self,
         grid: &RoutingGrid,
         mut req: WaveRequest,
