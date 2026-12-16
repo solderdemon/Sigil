@@ -90,9 +90,13 @@ Order matters: each step unblocks the next.
    - [ ] Conflicts that stay on dense boards (RoyalBlue54L 10)
    - [x] Thermal spokes: counted as KiCad does, missing ones added after routing
          ([ADR-0016](docs/adr/0016-thermal-spokes.md))
-   - [ ] Starved thermals that are left (KiCad errors; z80 7–14, Freerouting's z80 0): pads on
-         islands closed by foreign tracks; needs pushing those tracks (pours as connections did not
-         help, ADR-0017)
+   - [x] Islands closed by foreign tracks: stitched to another layer with a via (ADR-0016)
+   - [ ] Starved thermals that are left (KiCad errors; z80 2–5, Freerouting's z80 0): no copper to
+         stitch to, or KiCad counts fewer spokes than we do
+   - [ ] Via size per net class (`use_via`): the model has one via; KiCad then draws bigger ones with
+         too little room (Rosco_Hat_RAM: `hole_to_hole`, `hole_clearance`)
+   - [ ] `sigil drc` has no options for plane clearance and thermal gap, so with `--ses` it can report
+         dangling tracks that `bench` does not
    - [ ] Cut-outs inside the board: KiCad writes them as `(keepout "" (polygon signal …))`, so
          copper keeps only the track clearance from them, not the edge clearance (Watchy)
    - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
@@ -618,3 +622,14 @@ Order matters: each step unblocks the next.
   a line with room for 102 tracks); Freerouting 2.4.1 had 273 open and 1 122 violations there
   after its first pass (12.5 min, then stopped). Not checked: KiCad's DRC, time in the browser.
   Next: moving the tracks that close islands.
+- 2026-12-16 — Copper islands that foreign tracks close get a via to the net's copper on another layer
+  (ADR-0016), instead of moving those tracks as planned: simpler, and no other net changes. KiCad, 12
+  boards, 3 seeds: starved thermals 116 → 54 (z80 21 → 9), 0 open, nothing new; vias +9 %. Boards not looked
+  at before: 35 → 30 (13 boards, seed 0) and 14 → 8 (12 boards, seed 1), vias +3 %, but Rosco_Hat_RAM with
+  a few more hole errors: its net class has a bigger via than our model knows. z80 and m68k in
+  `examples/` byte-identical. Learned: KiCad reports some pads that have only isolated islands, and we
+  found no rule for which; `sigil drc` uses default zone gaps, so its errors are not those of `bench`.
+  solderdemon_m68k-030 takes 265 s and does not converge: leave it out of routine runs.
+  Corpus, seed 0: same open connections, violations and time; starved pads dev 39 → 32, holdout 13 → 10;
+  vias +0.2 / +0.1 %; one dev board with one error more (CM5, the ring of the new via, as on all its
+  vias). Keep the corpus out of temporary folders, they get cleaned. Next: via size per net class.

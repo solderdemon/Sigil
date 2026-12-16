@@ -11,20 +11,24 @@
 //!   can leave at any angle;
 //! * where the copper around the pad is an island that tracks have cut off, a *bridge*: a
 //!   short track from the pad across the island to the next copper of the pour that is
-//!   joined to something, around corners if need be.
+//!   joined to something, around corners if need be;
+//! * where foreign tracks close the island completely, a *stitch*: a via from the island to
+//!   copper of the net on another layer.
 //!
 //! Only copper of the pad's own net is added, and not where it would push back the pour of
-//! another net, so no fill changes. A pad that cannot get all the spokes it needs is left
-//! as it is: mostly on an island that foreign tracks close completely.
+//! another net on a layer with tracks, so no fill changes; a stitch may go through a plane of
+//! another net, if that cuts nothing off. A pad that cannot get all the spokes it needs is
+//! left as it is.
 
 use std::collections::{HashMap, VecDeque};
 
 use sigil_core::{
-    Board, Fill, Nm, Point, Rect, Track, Via,
+    Board, Fill, LayerId, Nm, Point, Rect, Track, Via,
     board::tracks_length,
     drc::ClearanceIndex,
     mm,
     plane::MIN_FILL_WIDTH,
+    point_segment_distance,
     thermal::{self, Live, MIN_SPOKES, Thermal},
 };
 
@@ -50,14 +54,14 @@ fn max_reach() -> Nm {
     mm(2.5)
 }
 
-/// The same for a bridge.
+/// The same for a bridge, and how far away a stitch may be.
 fn max_bridge() -> Nm {
     mm(10.0)
 }
 
 /// Give the starved pads of `board` with `tracks` and `vias` their spokes; returns how many
 /// pads that fixed. `board` holds the pads and the copper from before routing.
-pub fn add_spokes(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> usize {
+pub fn add_spokes(board: &Board, tracks: &mut Vec<Track>, vias: &mut Vec<Via>) -> usize {
     if board.planes.iter().all(|p| board.is_plane_layer(p.layer)) {
         return 0;
     }
@@ -66,42 +70,81 @@ pub fn add_spokes(board: &Board, tracks: &mut Vec<Track>, vias: &[Via]) -> usize
     routed.tracks.extend(tracks.iter().cloned());
     routed.vias.extend(vias.iter().cloned());
     let fills = Fill::all(&routed);
-    let live = Live::new(&routed, &fills);
-    let mut index = ClearanceIndex::new(&routed);
-    let mut fixed = 0;
-    for t in thermal::thermals(&routed, &fills, &live) {
+    let mut change = changes(&routed, before, &fills, true);
+    if change.pierced {
+        let cut_off = |c: &Changes| {
+            let mut b = routed.clone();
+            b.vias.extend(c.vias.iter().cloned());
+            sigil_core::drc::check(&b).unconnected
+        };
+        if cut_off(&change) > cut_off(&Changes::default()) {
+            change = changes(&routed, before, &fills, false);
+        }
+    }
+    for (i, p) in change.cuts {
+        let (old, now) = (&routed.tracks[i], &mut tracks[i - before]);
+        // Not if it was cut already, for the pad at its other end.
+        if (now.start, now.end) == (old.start, old.end) {
+            now.end = p;
+            tracks.push(Track {
+                start: p,
+                ..old.clone()
+            });
+        }
+    }
+    tracks.extend(change.tracks);
+    vias.extend(change.vias);
+    change.fixed
+}
+
+/// What to do for all pads together.
+#[derive(Default)]
+struct Changes {
+    /// Tracks to cut, with the point.
+    cuts: Vec<(usize, Point)>,
+    tracks: Vec<Track>,
+    vias: Vec<Via>,
+    /// Pads that get their spokes.
+    fixed: usize,
+    /// Whether one of the vias goes through a plane of another net.
+    pierced: bool,
+}
+
+/// The first `before` tracks of `routed` were there before routing. `pierce`: stitches may go
+/// through planes of other nets.
+fn changes(routed: &Board, before: usize, fills: &[Fill], pierce: bool) -> Changes {
+    let live = Live::new(routed, fills);
+    let mut index = ClearanceIndex::new(routed);
+    let mut all = Changes::default();
+    for t in thermal::thermals(routed, fills, &live) {
         // No tracks on a plane layer, not even these.
-        if !t.is_starved() || board.is_plane_layer(fills[t.fill].layer) {
+        if !(t.is_starved() || only_islands(&t)) || routed.is_plane_layer(fills[t.fill].layer) {
             continue;
         }
         let view = View {
-            board: &routed,
+            board: routed,
             before,
-            fills: &fills,
+            fills,
             live: &live,
             index: &index,
+            stitches: &all.vias,
         };
-        let Some((cuts, new)) = view.spokes_for(&t) else {
+        let Some(new) = view.fix(&t, pierce) else {
             continue;
         };
-        for (i, p) in cuts {
-            let (old, now) = (&routed.tracks[i], &mut tracks[i - before]);
-            // Not if it was cut already, for the pad at its other end.
-            if (now.start, now.end) == (old.start, old.end) {
-                now.end = p;
-                tracks.push(Track {
-                    start: p,
-                    ..old.clone()
-                });
-            }
+        for t in &new.tracks {
+            index.insert_track(t);
         }
-        for s in new {
-            index.insert_track(&s);
-            tracks.push(s);
+        for v in &new.vias {
+            index.insert_via(v);
         }
-        fixed += 1;
+        all.cuts.extend(new.cuts);
+        all.tracks.extend(new.tracks);
+        all.vias.extend(new.vias);
+        all.pierced |= new.pierced;
+        all.fixed += 1;
     }
-    fixed
+    all
 }
 
 /// The routed board while spokes are looked for.
@@ -112,23 +155,85 @@ struct View<'a> {
     fills: &'a [Fill],
     live: &'a Live,
     index: &'a ClearanceIndex<'a>,
+    /// Vias added so far.
+    stitches: &'a [Via],
 }
 
 /// Tracks to cut, with the point, and new tracks.
 type Change = (Vec<(usize, Point)>, Vec<Track>);
 
+/// Is the pad joined to copper that touches nothing else, and to no other? That does no harm,
+/// the pad is connected on another layer, but KiCad reports some of these pads.
+fn only_islands(t: &Thermal) -> bool {
+    t.spokes.is_empty() && t.dead > 0
+}
+
 impl View<'_> {
     /// What gives the pad of `t` the spokes it needs.
-    fn spokes_for(&self, t: &Thermal) -> Option<Change> {
+    fn fix(&self, t: &Thermal, pierce: bool) -> Option<Changes> {
+        if let Some((cuts, tracks)) = self.spokes_for(t, &[]).or_else(|| self.bridged(t)) {
+            return Some(Changes {
+                cuts,
+                tracks,
+                ..Changes::default()
+            });
+        }
+        // Stitch one island after the other until it is enough, that with most spokes first.
+        let spokes =
+            self.fills[t.fill].spokes(&self.board.pads[t.pad], self.board.rules.thermal_gap);
+        let mut islands: Vec<(usize, usize)> = Vec::new();
+        for (part, end) in spokes {
+            match islands.iter_mut().find(|i| i.1 == part) {
+                Some(i) => i.0 += 1,
+                None if self.live.at(self.fills, t.fill, end) => {}
+                None => islands.push((1, part)),
+            }
+        }
+        islands.sort_by_key(|i| std::cmp::Reverse(i.0));
+        let (mut vias, mut pierced, mut alive) = (Vec::new(), false, Vec::new());
+        for (_, island) in islands {
+            let Some((via, through)) = self.stitch(t, island, &vias, pierce) else {
+                continue;
+            };
+            vias.push(via);
+            pierced |= through;
+            alive.push(island);
+            if let Some((cuts, tracks)) = self.spokes_for(t, &alive) {
+                return Some(Changes {
+                    cuts,
+                    tracks,
+                    vias,
+                    pierced,
+                    ..Changes::default()
+                });
+            }
+        }
+        None
+    }
+
+    /// Cuts in tracks and new ones out of the pad of `t`, as many as it needs. The parts
+    /// `alive` of the fill get a stitch.
+    fn spokes_for(&self, t: &Thermal, alive: &[usize]) -> Option<Change> {
+        if only_islands(t) && alive.is_empty() {
+            return None;
+        }
         let Self { board, fills, .. } = *self;
         let fill = &fills[t.fill];
         let pad = &board.pads[t.pad];
         let on_pad = |p: Point| self.on_pad(t, p);
-        let live = |p: Point| self.live.at(fills, t.fill, p);
+        let live = |p: Point| {
+            let part = fill.part_at(p);
+            self.live.at(fills, t.fill, p) || part.is_some_and(|k| alive.contains(&k))
+        };
+        let spokes = fill.spokes(pad, board.rules.thermal_gap);
+        let spokes: Vec<Point> = spokes.iter().map(|s| s.1).filter(|&p| live(p)).collect();
         let angle = |p: Point| ((p.y - pad.at.y) as f64).atan2((p.x - pad.at.x) as f64);
         // Directions in which the pad has copper on this layer.
-        let mut taken: Vec<f64> = t.spokes.iter().map(|&p| angle(p)).collect();
-        let mut have = t.spokes.len() + t.shared + t.tracks.len();
+        let mut taken: Vec<f64> = spokes.iter().map(|&p| angle(p)).collect();
+        let mut have = spokes.len() + t.shared + t.tracks.len();
+        if have >= MIN_SPOKES {
+            return Some(Default::default());
+        }
         let mut cuts = Vec::new();
         for (i, track) in board.tracks.iter().enumerate() {
             if track.net != fill.net || track.layer != fill.layer {
@@ -185,10 +290,11 @@ impl View<'_> {
                 have += 1;
             }
         }
-        if have >= MIN_SPOKES {
-            return Some((cuts, stubs));
-        }
+        (have >= MIN_SPOKES).then_some((cuts, stubs))
+    }
 
+    /// The island around the pad of `t` joined to the rest of the pour by a track.
+    fn bridged(&self, t: &Thermal) -> Option<Change> {
         if t.dead == 0 {
             return None;
         }
@@ -232,6 +338,109 @@ impl View<'_> {
             })
         };
         self.index.track_fits(s) && !others()
+    }
+
+    /// The via nearest to the pad of `t` that joins the part `island` of its fill to copper of
+    /// the net on another layer, and whether it goes through a plane of another net. `new`:
+    /// vias that this pad gets already.
+    fn stitch(&self, t: &Thermal, island: usize, new: &[Via], pierce: bool) -> Option<(Via, bool)> {
+        let Self { board, fills, .. } = *self;
+        let fill = &fills[t.fill];
+        let pad = &board.pads[t.pad];
+        let step = fill.step();
+        let n = (half_side(pad) + max_bridge()) / step;
+        let mut at: Vec<Point> = (-n..=n)
+            .flat_map(|y| (-n..=n).map(move |x| (x, y)))
+            .map(|(x, y)| Point::new(pad.at.x + x * step, pad.at.y + y * step))
+            .filter(|&p| fill.part_at(p) == Some(island))
+            .collect();
+        at.sort_by_key(|p| {
+            let (dx, dy) = ((p.x - pad.at.x) as i128, (p.y - pad.at.y) as i128);
+            (dx * dx + dy * dy, p.x, p.y)
+        });
+        at.into_iter().find_map(|p| {
+            let via = Via {
+                at: p,
+                diameter: board.rules.via_diameter,
+                drill: board.rules.via_drill,
+                from: LayerId(0),
+                to: LayerId(board.copper_layer_count() as u8 - 1),
+                net: fill.net,
+            };
+            let joins = self.joins(t, p);
+            let pierced = joins.then(|| self.via_fits(&via, new, pierce)).flatten()?;
+            Some((via, pierced))
+        })
+    }
+
+    /// Is there copper of the net of `t` at `p` on another layer, other than that of the pad
+    /// alone?
+    fn joins(&self, t: &Thermal, p: Point) -> bool {
+        let Self { board, fills, .. } = *self;
+        let (net, layer) = (fills[t.fill].net, fills[t.fill].layer);
+        let poured = (0..fills.len())
+            .any(|f| fills[f].net == net && fills[f].layer != layer && self.live.at(fills, f, p));
+        poured
+            || board.tracks.iter().any(|s| {
+                let near = || point_segment_distance(p, s.start, s.end) <= s.width as f64 / 2.0;
+                s.net == net && s.layer != layer && near()
+            })
+    }
+
+    /// Does `v` keep its distance from everything, also from pads and vias of its own net?
+    /// `Some(true)` if it goes through a plane of another net, which only `pierce` allows.
+    fn via_fits(&self, v: &Via, new: &[Via], pierce: bool) -> Option<bool> {
+        let Self { board, fills, .. } = *self;
+        let r = &board.rules;
+        let layers = || (0..board.copper_layer_count()).map(|l| LayerId(l as u8));
+        // As wide as a track on every layer.
+        let clear = |l| {
+            self.index.track_fits(&Track {
+                start: v.at,
+                end: v.at,
+                width: v.diameter,
+                layer: l,
+                net: v.net,
+            })
+        };
+        // The hole in a pad is at most as big as its ring allows: a DSN does not say.
+        let hole = r.hole_to_hole + v.drill / 2 - r.min_annular_ring;
+        let from_pad = hole.max(v.diameter / 2) as f64;
+        let on_pad =
+            |p: &sigil_core::Pad| p.net == Some(v.net) && p.shape.distance(p.at, v.at) < from_pad;
+        let too_close = |o: &Via| {
+            let d = ((o.at.x - v.at.x) as f64).hypot((o.at.y - v.at.y) as f64);
+            d < ((o.drill + v.drill) / 2 + r.hole_to_hole) as f64
+        };
+        let kept_out = board.keepouts.iter().any(|k| {
+            let room = (r.clearance + v.diameter / 2) as f64;
+            k.vias && layers().any(|l| k.on_layer(l)) && k.distance(v.at, v.at) < room
+        });
+        if kept_out
+            || board.pads.iter().any(on_pad)
+            || board
+                .vias
+                .iter()
+                .chain(self.stitches)
+                .chain(new)
+                .any(too_close)
+            || !layers().all(clear)
+        {
+            return None;
+        }
+        let zones = board.zone_layers();
+        let reach = v.diameter / 2 + r.plane_clearance.max(r.clearance) + MIN_FILL_WIDTH;
+        let area = Rect::from_center(v.at, 0, 0).inflate(reach);
+        let mut pierced = false;
+        for f in fills.iter().filter(|f| f.net != v.net) {
+            if !f.parts_in(area, |_| 0.0).is_empty() {
+                if !pierce || !(board.is_plane_layer(f.layer) || zones.contains(&f.layer)) {
+                    return None;
+                }
+                pierced = true;
+            }
+        }
+        Some(pierced)
     }
 
     /// The shortest way from the pad of `t` across its island to another part of the fill that
@@ -323,7 +532,7 @@ fn along(a: Point, b: Point, step: Nm) -> impl Iterator<Item = Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sigil_core::{LayerId, Net, NetId, Pad, PadShape, Plane};
+    use sigil_core::{LayerKind, Net, NetId, Pad, PadShape, Plane};
 
     fn p(x: f64, y: f64) -> Point {
         Point::new(mm(x), mm(y))
@@ -375,7 +584,7 @@ mod tests {
         ];
         let b = board();
         let mut tracks = walls.clone();
-        assert_eq!(add_spokes(&b, &mut tracks, &[]), 1);
+        assert_eq!(add_spokes(&b, &mut tracks, &mut Vec::new()), 1);
         assert_eq!(tracks.len(), walls.len() + 1);
         let mut routed = b;
         routed.tracks = tracks;
@@ -408,7 +617,11 @@ mod tests {
             let mut tracks = ring(gap);
             tracks.extend(inner.iter().cloned());
             let n = tracks.len();
-            assert_eq!(add_spokes(&b, &mut tracks, &[]), fixed, "gap {gap}");
+            assert_eq!(
+                add_spokes(&b, &mut tracks, &mut Vec::new()),
+                fixed,
+                "gap {gap}"
+            );
             assert_eq!(tracks.len() > n, fixed > 0);
             let mut routed = b.clone();
             routed.tracks = tracks;
@@ -418,8 +631,40 @@ mod tests {
         }
     }
 
+    /// Closed islands on the first layer, copper of the net or of another one on the second.
+    #[test]
+    fn a_closed_island_gets_a_stitch() {
+        let routed = |second: u32, kind: LayerKind| {
+            let mut b = board();
+            let mut layer = b.layers[0].clone();
+            (layer.id, layer.kind) = (LayerId(1), kind);
+            b.layers.push(layer);
+            let plane = Plane {
+                net: NetId(second),
+                layer: LayerId(1),
+                ..b.planes[0].clone()
+            };
+            b.planes.push(plane);
+            b.pads.iter_mut().for_each(|p| p.layers.push(LayerId(1)));
+            let (mut tracks, mut vias) = (ring(0.0), Vec::new());
+            let fixed = add_spokes(&b, &mut tracks, &mut vias);
+            assert_eq!((fixed, tracks.len()), (vias.len(), 4));
+            b.tracks = tracks;
+            b.vias = vias;
+            b
+        };
+        let b = routed(1, LayerKind::Signal);
+        // One inside the ring and one outside, where the copper touches only the other pad.
+        assert_eq!(b.vias.len(), 2);
+        let r = sigil_core::drc::check(&b);
+        assert!(r.violations.is_empty(), "{:?}", r.violations);
+        // Nothing of the net to stitch to.
+        assert!(routed(2, LayerKind::Signal).vias.is_empty());
+        assert!(routed(2, LayerKind::Plane).vias.is_empty());
+    }
+
     #[test]
     fn pads_with_their_spokes_are_left_alone() {
-        assert_eq!(add_spokes(&board(), &mut Vec::new(), &[]), 0);
+        assert_eq!(add_spokes(&board(), &mut Vec::new(), &mut Vec::new()), 0);
     }
 }
