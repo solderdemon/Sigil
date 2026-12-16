@@ -265,14 +265,23 @@ impl Fill {
 
     /// The parts that the thermal spokes of `pad` (of the plane's net, on its layer) reach:
     /// `(part, end of the spoke)` of every spoke that ends in copper, so up to four
-    /// (see [`spoke_point`]).
+    /// (see [`spoke_point`]). As in KiCad, the copper has to be where the gap ends; the point
+    /// given is the nearest sample to that.
     pub fn spokes(&self, pad: &Pad, thermal_gap: Nm) -> Vec<(usize, Point)> {
-        // The first samples past the gap: the pen's centre is half a pen from its edge.
-        let first = thermal_gap + MIN_FILL_WIDTH / 2;
+        // The copper reaches half a pen farther than the samples, and these are up to a step
+        // and a half away from where the pen could be in a corner.
+        let reach = MIN_FILL_WIDTH / 2 + self.step * 3 / 2;
         (0..4)
             .filter_map(|dir| {
-                let end = |k: Nm| spoke_point(pad, dir, first + k * self.step / 2);
-                (0..=2).find_map(|k| Some((self.part_at(end(k))?, end(k))))
+                let end = spoke_point(pad, dir, thermal_gap);
+                let mut best: Option<(f64, usize, Point)> = None;
+                self.for_each_near(Rect::from_center(end, 0, 0).inflate(reach), 0.0, |i, p| {
+                    let d = ((p.x - end.x) as f64).hypot((p.y - end.y) as f64);
+                    if self.label[i] != EMPTY && d <= reach as f64 && best.is_none_or(|b| d < b.0) {
+                        best = Some((d, self.label[i] as usize, p));
+                    }
+                });
+                best.map(|(_, part, p)| (part, p))
             })
             .collect()
     }

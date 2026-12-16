@@ -31,7 +31,18 @@ them the same. All of them were on signal layers, where tracks cut the pour.
   the DRC finds nothing cut off.
 - Pads that have *nothing but* islands get this, too, however many spokes lead there. They are
   connected on another layer and electrically fine, but KiCad reports some of them (`spokes connected
-  to isolated island`). We did not find out which, so none is left where it can be helped.
+  to isolated island`): those where one track counts as a spoke, because then islands do not.
+- **Last, what the count needs** (added 2026-12-16), for pads that are still starved. These are joined on
+  another layer, and the error is about copper that leads nowhere. In this order:
+  a track that leaves the pad, on any layer, is cut where KiCad then counts it; or the tracks that
+  count are cut so that none does and two spokes into islands are enough; or a track is laid from the
+  pad into the island, also on top of the spoke that is there. The first two change no copper. The
+  third makes KiCad count two joints where there may be one: meant only for islands, whose
+  joint carries nothing. Pads with one spoke into copper that is joined are not helped this way.
+- **The fill gives a spoke where KiCad does** (same date): its end has to be covered by copper, the pen need
+  not fit in the direction of the spoke. We missed spokes between close tracks, and with them the pads.
+  And a track counts only if it touches the pad and does not end over copper that KiCad removes
+  because nothing is joined to it.
 
 ## Tried and dropped
 - A cost for tracks on the spokes of pads in pours (1, 2, 4, 8 cells), and the existing cost for
@@ -56,7 +67,11 @@ them the same. All of them were on signal layers, where tracks cut the pour.
   bigger in KiCad than in our model, which then knew one via size (fixed since, ADR-0011).
 - Corpus, seed 0: starved pads dev 39 → 32, holdout 13 → 10, vias +0.2 / +0.1 %, open connections,
   violations and time unchanged.
-- What is left: islands with no copper of the net above or below, and pads where KiCad's count and
-  ours differ (we see 31 of the 54).
+- With the last step and the better count: 24 KiCad boards, seeds 0 and 1: 19 + 28 → 11 + 16 starved
+  thermals, vias the same, 0 new open. z80 over 3 seeds 9 → 2, 6502-handheld (seed 0) 5 → 0.
+- What is left is mostly where our count is one too high: spokes that foreign clearance makes too
+  narrow for KiCad, and neighbouring pads that share a spoke (z80-lite). Our fill is sampled. Computing
+  the ends of spokes from real distances instead matched KiCad no better (151 against 154 of 178 pads on
+  6502-handheld) and left as many errors.
 - Full zones on inner layers that KiCad marks as `signal` are where many of them are. With
   `--plane-layer`, v9958video has none at all.

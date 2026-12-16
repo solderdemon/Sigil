@@ -38,6 +38,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ### Fixed
 - DSN import: files from EasyEDA load, in their real size and with their rules. (Sessions are not in its unit yet.)
+- Pads that tracks cut off from a pour get their thermal spokes in more cases; `starved_thermal` in
+  `drcJson` finds more of the pads that KiCad reports.
 - Copper keeps the edge clearance, not the track clearance, from cut-outs inside the board
   (DSN files of KiCad). Board JSON: optional `cutout: true` on a keep-out; `drcJson` reports copper
   too close to one as `edge_clearance`.

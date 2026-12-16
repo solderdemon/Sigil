@@ -7,8 +7,8 @@
 //!   fill that touches anything else of the net. A part with this pad only connects nothing;
 //! * spokes that meet a spoke of a neighbouring pad of the net, between pads too close for
 //!   the fill to pass;
-//! * tracks of the net that leave the pad, *on any layer*, and whose next corner lies on
-//!   copper of the fill, live or not. This is KiCad's shortcut for "well connected anyway":
+//! * tracks of the net that touch the pad, *on any layer*, and whose next corner lies on
+//!   copper of the fill, live or not ([`counts`]). This is KiCad's shortcut for "well connected anyway":
 //!   it looks at the ends of a track only, neither at its layer nor at what it passes over.
 //!
 //! A pad without any spoke is no case for this rule: it is not meant to be joined there, and
@@ -82,19 +82,30 @@ impl Live {
     }
 }
 
-/// The end of `t` away from the pad, if exactly one end is on the pad or in the near half of
-/// its thermal gap.
-fn leaves(board: &Board, pad: usize, t: &Track) -> Option<Point> {
+/// Does `t` count as a spoke between the pad `pad` of the board and `fills[fill]`? One end is
+/// on the pad, or in its thermal gap so near that the track touches it. The other is on copper
+/// of the fill, not just at its edge, where the samples are not exact, and not on a part that
+/// nothing is joined to: KiCad removes those.
+pub fn counts(
+    board: &Board,
+    fills: &[Fill],
+    live: &Live,
+    (pad, fill): (usize, usize),
+    t: &Track,
+) -> bool {
     let p = &board.pads[pad];
     if p.net != Some(t.net) || !p.layers.contains(&t.layer) {
-        return None;
+        return false;
     }
-    let on = |q| p.shape.distance(p.at, q) < board.rules.thermal_gap as f64 / 2.0;
-    match (on(t.start), on(t.end)) {
-        (true, false) => Some(t.end),
-        (false, true) => Some(t.start),
-        _ => None,
-    }
+    let gap = board.rules.thermal_gap;
+    let near = |q| p.shape.distance(p.at, q);
+    let (from, to) = if near(t.start) < gap as f64 / 2.0 {
+        (t.start, t.end)
+    } else {
+        (t.end, t.start)
+    };
+    near(from) <= (t.width as f64 / 2.0).min(gap as f64 / 2.0)
+        && live.used_part(fills, fill, to).is_some()
 }
 
 /// How many spokes of `board.pads[pad]` on the layer of `fill` end on a spoke of another pad
@@ -138,8 +149,7 @@ pub fn thermals(board: &Board, fills: &[Fill], live: &Live) -> Vec<Thermal> {
             }
             let ends = all.iter().filter(|s| live.0[f][s.0] > 1).map(|s| s.1);
             let spokes: Vec<Point> = ends.collect();
-            let joins =
-                |&i: &usize| leaves(board, k, &board.tracks[i]).is_some_and(|q| fill.covers(q));
+            let joins = |&i: &usize| counts(board, fills, live, (k, f), &board.tracks[i]);
             out.push(Thermal {
                 pad: k,
                 fill: f,
@@ -218,6 +228,10 @@ mod tests {
         assert!(!first(&b).is_starved());
         b.tracks[3].end = p(15.0, 2.0);
         b.tracks.push(track(2, p(15.0, 1.0), p(15.0, 3.0)));
+        assert!(first(&b).is_starved());
+        // Nor if its end is near the pad and does not touch it.
+        b.tracks.truncate(3);
+        b.tracks.push(track(1, p(5.95, 5.0), p(7.5, 5.5)));
         assert!(first(&b).is_starved());
     }
 

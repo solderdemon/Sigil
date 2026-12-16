@@ -208,7 +208,93 @@ impl View<'_> {
                 });
             }
         }
-        None
+        // `only_islands` alone is no fault.
+        let (cuts, tracks) = t.is_starved().then(|| self.recounted(t)).flatten()?;
+        Some(Changes {
+            cuts,
+            tracks,
+            ..Changes::default()
+        })
+    }
+
+    /// For a pad that is joined well enough, but on another layer: what makes the spokes on
+    /// this one count. A track that leaves the pad counts by where its next corner lies, so
+    /// cutting it, which changes no copper, is enough if that makes
+    ///
+    /// * more tracks count, or
+    /// * none, with at least [`MIN_SPOKES`] into islands, which count only without any other.
+    ///
+    /// Else a short track from the pad into its island, which then touches two things.
+    fn recounted(&self, t: &Thermal) -> Option<Change> {
+        let Self { board, fills, .. } = *self;
+        let fill = &fills[t.fill];
+        let pad = &board.pads[t.pad];
+        // Where to cut the track `i` so that it counts, or does not.
+        let cut = |i: usize, wanted: bool| {
+            let track = &board.tracks[i];
+            let (from, to) = match (self.on_pad(t, track.start), self.on_pad(t, track.end)) {
+                (true, false) => (track.start, track.end),
+                (false, true) => (track.end, track.start),
+                _ => return None,
+            };
+            let counts = |p: Point| {
+                let (start, end) = (from, p);
+                let piece = Track {
+                    start,
+                    end,
+                    ..*track
+                };
+                thermal::counts(board, fills, self.live, (t.pad, t.fill), &piece)
+            };
+            let ok = |&p: &Point| !self.on_pad(t, p) && counts(p) == wanted;
+            along(from, to, fill.step()).find(ok).map(|p| (i, p))
+        };
+        let have = t.spokes.len() + t.shared + t.tracks.len();
+        let more: Vec<_> = (self.before..board.tracks.len())
+            .filter(|i| board.tracks[*i].net == fill.net && !t.tracks.contains(i))
+            .filter(|&i| pad.layers.contains(&board.tracks[i].layer))
+            .filter_map(|i| cut(i, true))
+            .take(MIN_SPOKES - have)
+            .collect();
+        if have + more.len() >= MIN_SPOKES {
+            return Some((more, Vec::new()));
+        }
+        if have == t.tracks.len() && t.dead >= MIN_SPOKES {
+            let fewer = |&i: &usize| cut(i, false).filter(|_| i >= self.before);
+            if let Some(cuts) = t.tracks.iter().map(fewer).collect() {
+                return Some((cuts, Vec::new()));
+            }
+        }
+        // One spoke into the island there is already, the track is the second. It may lie on
+        // that spoke: a joint to copper that leads nowhere needs no other one.
+        let spokes = fill.spokes(pad, board.rules.thermal_gap);
+        let dead = |p: Point| {
+            let part = fill.part_at(p);
+            !self.live.at(fills, t.fill, p) && spokes.iter().any(|s| Some(s.0) == part)
+        };
+        let stub = self.stubs(t, dead).into_iter().next()?;
+        Some((Vec::new(), vec![stub]))
+    }
+
+    /// Short straight tracks from the pad of `t` to the nearest points that are `good`, in all
+    /// directions that are free, the shortest first.
+    fn stubs(&self, t: &Thermal, good: impl Fn(Point) -> bool) -> Vec<Track> {
+        let pad = &self.board.pads[t.pad];
+        let step = self.fills[t.fill].step();
+        let reach = half_side(pad) + max_reach();
+        let mut free: Vec<Track> = (0..DIRECTIONS)
+            .filter_map(|k| {
+                let a = std::f64::consts::TAU * k as f64 / DIRECTIONS as f64;
+                let far = Point::new(
+                    pad.at.x + (a.cos() * reach as f64).round() as Nm,
+                    pad.at.y + (a.sin() * reach as f64).round() as Nm,
+                );
+                let end = along(pad.at, far, step).find(|&p| !self.on_pad(t, p) && good(p))?;
+                Some(self.track(t, pad.at, end)).filter(|s| self.fits(s))
+            })
+            .collect();
+        free.sort_by_key(|s| tracks_length(std::slice::from_ref(s)));
+        free
     }
 
     /// Cuts in tracks and new ones out of the pad of `t`, as many as it needs. The parts
@@ -227,7 +313,7 @@ impl View<'_> {
         };
         let spokes = fill.spokes(pad, board.rules.thermal_gap);
         let spokes: Vec<Point> = spokes.iter().map(|s| s.1).filter(|&p| live(p)).collect();
-        let angle = |p: Point| ((p.y - pad.at.y) as f64).atan2((p.x - pad.at.x) as f64);
+        let angle = |p: Point| direction(pad.at, p);
         // Directions in which the pad has copper on this layer.
         let mut taken: Vec<f64> = spokes.iter().map(|&p| angle(p)).collect();
         let mut have = spokes.len() + t.shared + t.tracks.len();
@@ -258,33 +344,13 @@ impl View<'_> {
             return Some((cuts, Vec::new()));
         }
 
-        let reach = half_side(pad) + max_reach();
-        let mut free: Vec<(Nm, Track)> = Vec::new();
-        for k in 0..DIRECTIONS {
-            let a = std::f64::consts::TAU * k as f64 / DIRECTIONS as f64;
-            let far = Point::new(
-                pad.at.x + (a.cos() * reach as f64).round() as Nm,
-                pad.at.y + (a.sin() * reach as f64).round() as Nm,
-            );
-            let end = along(pad.at, far, fill.step()).find(|&p| !on_pad(p) && live(p));
-            if let Some(stub) = end.map(|end| self.track(t, pad.at, end)) {
-                if self.fits(&stub) {
-                    free.push((tracks_length(std::slice::from_ref(&stub)), stub));
-                }
-            }
-        }
-        free.sort_by_key(|f| f.0);
         let mut stubs = Vec::new();
-        for (_, stub) in free {
+        for stub in self.stubs(t, live) {
             if have >= MIN_SPOKES {
                 break;
             }
             let a = angle(stub.end);
-            let apart = |&b: &f64| {
-                let d = (a - b).abs();
-                d.min(std::f64::consts::TAU - d) >= MIN_ANGLE.to_radians()
-            };
-            if taken.iter().all(apart) {
+            if taken.iter().all(|&b| apart(a, b)) {
                 taken.push(a);
                 stubs.push(stub);
                 have += 1;
@@ -514,6 +580,17 @@ impl View<'_> {
     }
 }
 
+/// The direction from `a` to `b`, in radians.
+fn direction(a: Point, b: Point) -> f64 {
+    ((b.y - a.y) as f64).atan2((b.x - a.x) as f64)
+}
+
+/// Are spokes in these directions two, not one?
+fn apart(a: f64, b: f64) -> bool {
+    let d = (a - b).abs();
+    d.min(std::f64::consts::TAU - d) >= MIN_ANGLE.to_radians()
+}
+
 /// Half of the longer side of a pad.
 fn half_side(pad: &sigil_core::Pad) -> Nm {
     let b = pad.shape.bbox(pad.at);
@@ -614,21 +691,19 @@ mod tests {
             wall(p(9.5, 8.6), p(10.5, 8.6)),
             wall(p(11.4, 9.5), p(11.4, 10.5)),
         ];
-        for (gap, fixed) in [(1.0, 1), (0.5, 0)] {
+        for (gap, bridged) in [(1.0, true), (0.5, false)] {
             let mut tracks = ring(gap);
             tracks.extend(inner.iter().cloned());
             let n = tracks.len();
-            assert_eq!(
-                add_spokes(&b, &mut tracks, &mut Vec::new()),
-                fixed,
-                "gap {gap}"
-            );
-            assert_eq!(tracks.len() > n, fixed > 0);
+            assert_eq!(add_spokes(&b, &mut tracks, &mut Vec::new()), 1, "gap {gap}");
+            // Without a way out, a track into the island makes two spokes of one.
+            let far = |t: &Track| p(10.0, 10.0).x - t.end.x > mm(2.5) || t.end.y > mm(12.5);
+            assert_eq!(tracks[n..].iter().any(far), bridged, "{:?}", &tracks[n..]);
             let mut routed = b.clone();
             routed.tracks = tracks;
             let r = sigil_core::drc::check(&routed);
             assert!(r.violations.is_empty(), "{:?}", r.violations);
-            assert_eq!(r.warnings(), 1 - fixed, "{:?}", r.issues);
+            assert_eq!(r.warnings(), 0, "{:?}", r.issues);
         }
     }
 
@@ -662,6 +737,39 @@ mod tests {
         // Nothing of the net to stitch to.
         assert!(routed(2, LayerKind::Signal).vias.is_empty());
         assert!(routed(2, LayerKind::Plane).vias.is_empty());
+    }
+
+    /// A pad with spokes into two closed islands, and a track of the net on the other layer:
+    /// where it has its corner, over the pour, KiCad counts it, and then not the islands. A cut
+    /// changes that, and no copper.
+    #[test]
+    fn a_track_on_another_layer_is_cut_so_that_the_count_is_right() {
+        let mut b = board();
+        let mut layer = b.layers[0].clone();
+        layer.id = LayerId(1);
+        b.layers.push(layer);
+        b.pads.iter_mut().for_each(|p| p.layers.push(LayerId(1)));
+        let below = Track {
+            layer: LayerId(1),
+            net: NetId(1),
+            ..wall(p(10.0, 10.0), p(20.0, 10.0))
+        };
+        let mut tracks = ring(0.0);
+        // No room for a via at the track.
+        tracks.extend([9.55, 10.45].map(|y| Track {
+            layer: LayerId(1),
+            ..wall(p(8.0, y), p(21.0, y))
+        }));
+        tracks.push(wall(p(9.0, 8.6), p(11.0, 8.6)));
+        tracks.push(wall(p(9.0, 11.4), p(11.0, 11.4)));
+        tracks.push(below);
+        let (n, length) = (tracks.len(), tracks_length(&tracks));
+        let mut vias = Vec::new();
+        assert_eq!(add_spokes(&b, &mut tracks, &mut vias), 1);
+        assert_eq!((tracks.len(), vias.len()), (n + 1, 0));
+        assert_eq!(tracks_length(&tracks), length);
+        b.tracks = tracks;
+        assert_eq!(sigil_core::drc::check(&b).warnings(), 0);
     }
 
     #[test]

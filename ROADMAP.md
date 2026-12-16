@@ -92,8 +92,10 @@ Order matters: each step unblocks the next.
    - [x] Thermal spokes: counted as KiCad does, missing ones added after routing
          ([ADR-0016](docs/adr/0016-thermal-spokes.md))
    - [x] Islands closed by foreign tracks: stitched to another layer with a via (ADR-0016)
-   - [ ] Starved thermals that are left (KiCad errors; z80 2–5, Freerouting's z80 0): no copper to
-         stitch to, or KiCad counts fewer spokes than we do
+   - [x] Starved pads that are joined on another layer only (ADR-0016)
+   - [ ] Too many vias on solderdemon_6502-handheld: 222 at best, Freerouting 156 (signals alone 198 vs 154)
+   - [ ] Starved thermals that are left (KiCad errors; z80 0–2, Freerouting's z80 0; z80-lite 5–6): KiCad
+         counts one spoke fewer than we do
    - [x] Via size per net class (`use_via`,
          [ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
    - [ ] `sigil drc` has no options for plane clearance and thermal gap, so with `--ses` it can report
@@ -659,3 +661,17 @@ Order matters: each step unblocks the next.
   and those 13 came with the files. Open connections: holdout same; dev 34 → 37, all Issue022, which over seeds
   1–3 has 5 → 3. Other files route as before by construction; z80 and m68k byte-identical. Not checked: KiCad on more
   seeds. Next: starved thermals that are left, or the inner loop of the A*.
+- 2026-12-16 — Starved thermals (ADR-0016): KiCad's rule for islands is clear now (one track that counts makes it
+  ignore all spokes into islands), our fill finds the spokes that it missed between close tracks, and a last step
+  cuts tracks or lays one into the island. KiCad, 24 boards, seeds 0 and 1: 47 → 27, vias +0 %, nothing new; z80 (3 seeds)
+  9 → 2, 6502-handheld (seed 0) 5 → 0. z80 and m68k in `examples/` byte-identical. Corpus, seed 0: differences in open
+  connections and edge errors are those of the cut-outs (previous entry), a few conflict-bound boards aside; our own DRC
+  reports more starved pads there (dev 32 → 48, holdout 8 → 6), because it sees more spokes. Learned: exact geometry for the
+  ends of spokes is not better than the samples. solderdemon_m68k has text without a net on the top layer, which the DSN does
+  not carry, so KiCad reports 1–3 clearance errors or shorts there. Next: route a real board with Sigil instead of
+  Freerouting.
+- 2026-12-16 — First real board against the routing it has: solderdemon_6502-handheld (2 layers, 116 nets, power nets 0.4 mm
+  by a class added to the DSN, as the project's own flow does). `-a 20 --via-cost 120`: 102 s, 0 open, nothing new in KiCad's DRC,
+  222 vias, 14 538 mm. Freerouting 2.4.1 (`via_costs=120`): 392 s, 156 vias, 14 190 mm. Defaults, one attempt: 6 s, 276 vias, one
+  starved thermal. Settings alone do not close the gap (3 seeds each: via cost 30 → 120 gives 278 → 252 vias; more clean-up
+  passes nothing; a higher clean-up via cost is worse). Next: why signals need more vias here.
