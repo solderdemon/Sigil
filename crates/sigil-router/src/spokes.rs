@@ -358,11 +358,12 @@ impl View<'_> {
             let (dx, dy) = ((p.x - pad.at.x) as i128, (p.y - pad.at.y) as i128);
             (dx * dx + dy * dy, p.x, p.y)
         });
+        let size = board.via_of(fill.net);
         at.into_iter().find_map(|p| {
             let via = Via {
                 at: p,
-                diameter: board.rules.via_diameter,
-                drill: board.rules.via_drill,
+                diameter: size.diameter,
+                drill: size.drill,
                 from: LayerId(0),
                 to: LayerId(board.copper_layer_count() as u8 - 1),
                 net: fill.net,

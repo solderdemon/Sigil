@@ -3,9 +3,13 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use sigil_core::{Board, Fill, LayerId, NetId, Nm, Pad, plane::MIN_FILL_WIDTH};
+use sigil_core::{Board, Fill, LayerId, NetId, Nm, Pad, ViaSize, plane::MIN_FILL_WIDTH};
 
-use super::{SCALE, nets::NetState, options::RouteOptions};
+use super::{
+    SCALE,
+    nets::{NetState, least_via},
+    options::RouteOptions,
+};
 use crate::{
     CellIdx, RoutingGrid,
     grid::{BLOCKED, NO_OWNER, existing_copper},
@@ -40,7 +44,7 @@ pub(super) struct Congestion {
 /// Per-cell keep-outs that depend on who is routing: the net whose pad it is (only that
 /// net may use the cell), [`MULTI`], or `NO_OWNER`.
 pub(super) struct PadBans {
-    /// For the vias of every net: the clearance of the pad's net.
+    /// For the vias of every net: the smallest via, the clearance of the pad's net.
     via: Vec<u32>,
     /// Nets that need more room than the grid and `via` give them.
     classes: Vec<RuleClass>,
@@ -53,12 +57,13 @@ pub(super) struct PadBans {
     own_via: HashMap<u32, Vec<CellIdx>>,
 }
 
-/// The bans of all nets with the same track width and clearance, on top of what holds for
-/// every net: between two nets the larger clearance counts, and a wide track needs more
-/// room. Cells ascending, only those where the class changes anything.
+/// The bans of all nets with the same track width, clearance and via, on top of what holds for
+/// every net: between two nets the larger clearance counts, and a wide track or a big via
+/// needs more room. Cells ascending, only those where the class changes anything.
 struct RuleClass {
     width: Nm,
     clearance: Nm,
+    size: ViaSize,
     track: Vec<(CellIdx, u32)>,
     via: Vec<(CellIdx, u32)>,
 }
@@ -74,9 +79,15 @@ fn mark(ban: &mut [u32], c: CellIdx, v: u32) {
     *b = if *b == NO_OWNER || *b == v { v } else { MULTI };
 }
 
-/// Cells where a via of a net with `clearance` is too close to a pad or to copper from
-/// before routing, into `via`.
-fn via_bans(grid: &RoutingGrid, board: &Board, clearance: Nm, via: &mut [u32]) {
+/// Cells where a via of `size` of a net with `clearance` is too close to a pad, to copper or
+/// a hole from before routing, to a keep-out or to the board edge, into `via`.
+fn via_bans(
+    grid: &RoutingGrid,
+    board: &Board,
+    (size, clearance): (ViaSize, Nm),
+    edge: &[f64],
+    via: &mut [u32],
+) {
     let r = &board.rules;
     let plane = grid.nx * grid.ny;
     // Through vias span every layer: a pad on any layer bans them on all.
@@ -85,14 +96,53 @@ fn via_bans(grid: &RoutingGrid, board: &Board, clearance: Nm, via: &mut [u32]) {
     for pad in &board.pads {
         let v = pad.net.map_or(MULTI, |n| n.0);
         let clr = pad_clearance(board, pad).max(clearance);
-        for c in grid.cells_near_pad(pad, clr + r.via_diameter / 2, 0) {
+        for c in grid.cells_near_pad(pad, clr + size.diameter / 2, 0) {
             all_layers(c, v);
         }
     }
     for s in existing_copper(board) {
         let clr = board.clearance_of(s.net).max(clearance);
-        for (c, _) in grid.cells_near_stroke(&s, clr + r.via_diameter / 2, 0) {
+        for (c, _) in grid.cells_near_stroke(&s, clr + size.diameter / 2, 0) {
             all_layers(c, s.net.0);
+        }
+    }
+    // Room between the drills of vias, also of the same net.
+    for s in existing_copper(board).filter(|s| s.drill > 0) {
+        let d = (s.drill + size.drill) / 2 + r.hole_to_hole;
+        for l in 0..grid.nl {
+            for c in grid.cells_within(s.a, d, l) {
+                via[c as usize] = MULTI;
+            }
+        }
+    }
+    // The same for the holes of through-hole pads. Other nets keep off the copper, which
+    // is farther; a via of the pad's own net is of no use there, the pad is on every
+    // layer. A DSN does not say how big the hole is: at most the pad without its ring.
+    let hole_gap = r.hole_to_hole + size.drill / 2 - r.min_annular_ring;
+    let through = |p: &&Pad| grid.nl > 1 && p.layers.len() == grid.nl as usize;
+    for pad in board.pads.iter().filter(through) {
+        // Strictly closer than 1 nm: on the copper itself.
+        for c in grid.cells_near_pad(pad, hole_gap.max(1), 0) {
+            for l in 0..grid.nl {
+                via[(c + l * plane) as usize] = MULTI;
+            }
+        }
+    }
+    for k in &board.keepouts {
+        // A through via is on every layer, so one layer of the area is enough.
+        if k.vias && (0..grid.nl).any(|l| k.on_layer(LayerId(l as u8))) {
+            for c in grid.cells_near_keepout(k, r.clearance + size.diameter / 2, 0) {
+                for l in 0..grid.nl {
+                    via[(c + l * plane) as usize] = MULTI;
+                }
+            }
+        }
+    }
+    // Board edge: vias keep `edge_clearance` from it, for every net.
+    let via_edge = (r.edge_clearance + size.diameter / 2) as f64;
+    for (i, _) in edge.iter().enumerate().filter(|&(_, &d)| d < via_edge) {
+        for l in 0..grid.nl {
+            via[(i as CellIdx + l * plane) as usize] = MULTI;
         }
     }
 }
@@ -163,16 +213,20 @@ impl PadBans {
         let r = &board.rules;
         let plane = grid.nx * grid.ny;
         let mut via = vec![NO_OWNER; grid.len()];
-        via_bans(grid, board, 0, &mut via);
+        let edge = grid.edge_distances(board);
+        let least_via = least_via(board);
+        via_bans(grid, board, (least_via, 0), &edge, &mut via);
         // Big pads (thermal pads, tabs) have room for a via.
+        // Only vias of the pad's own net get there.
+        let own = |p: &Pad| p.net.map_or(r.via(), |n| board.via_of(n)).diameter;
         let small = |p: &&Pad| {
             let b = p.shape.bbox(p.at);
-            p.layers.len() == 1 && 2 * b.width().min(b.height()) < 5 * r.via_diameter
+            p.layers.len() == 1 && 2 * b.width().min(b.height()) < 5 * own(p)
         };
         let mut via_extra = Vec::new();
         for pad in board.pads.iter().filter(small) {
             via_extra.resize(grid.len(), 0);
-            for c in grid.cells_near_pad(pad, r.via_diameter / 2, 0) {
+            for c in grid.cells_near_pad(pad, own(pad) / 2, 0) {
                 for l in 0..grid.nl {
                     via_extra[(c + l * plane) as usize] = options.via_in_pad_cost * SCALE as u32;
                 }
@@ -195,49 +249,6 @@ impl PadBans {
                 }
             }
         }
-        // Room between the drills of vias, also of the same net.
-        for s in existing_copper(board).filter(|s| s.drill > 0) {
-            let d = (s.drill + r.via_drill) / 2 + r.hole_to_hole;
-            for l in 0..grid.nl {
-                for c in grid.cells_within(s.a, d, l) {
-                    via[c as usize] = MULTI;
-                }
-            }
-        }
-        // The same for the holes of through-hole pads. Other nets keep off the copper, which
-        // is farther; a via of the pad's own net is of no use there, the pad is on every
-        // layer. A DSN does not say how big the hole is: at most the pad without its ring.
-        let hole_gap = r.hole_to_hole + r.via_drill / 2 - r.min_annular_ring;
-        let through = |p: &&Pad| grid.nl > 1 && p.layers.len() == grid.nl as usize;
-        for pad in board.pads.iter().filter(through) {
-            // Strictly closer than 1 nm: on the copper itself.
-            for c in grid.cells_near_pad(pad, hole_gap.max(1), 0) {
-                for l in 0..grid.nl {
-                    via[(c + l * plane) as usize] = MULTI;
-                }
-            }
-        }
-        for k in &board.keepouts {
-            // A through via is on every layer, so one layer of the area is enough.
-            if k.vias && (0..grid.nl).any(|l| k.on_layer(LayerId(l as u8))) {
-                for c in grid.cells_near_keepout(k, r.clearance + r.via_diameter / 2, 0) {
-                    for l in 0..grid.nl {
-                        via[(c + l * plane) as usize] = MULTI;
-                    }
-                }
-            }
-        }
-        // Board edge: vias keep `edge_clearance` from it, for every net.
-        let edge = grid.edge_distances(board);
-        let via_edge = (r.edge_clearance + r.via_diameter / 2) as f64;
-        for (i, &d) in edge.iter().enumerate() {
-            for l in 0..grid.nl {
-                let c = i as CellIdx + l * plane;
-                if d < via_edge {
-                    via[c as usize] = MULTI;
-                }
-            }
-        }
         let mut own_via: HashMap<u32, Vec<CellIdx>> = HashMap::new();
         for (c, &v) in via.iter().enumerate() {
             if v != NO_OWNER && v != MULTI {
@@ -246,7 +257,7 @@ impl PadBans {
         }
         // The grid and `via` keep the clearance of the obstacle's net, for the default
         // width. That is enough for a net unless it is wider or asks for more clearance
-        // than some obstacle.
+        // than some obstacle. `via` is for the smallest via of all nets.
         let least = (board.pads.iter().map(|p| pad_clearance(board, p)))
             .chain(existing_copper(board).map(|s| board.clearance_of(s.net)))
             .fold(r.clearance, Nm::min);
@@ -254,10 +265,12 @@ impl PadBans {
         let mut class_of = HashMap::new();
         for net in &board.nets {
             let (width, clearance) = (board.track_width_of(net.id), board.clearance_of(net.id));
-            if width <= r.track_width && clearance <= least {
+            let size = board.via_of(net.id);
+            let more_via = clearance > least || size != least_via;
+            if width <= r.track_width && !more_via {
                 continue;
             }
-            let same = |c: &RuleClass| (c.width, c.clearance) == (width, clearance);
+            let same = |c: &RuleClass| (c.width, c.clearance, c.size) == (width, clearance, size);
             let k = classes.iter().position(same).unwrap_or_else(|| {
                 let mut ban = vec![NO_OWNER; grid.len()];
                 track_bans(grid, board, (width, clearance), &edge, &mut ban);
@@ -269,9 +282,9 @@ impl PadBans {
                 });
                 let track = track.collect();
                 let mut more = Vec::new();
-                if clearance > least {
+                if more_via {
                     ban.fill(NO_OWNER);
-                    via_bans(grid, board, clearance, &mut ban);
+                    via_bans(grid, board, (size, clearance), &edge, &mut ban);
                     let cells = (0..).zip(ban.iter().copied().zip(via.iter().copied()));
                     more = cells
                         .filter(|&(_, (v, base))| v != NO_OWNER && v != base && base != MULTI)
@@ -281,6 +294,7 @@ impl PadBans {
                 classes.push(RuleClass {
                     width,
                     clearance,
+                    size,
                     track,
                     via: more,
                 });

@@ -59,6 +59,7 @@ against (via count, total length, DRC).
 | 2026-12-15 | 0.1 continued searches | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | ADR-0015; byte-identical to the row above on z80, only faster. `-a 10` 16.9 s; m68k 10.5 s, `-a 10` 79 s. Third-party boards: same results, 30–40 % less time |
 | 2026-12-15 | 0.1 full zones as planes | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | ADR-0017; byte-identical on z80 and m68k (no zones), time not measured again. Third-party boards: same open connections, +0.2…3 % vias |
 | 2026-12-15 | 0.1 grid start fitted to pin gaps | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | ADR-0018; z80 unchanged (no shift). m68k default 172 vias, 26 855 mm, 12.6 s (mean of 4 seeds 159 → 168 vias); `-a 10` 150 vias, 26 272 mm, 69 s. CPU = GPU on bm05. Third-party boards: open connections 324 → 321 (dev), 712 → 701 (holdout) |
+| 2026-12-16 | 0.1 via size per net class | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | ADR-0011; byte-identical on z80 and m68k (one via for all nets), time not measured again. Other boards in KiCad: Rosco_Hat_RAM 2–6 hole errors → 0, elsoff 176 ring and hole errors → 0 |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

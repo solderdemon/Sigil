@@ -1,6 +1,7 @@
 use crate::units::{Nm, mm};
 
-/// Board-wide design rules. Per-net-class rules come later (see ROADMAP).
+/// Board-wide design rules. A [`crate::Net`] may override the track width, the clearance and
+/// the via.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DesignRules {
@@ -50,6 +51,24 @@ pub fn default_hole_to_hole() -> Nm {
 /// Via annular ring; low-cost fabs ask for 0.1–0.15 mm.
 pub fn default_annular_ring() -> Nm {
     mm(0.1)
+}
+
+/// Copper and hole of a through via.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ViaSize {
+    pub diameter: Nm,
+    pub drill: Nm,
+}
+
+impl DesignRules {
+    /// The via of nets that do not ask for another one.
+    pub fn via(&self) -> ViaSize {
+        ViaSize {
+            diameter: self.via_diameter,
+            drill: self.via_drill,
+        }
+    }
 }
 
 impl Default for DesignRules {

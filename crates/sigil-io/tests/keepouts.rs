@@ -1,6 +1,6 @@
 //! Keep-outs and pre-routed copper in a small hand-written DSN.
 
-use sigil_core::{LayerId, PadShape, Point, mm};
+use sigil_core::{LayerId, PadShape, Point, ViaSize, mm};
 use sigil_io::specctra;
 
 fn dsn(structure: &str, wiring: &str) -> String {
@@ -85,6 +85,28 @@ fn prerouted_copper_loads() {
     let mut again = b.clone();
     specctra::apply_ses(&mut again, &specctra::to_ses(&b)).unwrap();
     assert_eq!((&again.tracks, &again.vias), (&b.tracks, &b.vias));
+}
+
+/// A class names its via; a class with the board's via, or with one that is not in the
+/// library, has no size of its own.
+#[test]
+fn vias_of_net_classes_load() {
+    let src = dsn("", "").replace(
+        "(network (net A (pins U1-1)))",
+        r#"(network (net A (pins U1-1)) (net B) (net C) (net D)
+          (class big A (circuit (use_via "Via[0-1]_900:400_um")) (rule (width 200)))
+          (class same B (circuit (use_via "Via[0-1]_600:300_um")))
+          (class unknown C (circuit (use_via nothing))))"#,
+    );
+    let b = specctra::dsn_from_str(&src).unwrap();
+    let big = ViaSize {
+        diameter: mm(0.9),
+        drill: mm(0.4),
+    };
+    let vias: Vec<_> = b.nets.iter().map(|n| n.via).collect();
+    assert_eq!(vias, [Some(big), None, None, None]);
+    assert_eq!(b.via_of(b.nets[0].id), big);
+    assert_eq!(b.via_of(b.nets[1].id), b.rules.via());
 }
 
 /// Zones load as planes: with windows, on a power layer, and also for a net without pins.

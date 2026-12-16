@@ -2,7 +2,7 @@ use crate::{
     geom::{Point, Rect},
     keepout::Keepout,
     plane::Plane,
-    rules::DesignRules,
+    rules::{DesignRules, ViaSize},
     units::Nm,
 };
 
@@ -51,6 +51,12 @@ pub struct Net {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub clearance: Option<Nm>,
+    /// Net-class override of `DesignRules::via_diameter` and `via_drill`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub via: Option<ViaSize>,
 }
 
 impl Net {
@@ -60,6 +66,7 @@ impl Net {
             name: name.into(),
             track_width: None,
             clearance: None,
+            via: None,
         }
     }
 }
@@ -231,6 +238,11 @@ impl Board {
         self.net(id)
             .and_then(|n| n.clearance)
             .unwrap_or(self.rules.clearance)
+    }
+
+    /// The via that the router uses for this net.
+    pub fn via_of(&self, id: NetId) -> ViaSize {
+        self.net(id).and_then(|n| n.via).unwrap_or(self.rules.via())
     }
 
     /// Total routed track length.

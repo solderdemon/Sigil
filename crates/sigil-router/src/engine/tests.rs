@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use sigil_core::{Board, LayerId, Net, NetId, Pad, PadShape, Point, Rect, Track, drc, mm};
+use sigil_core::{Board, LayerId, Net, NetId, Pad, PadShape, Point, Rect, Track, ViaSize, drc, mm};
 
 use super::{
     RouteOptions, RouteResult, Router,
@@ -529,6 +529,89 @@ fn the_larger_clearance_of_two_nets_is_kept() {
             };
             let sweep = pollster::block_on(Router::new(lockstep, options).route(&b)).unwrap();
             assert_eq!(res.tracks, sweep.tracks, "{what}");
+        }
+    }
+}
+
+/// Every net gets the via of its class, bigger or smaller than the board's, and keeps its
+/// distance with it from pads, keep-outs, the edge and the other nets' tracks and vias.
+#[test]
+fn nets_have_vias_of_their_own_size() {
+    let mut b = board(2);
+    let size = |diameter, drill| ViaSize {
+        diameter: mm(diameter),
+        drill: mm(drill),
+    };
+    let net = |id, width: Option<f64>, via| {
+        let mut n = Net::new(NetId(id), format!("N{id}"));
+        n.track_width = width.map(mm);
+        n.via = via;
+        n
+    };
+    b.nets = vec![
+        net(1, None, Some(size(1.2, 0.6))),
+        net(2, Some(0.5), None),
+        net(3, None, None),
+        net(4, None, Some(size(0.45, 0.2))),
+        net(5, Some(0.4), Some(size(0.9, 0.4))),
+    ];
+    b.keepouts = vec![keepout((14.0, 15.0), (9.0, 11.0), vec![LayerId(0)])];
+    // Every net changes layers, all within the same few rows.
+    for n in 1..=5u32 {
+        let y = 5.0 + 1.6 * n as f64;
+        b.pads.push(pad(2.0, y, n, 0));
+        b.pads.push(pad(18.0, 20.0 - y, n, 1));
+        b.pads.push(pad(10.0, 1.0 + 1.9 * n as f64, 6 - n, 0));
+    }
+    for (batch, connections) in [(1, false), (16, false), (16, true)] {
+        for seed in 0..4 {
+            let options = RouteOptions {
+                batch,
+                batch_overlap: batch > 1,
+                connections,
+                seed,
+                ..Default::default()
+            };
+            let what = format!("batch {batch}, connections {connections}, seed {seed}");
+            let res = route(&b, options);
+            assert_eq!(res.failed, vec![], "{what}");
+            assert_drc_clean(&b, &res);
+            for n in &b.nets {
+                let mut vias = res.vias.iter().filter(|v| v.net == n.id).peekable();
+                assert!(vias.peek().is_some(), "{what}: net {:?}", n.id);
+                let of = b.via_of(n.id);
+                assert!(vias.all(|v| (v.diameter, v.drill) == (of.diameter, of.drill)));
+            }
+        }
+    }
+}
+
+/// For every two nets one of the footprints has room for all that the rules ask for.
+#[test]
+fn one_of_two_footprints_keeps_every_distance() {
+    let mut b = board(2);
+    for (w, c, v) in (0..27).map(|k| (k % 3, k / 3 % 3, k / 9)) {
+        let mut n = Net::new(NetId(b.nets.len() as u32 + 1), "N");
+        n.track_width = [None, Some(mm(0.1)), Some(mm(0.5))][w];
+        n.clearance = [None, Some(mm(0.1)), Some(mm(0.4))][c];
+        n.via = [(0.6, 0.3), (0.4, 0.2), (1.0, 0.5)].map(|(diameter, drill)| {
+            Some(ViaSize {
+                diameter: mm(diameter),
+                drill: mm(drill),
+            })
+        })[v];
+        b.nets.push(n);
+    }
+    let room = |n: &Net| (n.id, super::nets::Spacing::new(&b, n.id));
+    let nets: Vec<_> = b.nets.iter().map(room).collect();
+    for &(i, a) in &nets {
+        for &(j, o) in &nets {
+            let clr = b.clearance_of(i).max(b.clearance_of(j));
+            let (w, v) = (b.track_width_of(i) / 2, b.via_of(i).diameter / 2);
+            let (ow, ov) = (b.track_width_of(j) / 2, b.via_of(j).diameter / 2);
+            assert!(a.track_track.max(o.track_track) >= w + clr + ow);
+            assert!(a.via_track.max(o.track_via) >= v + clr + ow);
+            assert!(a.via_via.max(o.via_via) >= v + clr + ov);
         }
     }
 }

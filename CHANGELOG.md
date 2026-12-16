@@ -4,6 +4,12 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+### Added
+- Net classes can have their own via: read from `use_via` in a DSN, used by the router and
+  written to the session. Board JSON: optional `via: { diameter, drill }` (nm) on a net; without
+  it the net uses the via of `rules`. Rust: `Net::via`, `Board::via_of`, `ViaSize`. Boards whose
+  classes name other vias than the first one route differently.
+
 ### Changed
 - Inner layers that zones fill are used as planes also when the DSN marks them `signal`
   (ADR-0017): their nets are connected to them, and other tracks mostly keep off. More vias and

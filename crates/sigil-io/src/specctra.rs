@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use sigil_core::{
     Board, DesignRules, Keepout, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape, Plane,
-    Point, Rect, Track, Via,
+    Point, Rect, Track, Via, ViaSize,
 };
 
 use crate::{
@@ -364,6 +364,15 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
             for r in class.children("rule") {
                 apply_rule(r, frame, &mut w, &mut c)?;
             }
+            // The first via of the class, as for the board.
+            let via = class
+                .children("circuit")
+                .find_map(|c| c.child("use_via")?.atom(0))
+                .and_then(|name| {
+                    let &(diameter, drill) = ctx.vias.get(name)?;
+                    let drill = drill.unwrap_or(diameter / 2);
+                    Some(ViaSize { diameter, drill })
+                });
             for name in class.atoms().skip(1) {
                 if let Some(net) = net_by_name
                     .get(name)
@@ -371,6 +380,7 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
                 {
                     net.track_width = (w != Nm::MIN && w != board.rules.track_width).then_some(w);
                     net.clearance = (c != Nm::MIN && c != board.rules.clearance).then_some(c);
+                    net.via = via.filter(|&v| v != board.rules.via());
                 }
             }
         }

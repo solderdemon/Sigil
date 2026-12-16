@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use sigil_core::{Board, Fill, LayerId, NetId, Nm};
+use sigil_core::{Board, Fill, LayerId, Net, NetId, Nm, ViaSize};
 
 use super::{
     congestion::{Congestion, PadBans},
@@ -35,8 +35,8 @@ pub(super) struct NetState {
     pub(super) routed: bool,
     /// Connections missing in `paths`: the net is in `open + 1` pieces.
     pub(super) open: usize,
-    /// Width of the other nets' tracks that its footprint makes room for.
-    pub(super) neighbour_width: Nm,
+    /// How much room its footprint makes for other nets.
+    pub(super) spacing: Spacing,
     /// Current search-window margin (see [`RouteOptions::window_margin`]).
     pub(super) margin: Option<u32>,
 }
@@ -113,7 +113,7 @@ pub(super) fn net_states(
             vias: Vec::new(),
             routed: false,
             open: 0,
-            neighbour_width: neighbour_width(board, id),
+            spacing: Spacing::new(board, id),
             margin: options.window_margin,
         })
         // A net that its planes join completely has nothing to route yet, but the others may
@@ -247,23 +247,65 @@ fn landing_cells(grid: &RoutingGrid, s: &Stroke) -> Vec<CellIdx> {
     cells
 }
 
-/// The track width of other nets that the footprint of `net` must make room for, so that
-/// for every two nets at least one of the footprints keeps the larger clearance between
-/// them. A footprint always has room for default-width tracks, so a pair is safe already
-/// when the net with the larger clearance is next to a default-width track, or when the
-/// wider of two nets with the same clearance is looked at.
-fn neighbour_width(board: &Board, net: NetId) -> Nm {
-    let default = board.rules.track_width;
-    let (w, clr) = (board.track_width_of(net), board.clearance_of(net));
-    board
-        .nets
-        .iter()
-        .filter(|n| {
+/// Centre-to-centre distances that the footprint of a net keeps free: "ours" to "theirs".
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Spacing {
+    pub(super) track_track: Nm,
+    pub(super) via_track: Nm,
+    pub(super) track_via: Nm,
+    pub(super) via_via: Nm,
+}
+
+impl Spacing {
+    /// For every two nets at least one of the footprints must keep the larger clearance
+    /// between them. A footprint always has room for default-width tracks and for the
+    /// smallest via; here is how much more it needs. Of two nets
+    /// - with different clearances, the one with the larger looks after the pair;
+    /// - with the same clearance, one that is wider than the default looks after the two
+    ///   tracks, the one whose via is not the smallest after its via and the other's track,
+    ///   and the one with the bigger via after the two vias.
+    pub(super) fn new(board: &Board, net: NetId) -> Self {
+        let width = board.rules.track_width;
+        let least = least_via(board).diameter;
+        let (w, clr) = (board.track_width_of(net), board.clearance_of(net));
+        let via = board.via_of(net).diameter;
+        let (mut tt, mut vt, mut tv, mut vv) = (width, width, least, least);
+        for n in &board.nets {
             let c = n.clearance.unwrap_or(board.rules.clearance);
-            c < clr || (c == clr && w > default)
-        })
-        .map(|n| n.track_width.unwrap_or(default))
-        .fold(default, Nm::max)
+            let other_w = n.track_width.unwrap_or(width);
+            let other_via = n.via.unwrap_or(board.rules.via()).diameter;
+            let (less, same) = (c < clr, c == clr);
+            if less || (same && w > width) {
+                tt = tt.max(other_w);
+            }
+            if less || (same && (w > width || via > least)) {
+                vt = vt.max(other_w);
+            }
+            if less {
+                tv = tv.max(other_via);
+            }
+            if less || (same && other_via <= via) {
+                vv = vv.max(other_via);
+            }
+        }
+        Self {
+            track_track: w / 2 + clr + tt / 2,
+            via_track: via / 2 + clr + vt / 2,
+            track_via: w / 2 + clr + tv / 2,
+            via_via: (via + vv) / 2 + clr,
+        }
+    }
+}
+
+/// The smallest diameter and the smallest drill among the vias of the nets.
+pub(super) fn least_via(board: &Board) -> ViaSize {
+    let of = |n: &Net| n.via.unwrap_or(board.rules.via());
+    let least = |a: ViaSize, b: ViaSize| ViaSize {
+        diameter: a.diameter.min(b.diameter),
+        drill: a.drill.min(b.drill),
+    };
+    let all = board.nets.iter().map(of).reduce(least);
+    all.unwrap_or(board.rules.via())
 }
 
 /// Pseudo-random number in `[0, 1)` from `(seed, key)` (SplitMix64): the same on every

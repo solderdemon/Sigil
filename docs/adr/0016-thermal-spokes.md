@@ -53,7 +53,7 @@ them the same. All of them were on signal layers, where tracks cut the pour.
   errors; vias +9 % on these boards (761 → 828 with seed 0). z80 and m68k in `examples/` byte-identical.
 - Boards not looked at before, KiCad: 13 with seed 0: 35 → 30, 12 with seed 1: 14 → 8; vias +3 %.
   Rosco_Hat_RAM got 2 and 0 `hole_to_hole` and 2 and 2 `hole_clearance` errors more: its GND vias are
-  bigger in KiCad than in our model, which knows one via size (ROADMAP).
+  bigger in KiCad than in our model, which then knew one via size (fixed since, ADR-0011).
 - Corpus, seed 0: starved pads dev 39 → 32, holdout 13 → 10, vias +0.2 / +0.1 %, open connections,
   violations and time unchanged.
 - What is left: islands with no copper of the net above or below, and pads where KiCad's count and

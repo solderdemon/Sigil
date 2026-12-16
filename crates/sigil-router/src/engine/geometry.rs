@@ -2,7 +2,11 @@
 
 use sigil_core::{Board, LayerId, NetId, Nm, Point, Track, Via};
 
-use super::{escape, nets::NetState, options::RouteResult};
+use super::{
+    escape,
+    nets::{NetState, Spacing},
+    options::RouteResult,
+};
 use crate::{
     CellIdx, DistanceField, RoutingGrid, WaveRequest,
     grid::Stroke,
@@ -123,14 +127,13 @@ pub(super) fn footprints(
     net: &NetState,
     paths: &[Vec<CellIdx>],
 ) -> (Vec<CellIdx>, Vec<CellIdx>, Vec<CellIdx>) {
-    let r = &board.rules;
-    let (w, clr) = (board.track_width_of(net.id), board.clearance_of(net.id));
-    let other_w = net.neighbour_width;
-    // Centre-to-centre distances that must be kept.
-    let track_track = w / 2 + clr + other_w / 2;
-    let via_track = r.via_diameter / 2 + clr + other_w / 2; // our via ↔ their track
-    let track_via = w / 2 + clr + r.via_diameter / 2; // our track ↔ their via
-    let via_via = r.via_diameter + clr;
+    let w = board.track_width_of(net.id);
+    let Spacing {
+        track_track,
+        via_track,
+        track_via,
+        via_via,
+    } = net.spacing;
 
     // A 45° segment does not pass through cell centres: any point within `d` of it is
     // within `√(d² + (p·√2/2)²)` of one of its ends (median formula), so its ends get
@@ -284,7 +287,7 @@ pub(super) fn emit_geometry(
     if path.len() < 2 {
         return;
     }
-    let rules = &board.rules;
+    let via = board.via_of(net);
     let width = board.track_width_of(net);
     let first = LayerId(0);
     let last = LayerId((grid.nl - 1) as u8);
@@ -310,8 +313,8 @@ pub(super) fn emit_geometry(
             {
                 out.vias.push(Via {
                     at: prev.0,
-                    diameter: rules.via_diameter,
-                    drill: rules.via_drill,
+                    diameter: via.diameter,
+                    drill: via.drill,
                     from: first,
                     to: last,
                     net,

@@ -19,5 +19,5 @@ pub use board::{Board, Layer, LayerId, LayerKind, Net, NetId, Pad, PadShape, Tra
 pub use geom::{Point, Rect, point_in_polygon, point_segment_distance, segment_distance};
 pub use keepout::Keepout;
 pub use plane::{Fill, Plane};
-pub use rules::DesignRules;
+pub use rules::{DesignRules, ViaSize};
 pub use units::{Nm, mm, to_mm};

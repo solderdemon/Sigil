@@ -93,8 +93,8 @@ Order matters: each step unblocks the next.
    - [x] Islands closed by foreign tracks: stitched to another layer with a via (ADR-0016)
    - [ ] Starved thermals that are left (KiCad errors; z80 2–5, Freerouting's z80 0): no copper to
          stitch to, or KiCad counts fewer spokes than we do
-   - [ ] Via size per net class (`use_via`): the model has one via; KiCad then draws bigger ones with
-         too little room (Rosco_Hat_RAM: `hole_to_hole`, `hole_clearance`)
+   - [x] Via size per net class (`use_via`,
+         [ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
    - [ ] `sigil drc` has no options for plane clearance and thermal gap, so with `--ses` it can report
          dangling tracks that `bench` does not
    - [ ] Cut-outs inside the board: KiCad writes them as `(keepout "" (polygon signal …))`, so
@@ -633,3 +633,12 @@ Order matters: each step unblocks the next.
   Corpus, seed 0: same open connections, violations and time; starved pads dev 39 → 32, holdout 13 → 10;
   vias +0.2 / +0.1 %; one dev board with one error more (CM5, the ring of the new via, as on all its
   vias). Keep the corpus out of temporary folders, they get cleaned. Next: via size per net class.
+- 2026-12-16 — Via size per net class (`use_via`; ADR-0011). Until now every net got the board's first via, and
+  KiCad drilled it as the class says. KiCad, old → new: Rosco_Hat_RAM (3 seeds) hole errors 6 / 4 / 2 → 0,
+  elsoff (seed 0) 111 `annular_width` and 65 `hole_clearance` → 0, open connections 9 → 10; flat_hierarchy, where
+  no via is needed, as before. GPU = CPU on Rosco_Hat_RAM; z80 and m68k in `examples/` byte-identical. Corpus, seed 0:
+  19 files have classes with another via; the only change in open connections, violations or errors is
+  Issue039 0 → 1 open, over 8 seeds 3 → 2. Three boards ran into the corpus time limit because other work ran at
+  the same time; alone they are byte-identical. Not checked: elsoff on more seeds, time in the browser.
+  Not read: vias that a file names by `via_rule` instead of `use_via` (4 corpus files mention it).
+  Next: boards that do not converge (Issue103).
