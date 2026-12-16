@@ -3,6 +3,7 @@
 use crate::{
     board::LayerId,
     geom::{Point, Rect, point_in_polygon, segment_distance},
+    rules::DesignRules,
     units::Nm,
 };
 
@@ -10,7 +11,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 /// An area routed copper must stay out of, with the board's default clearance (as
-/// Freerouting treats DSN keep-outs, and as a non-plated hole needs). Pads are placement
+/// Freerouting treats DSN keep-outs, and as a non-plated hole needs) or, around a cut-out,
+/// the edge clearance. Pads are placement
 /// and are not affected.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
@@ -36,6 +38,12 @@ pub struct Keepout {
     /// Keeps vias out.
     #[cfg_attr(feature = "serde", serde(default = "yes"))]
     pub vias: bool,
+    /// The area is a hole in the board (a cut-out): copper keeps the edge clearance from it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub cutout: bool,
 }
 
 #[cfg(feature = "serde")]
@@ -44,6 +52,15 @@ fn yes() -> bool {
 }
 
 impl Keepout {
+    /// The distance that tracks and vias keep from the area.
+    pub fn clearance(&self, rules: &DesignRules) -> Nm {
+        if self.cutout {
+            rules.edge_clearance
+        } else {
+            rules.clearance
+        }
+    }
+
     pub fn on_layer(&self, l: LayerId) -> bool {
         self.layers.is_empty() || self.layers.contains(&l)
     }
@@ -100,6 +117,7 @@ mod tests {
             layers: vec![],
             tracks: true,
             vias: true,
+            cutout: false,
         };
         let p = Point::new;
         assert_eq!(k.distance(p(10, 10), p(10, 10)), 0.0);

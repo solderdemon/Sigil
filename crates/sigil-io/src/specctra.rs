@@ -292,8 +292,18 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         image_keepouts.insert(img.atom(0).unwrap_or_default(), read_keepouts(img)?);
     }
 
+    let kicad = root
+        .child("parser")
+        .and_then(|p| p.child("host_cad")?.atom(0))
+        .is_some_and(|host| host.starts_with("KiCad"));
     for k in read_keepouts(structure)? {
-        board.keepouts.push(k.place(&ctx, (0.0, 0.0), false, 0.0));
+        // KiCad writes a hole in the board's outline as a polygon on `signal`, and its
+        // keep-out areas on copper layers by name.
+        let cutout = kicad && k.layer == "signal" && k.outline.len() > 2;
+        board.keepouts.push(Keepout {
+            cutout,
+            ..k.place(&ctx, (0.0, 0.0), false, 0.0)
+        });
     }
 
     // Rules.
@@ -423,6 +433,7 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
             layers,
             tracks: true,
             vias: true,
+            cutout: false,
         };
         tracks.retain(|t| {
             if t.net == nobody {
@@ -529,6 +540,7 @@ impl LocalKeepout {
             },
             tracks: self.tracks,
             vias: self.vias,
+            cutout: false,
         }
     }
 }

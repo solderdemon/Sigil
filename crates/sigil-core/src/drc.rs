@@ -80,7 +80,8 @@ pub struct Violation {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum IssueKind {
-    /// Track or via copper closer than `edge_clearance` to the board edge, or outside it.
+    /// Track or via copper closer than `edge_clearance` to the board edge or a cut-out,
+    /// or outside the board.
     EdgeClearance,
     /// Two via drills closer than `hole_to_hole` (wall to wall), any nets.
     HoleSpacing,
@@ -534,10 +535,10 @@ fn edge_issues(board: &Board, issues: &mut Vec<Issue>) {
     }
 }
 
-/// Tracks and vias in a keep-out area, or within the default clearance of it.
+/// Tracks and vias in a keep-out area or a cut-out, or too close to it.
 fn keepout_issues(board: &Board, issues: &mut Vec<Issue>) {
-    let required = board.rules.clearance;
     for k in &board.keepouts {
+        let required = k.clearance(&board.rules);
         let Some(reach) = k.bbox().map(|b| b.inflate(required)) else {
             continue;
         };
@@ -548,7 +549,11 @@ fn keepout_issues(board: &Board, issues: &mut Vec<Issue>) {
             let gap = k.distance(a, b) - r;
             if gap < required as f64 - GAP_TOL {
                 issues.push(Issue {
-                    kind: IssueKind::Keepout,
+                    kind: if k.cutout {
+                        IssueKind::EdgeClearance
+                    } else {
+                        IssueKind::Keepout
+                    },
                     layer,
                     net: item.net,
                     at: Point::new(
@@ -916,8 +921,8 @@ impl<'a> ClearanceIndex<'a> {
         }) {
             return false;
         }
-        let clearance = self.board.rules.clearance;
         if self.board.keepouts.iter().any(|k| {
+            let clearance = k.clearance(&self.board.rules);
             k.tracks
                 && k.on_layer(t.layer)
                 && k.bbox()
@@ -1222,6 +1227,36 @@ mod tests {
         assert!(!r.is_clean());
         b.rules.edge_clearance = mm(0.2);
         assert!(!kinds(&check(&b)).contains(&IssueKind::EdgeClearance));
+    }
+
+    #[test]
+    fn copper_near_a_cutout() {
+        let mut b = board();
+        // Copper 0.25 mm below the hole: enough for a keep-out, not for an edge.
+        b.tracks = vec![track(1, 2.0, 2.0, 0)];
+        let (x0, x1, y0, y1) = (mm(5.0), mm(6.0), mm(2.35), mm(3.0));
+        b.keepouts = vec![crate::Keepout {
+            outline: vec![
+                Point::new(x0, y0),
+                Point::new(x1, y0),
+                Point::new(x1, y1),
+                Point::new(x0, y1),
+            ],
+            holes: vec![],
+            grow: 0,
+            layers: vec![],
+            tracks: true,
+            vias: true,
+            cutout: false,
+        }];
+        let found = |b: &Board| {
+            let k = kinds(&check(b));
+            let has = |x| k.contains(&x);
+            (has(IssueKind::Keepout), has(IssueKind::EdgeClearance))
+        };
+        assert_eq!(found(&b), (false, false));
+        b.keepouts[0].cutout = true;
+        assert_eq!(found(&b), (false, true));
     }
 
     #[test]

@@ -175,7 +175,7 @@ impl Fill {
         }
         for k in &board.keepouts {
             if let Some(b) = k.bbox().filter(|_| k.tracks && k.on_layer(layer)) {
-                let d = reach(board.rules.clearance.max(own));
+                let d = reach(k.clearance(&board.rules).max(own));
                 fill.clear(&mut open, b, d, |q| k.distance(q, q));
             }
         }

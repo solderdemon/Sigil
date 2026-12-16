@@ -231,8 +231,8 @@ impl RoutingGrid {
                 }
             }
         }
-        let keepout = g.track_keepout(board.rules.clearance + board.rules.track_width / 2);
         for k in board.keepouts.iter().filter(|k| k.tracks) {
+            let keepout = g.track_keepout(k.clearance(&board.rules) + board.rules.track_width / 2);
             for l in (0..g.nl).filter(|&l| k.on_layer(LayerId(l as u8))) {
                 for c in g.cells_near_keepout(k, keepout, l) {
                     g.cost[c as usize] = BLOCKED;

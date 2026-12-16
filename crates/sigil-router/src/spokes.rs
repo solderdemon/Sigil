@@ -414,7 +414,7 @@ impl View<'_> {
             d < ((o.drill + v.drill) / 2 + r.hole_to_hole) as f64
         };
         let kept_out = board.keepouts.iter().any(|k| {
-            let room = (r.clearance + v.diameter / 2) as f64;
+            let room = (k.clearance(r) + v.diameter / 2) as f64;
             k.vias && layers().any(|l| k.on_layer(l)) && k.distance(v.at, v.at) < room
         });
         if kept_out

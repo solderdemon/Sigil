@@ -131,7 +131,7 @@ fn via_bans(
     for k in &board.keepouts {
         // A through via is on every layer, so one layer of the area is enough.
         if k.vias && (0..grid.nl).any(|l| k.on_layer(LayerId(l as u8))) {
-            for c in grid.cells_near_keepout(k, r.clearance + size.diameter / 2, 0) {
+            for c in grid.cells_near_keepout(k, k.clearance(r) + size.diameter / 2, 0) {
                 for l in 0..grid.nl {
                     via[(c + l * plane) as usize] = MULTI;
                 }
@@ -177,8 +177,8 @@ fn track_bans(
             }
         }
     }
-    let keepout = grid.track_keepout(r.clearance + width / 2);
     for k in board.keepouts.iter().filter(|k| k.tracks) {
+        let keepout = grid.track_keepout(k.clearance(r) + width / 2);
         for l in (0..grid.nl).filter(|&l| k.on_layer(LayerId(l as u8))) {
             for c in grid.cells_near_keepout(k, keepout, l) {
                 track[c as usize] = MULTI;

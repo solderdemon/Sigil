@@ -276,6 +276,7 @@ fn keepout(x: (f64, f64), y: (f64, f64), layers: Vec<LayerId>) -> sigil_core::Ke
         layers,
         tracks: true,
         vias: true,
+        cutout: false,
     }
 }
 
@@ -635,6 +636,35 @@ fn edge_clearance_is_a_rule_of_the_board() {
         assert_eq!(res.failed, vec![], "{clearance}");
         assert_drc_clean(&b, &res);
     }
+}
+
+/// Copper keeps the edge clearance from a cut-out, tracks of every width and vias; from a
+/// plain keep-out of the same shape only the track clearance.
+#[test]
+fn cutouts_have_the_clearance_of_the_edge() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+    b.nets[1].track_width = Some(mm(0.6));
+    b.pads = vec![
+        pad(2.0, 9.0, 1, 0),
+        pad(18.0, 9.0, 1, 0),
+        pad(2.0, 11.0, 2, 0),
+        pad(18.0, 11.0, 2, 1),
+    ];
+    // In the way of both, they go around it.
+    let hole = keepout((8.0, 12.0), (7.0, 13.0), vec![]);
+    let nearest = |b: &Board| {
+        let res = route(b, RouteOptions::default());
+        assert_eq!(res.failed, vec![]);
+        assert_drc_clean(b, &res);
+        let gap = |t: &Track| hole.distance(t.start, t.end) - t.width as f64 / 2.0;
+        res.tracks.iter().map(gap).fold(f64::INFINITY, f64::min)
+    };
+    b.rules.edge_clearance = mm(0.8);
+    b.keepouts = vec![hole.clone()];
+    assert!(nearest(&b) < mm(0.8) as f64);
+    b.keepouts[0].cutout = true;
+    assert!(nearest(&b) >= mm(0.8) as f64 - 2.0);
 }
 
 /// 45° routing on a crowded random board: every net routed, real-geometry DRC clean,

@@ -81,8 +81,9 @@ Order matters: each step unblocks the next.
          nets ([ADR-0012](docs/adr/0012-incomplete-routings.md))
    - [x] Salvage that may also move neighbours ([ADR-0013](docs/adr/0013-pushing-nets-aside.md))
    - [x] Time on boards with big nets ([ADR-0015](docs/adr/0015-continued-searches.md))
-   - [ ] Time on boards that do not converge (Issue103: 108 s, 165 iterations): reroute only the
-         connections in conflict, or less waiting for the longest net of a batch
+   - [ ] Time on boards that do not converge (Issue103: ~100 s, 108–200 iterations). Five ideas tried
+         without success, see the log of 2026-12-16; what is left is the inner loop of the A*
+         (~60 ns per heap pop), or a solver that does not mind big searches (GPU)
    - [x] Pads that need more than a straight escape and a jog
          ([ADR-0014](docs/adr/0014-ways-out-around-corners.md))
    - [x] Narrow gaps between pins that no grid line ran through
@@ -97,8 +98,8 @@ Order matters: each step unblocks the next.
          [ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
    - [ ] `sigil drc` has no options for plane clearance and thermal gap, so with `--ses` it can report
          dangling tracks that `bench` does not
-   - [ ] Cut-outs inside the board: KiCad writes them as `(keepout "" (polygon signal …))`, so
-         copper keeps only the track clearance from them, not the edge clearance (Watchy)
+   - [x] Cut-outs inside the board: KiCad writes them as `(keepout "" (polygon signal …))` in the
+         structure; copper keeps the edge clearance from them (`Keepout::cutout`)
    - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
    - [x] Pads on or over the board edge (Issue110): reached at the inner part of their copper
    - [x] Copper-to-edge: `--edge-clearance-mm` (the DSN has no rule). Default stays 0.3 mm;
@@ -642,3 +643,19 @@ Order matters: each step unblocks the next.
   the same time; alone they are byte-identical. Not checked: elsoff on more seeds, time in the browser.
   Not read: vias that a file names by `via_rule` instead of `use_via` (4 corpus files mention it).
   Next: boards that do not converge (Issue103).
+- 2026-12-16 — Boards that do not converge: nothing gained, no code changed. Issue103 (mostly seeds 0 and 1; today
+  96–119 s, 30 / 17 open connections). Stopping early when the trend says hopeless: a third of the time, but 26 / 35 open, and
+  RoyalBlue54L loses 2 in both seeds. Rerouting only the connections in conflict: half of the searches, the same time (86–123 s),
+  18–41 open. Search windows: 72–136 s, 28–43 open. Batches of 32 or 64 from iteration 25: 67–116 s, mean of 3 seeds 26 → 39 and 36 open.
+  Search from both ends (counted, not built; seed 0): late in the negotiation 72 M cells instead of 64 M. Where the time goes: 99 % of an
+  iteration are searches; late ones take 8 times as long as the first ones (168 k heap pops instead of 24 k), since
+  a net looks far around before it accepts a conflict; and batches wait for their longest net (75 ms, when an even split over 10 threads
+  would be 33 ms). Learned: one seed misled us twice (the early stop looked like a pure gain); profile before sweeping options.
+  Next: cut-outs inside the board.
+- 2026-12-16 — Cut-outs inside the board keep the edge clearance (`Keepout::cutout`, read from files of KiCad, which
+  also writes mounting holes drawn on `Edge.Cuts` that way). KiCad, seed 0: solderdemon_6502-badge 3 `copper_edge_clearance`
+  errors → 0; m68k-audio, z80-audio, 6502-handheld the same as before; Watchy still 10 open and a few shorts, not from this.
+  The 24 corpus files with cut-outs, seed 0, new DRC on both results: copper too close to an edge dev 80 → 0, holdout 17 → 13,
+  and those 13 came with the files. Open connections: holdout same; dev 34 → 37, all Issue022, which over seeds
+  1–3 has 5 → 3. Other files route as before by construction; z80 and m68k byte-identical. Not checked: KiCad on more
+  seeds. Next: starved thermals that are left, or the inner loop of the A*.

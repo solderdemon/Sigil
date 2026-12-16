@@ -60,6 +60,23 @@ fn keepouts_load() {
     assert_eq!(hole.grow, mm(0.5));
 }
 
+/// KiCad writes a hole in the board's outline as a polygon on `signal`; its keep-out areas
+/// name a copper layer. Other programs may mean a plain keep-out by the former.
+#[test]
+fn holes_in_the_board_are_cutouts() {
+    let areas = r#"(keepout "" (polygon signal 0 1000 -1000 3000 -1000 3000 -3000))
+        (keepout "" (polygon F.Cu 0 6000 -1000 9000 -1000 9000 -3000))"#;
+    let cutouts = |src: &str| -> Vec<bool> {
+        let b = specctra::dsn_from_str(src).unwrap();
+        b.keepouts.iter().map(|k| k.cutout).collect()
+    };
+    let src = dsn(areas, "");
+    // The last one is the hole of the footprint.
+    assert_eq!(cutouts(&src), [false, false, false]);
+    let kicad = src.replace("(parser ", r#"(parser (host_cad "KiCad's Pcbnew") "#);
+    assert_eq!(cutouts(&kicad), [true, false, false]);
+}
+
 #[test]
 fn unknown_keepout_shape_is_an_error() {
     let r = specctra::dsn_from_str(&dsn(r#"(keepout "" (qarc F.Cu 0 0 0 1 1 1 0))"#, ""));
