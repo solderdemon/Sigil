@@ -51,7 +51,7 @@ sigil-router  ←  sigil-gpu
    The built-in DRC (`sigil_core::drc`) is the judge: a router change that leaves DRC
    violations or unconnected connections on z80 is a regression, whatever the router says.
    Our DRC only sees what the DSN carries: after larger changes let KiCad judge, too
-   (`scripts/kicad_check.py`, on copies of `.kicad_pcb` files).
+   (`scripts/kicad_check.py`, on copies of `.kicad_pcb` files; `--tries N` keeps KiCad's best of N).
 9. **Do not fit the router to two boards.** Run `scripts/corpus.py` over many third-party
    boards (e.g. the `fixtures/` of the Freerouting repository) before and after a router
    change. Debug and tune on the *dev* set only; a change counts as better if the *holdout*

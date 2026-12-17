@@ -41,3 +41,27 @@ from scratch (z80 190 → 174 vias). Larger limits than 12 nets / 24 searches ga
   (Part of that was the import, not the pads: see ADR-0014.)
 - A single run takes about 1.5× as long (z80 2.4 → 3.9 s, m68k 9.5 → 14.4 s). `--push-passes 0`
   gives the old result.
+
+## Update 2026-12-16: more kinds of moves
+solderdemon_6502-handheld came out with 276 vias where Freerouting has 156. More passes of the
+same moves gained nothing: they end in a local minimum. The passes now differ, three kinds at two
+prices make a round of six:
+
+- The price of foreign copper alternates between 50 and 30: where one finds nothing more, the
+  other does (handheld, 3 seeds: 278 → 248 vias).
+- `Move::Net` routes a whole net again, `Move::Via` takes out only the paths that use one via and joins
+  what falls apart (278 → 259 on its own).
+- `Move::Around` takes out the paths of *all* nets within 5 or 10 cells of a via, and lays them again
+  one after the other, the net of the via first. Whether it pays is asked only when all of them
+  have had their turn (handheld 245 → 223, dev boards −4 %).
+- In all but the last round a move may make things worse by up to 100 cells of length, half a
+  via. On the dev boards 0 → 30 → 100 gave fewer vias each time, at the same length. A net that comes back
+  on its old way does not count as a move.
+
+`push_passes` is 18 now; it stops after three passes in a row with few moves. Means of 3 seeds:
+handheld 278 → 205 vias, z80 176 → 124. 26 dev boards, 2 seeds: 6645 → 5940, open 33 → 32.
+
+A higher via cost from the start gives fewer vias still (handheld 205 → 198 at 120), but now and then
+leaves a connection open on other boards, so the default stays at 30 and `--attempts` tries up to 4×.
+Without a preferred direction in the clean-up: no difference. The price is time, see the ROADMAP log:
+quality was put first on purpose.

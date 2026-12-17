@@ -1267,6 +1267,7 @@ fn a_connection_pushes_another_net_aside() {
             present: 50.0,
             max_searches: 24,
             max_nets: 12,
+            slack: 0.0,
         };
         let mut out = RouteResult::default();
         let push = router.push_all(
@@ -1295,6 +1296,70 @@ fn a_connection_pushes_another_net_aside() {
             let after = (nets[two].paths.clone(), grid.cost, cong.occ);
             assert!(after == before, "a move that does not pay left a trace");
         }
+    }
+}
+
+/// Net 1 dives under net 2. Taking out one of its vias pushes net 2 around a pad of net 1
+/// and saves both vias; with no room for that, nothing changes.
+#[test]
+fn a_via_is_saved_by_pushing_another_net_aside() {
+    for way_around in [true, false] {
+        let mut b = board(2);
+        b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+        let (left, right) = if way_around { (4.0, 16.0) } else { (0.8, 19.2) };
+        b.pads = vec![
+            pad(left, 10.0, 1, 0),
+            pad(right, 10.0, 1, 0),
+            pad(10.0, 0.8, 2, 0),
+            pad(10.0, 19.2, 2, 0),
+        ];
+        let options = RouteOptions::default();
+        let mut grid = prepare_grid(&b, &options, "cpu").unwrap();
+        let bans = PadBans::new(&grid, &b, &options, &[]);
+        let mut nets = net_states(&grid, &b, &bans, &options, &[]);
+        let mut cong = Congestion::new(&mut grid, bans, 1e6);
+        let mut router = Router::new(CpuSolver::default(), options);
+        let at = |id| nets.iter().position(|n| n.id == NetId(id)).unwrap();
+        let (one, two) = (at(1), at(2));
+        for (k, via_cost) in [(two, 10_000), (one, 30)] {
+            let search = Search {
+                via_cost,
+                margin: None,
+                pathfinder: false,
+            };
+            let found = router.search_net(&mut grid, &mut cong, &nets[k], search);
+            let found = pollster::block_on(found).found.unwrap();
+            install(&mut grid, &b, &mut cong, &mut nets[k], Some(found));
+        }
+        let vias = |net: &super::nets::NetState| net.vias.len() / 2;
+        assert_eq!((vias(&nets[one]), vias(&nets[two])), (2, 0));
+
+        let before = nets[two].paths.clone();
+        let moves = vec![Move::Via(one, nets[one].vias[0])];
+        let goal = Goal {
+            search_via: 200,
+            via_value: 200.0,
+            present: 50.0,
+            max_searches: 24,
+            max_nets: 12,
+            slack: 0.0,
+        };
+        let mut out = RouteResult::default();
+        let push = router.push_all(
+            &mut grid,
+            &b,
+            &mut nets,
+            &mut cong,
+            &mut [],
+            moves,
+            goal,
+            &mut out,
+        );
+        let taken = pollster::block_on(push).unwrap();
+        assert_eq!(taken, way_around as usize);
+        assert_eq!(vias(&nets[one]), if way_around { 0 } else { 2 });
+        assert_eq!((nets[one].open, nets[two].open), (0, 0));
+        assert_eq!(nets[two].paths == before, !way_around);
     }
 }
 

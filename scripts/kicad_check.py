@@ -17,12 +17,17 @@ because a DSN does not carry them.
 
 import argparse
 import json
+import re
 import shutil
 import subprocess
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+# Of the tries, in pairs: few vias need a high cost, hard boards a low one.
+VIA_COSTS = [30, 60, 120, 90]
 
 
 def prepare(src, pcb, dsn):
@@ -37,8 +42,22 @@ def prepare(src, pcb, dsn):
     for track in list(board.GetTracks()):
         board.Delete(track)
     board.Save(str(pcb))
+    # KiCad exports rule areas that only keep pours out as if nothing were allowed there.
+    no_pour = [
+        z for z in board.Zones()
+        if z.GetIsRuleArea() and z.GetDoNotAllowZoneFills()
+        and not z.GetDoNotAllowTracks() and not z.GetDoNotAllowVias()
+    ]  # fmt: skip
+    areas = {}
+    for z in no_pour:
+        for layer in z.GetLayerSet().CuStack():
+            name = board.GetLayerName(layer)
+            areas.setdefault(name, pcbnew.SHAPE_POLY_SET()).BooleanAdd(z.Outline())
+        board.Delete(z)
     if not pcbnew.ExportSpecctraDSN(board, str(dsn)):
         raise RuntimeError("DSN export failed")
+    if areas:
+        dsn.write_text(cut_planes(dsn.read_text(), areas))
     zones = [z for z in board.Zones() if not z.GetIsRuleArea()]
     rules = {
         "--edge-clearance-mm": board.GetDesignSettings().m_CopperEdgeClearance,
@@ -46,6 +65,35 @@ def prepare(src, pcb, dsn):
         "--thermal-gap-mm": max((z.GetThermalReliefGap() for z in zones), default=0),
     }
     return {k: v / 1e6 for k, v in rules.items() if v > 0}
+
+
+def cut_planes(text, areas):
+    """Give the planes in the DSN `text` (in um) a window where `areas` (by layer) overlap them."""
+    import pcbnew
+
+    def windows(m):
+        layer = m["layer"].strip('"')
+        if layer not in areas:
+            return m[0]
+        xy = [round(float(v) * 1000) for v in m["xy"].split()]
+        plane = pcbnew.SHAPE_POLY_SET()
+        plane.NewOutline()
+        for x, y in zip(xy[::2], xy[1::2]):
+            plane.Append(x, -y)
+        plane.BooleanIntersection(areas[layer])
+        plane.Fracture()
+        out = m[0]
+        for i in range(plane.OutlineCount()):
+            ring = plane.Outline(i)
+            points = [ring.CPoint(k) for k in range(ring.PointCount())]
+            xy = " ".join(f"{q.x / 1000:g} {-q.y / 1000:g}" for q in points + points[:1])
+            out += f" (window (polygon {m['layer']} 0 {xy}))"
+        return out
+
+    if "(unit um)" not in text:
+        raise RuntimeError("DSN is not in um")
+    plane = r'(?<=\(plane )(?P<net>"[^"]*"|\S+) \(polygon (?P<layer>"[^"]*"|\S+) 0(?P<xy>[-\d.\s]+)\)'
+    return re.sub(plane, windows, text)
 
 
 def import_ses(pcb, ses, out):
@@ -75,7 +123,32 @@ def key(v):
     return v["type"], tuple(sorted(i["uuid"] for i in v["items"]))
 
 
+def best_of(args, src, extra):
+    """Route the board `--tries` times, each with another seed and via cost, and keep what KiCad
+    finds best: fewest open connections, then fewest new errors, then fewest vias."""
+
+    def one(i):
+        more = ["--seed", str(i), "--via-cost", str(VIA_COSTS[i // 2 % len(VIA_COSTS)])]
+        command = [sys.executable, __file__, str(src), "-o", str(args.out / f"try-{i}")]
+        command += ["--sigil", args.sigil, "--cli", args.cli, "--timeout", str(args.timeout)]
+        run = subprocess.run([*command, "--", *extra, *more], capture_output=True, text=True)
+        lines = [line for line in run.stdout.splitlines() if line.startswith("{")]
+        return json.loads(lines[-1]) | {"try": i} if lines else None
+
+    with ThreadPoolExecutor(args.jobs) as pool:
+        results = [r for r in pool.map(one, range(args.tries)) if r]
+    if not results:
+        raise RuntimeError("no try gave a result")
+    best = min(results, key=lambda r: (r["unconnected"], sum(r["errors"].values()), r["vias"]))
+    work = args.out / src.stem
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(args.out / f"try-{best['try']}" / src.stem, work)
+    return best | {"tries": [[r["unconnected"], sum(r["errors"].values()), r["vias"]] for r in results]}
+
+
 def check(args, src, extra):
+    if args.tries > 1:
+        return best_of(args, src, extra)
     work = args.out / src.stem
     work.mkdir(parents=True, exist_ok=True)
     bare, dsn, ses = work / "bare.kicad_pcb", work / "bare.dsn", work / "sigil.ses"
@@ -124,6 +197,8 @@ def main():
     p.add_argument("--sigil", default="target/release/sigil")
     p.add_argument("--cli", default="kicad-cli")
     p.add_argument("--timeout", type=float, default=600)
+    p.add_argument("--tries", type=int, default=1, help="route so many times, keep KiCad's best")
+    p.add_argument("--jobs", type=int, default=4, help="tries at the same time")
     args = p.parse_args(argv)
     bad = False
     for src in args.boards:

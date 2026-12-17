@@ -13,14 +13,16 @@
 //!   short track from the pad across the island to the next copper of the pour that is
 //!   joined to something, around corners if need be;
 //! * where foreign tracks close the island completely, a *stitch*: a via from the island to
-//!   copper of the net on another layer.
+//!   copper of the net on another layer;
+//! * where there is no room on this layer, a short track into a pour on another one, which
+//!   KiCad counts, too.
 //!
 //! Only copper of the pad's own net is added, and not where it would push back the pour of
 //! another net on a layer with tracks, so no fill changes; a stitch may go through a plane of
 //! another net, if that cuts nothing off. A pad that cannot get all the spokes it needs is
 //! left as it is.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use sigil_core::{
     Board, Fill, LayerId, Nm, Point, Rect, Track, Via,
@@ -116,9 +118,11 @@ fn changes(routed: &Board, before: usize, fills: &[Fill], pierce: bool) -> Chang
     let live = Live::new(routed, fills);
     let mut index = ClearanceIndex::new(routed);
     let mut all = Changes::default();
-    for t in thermal::thermals(routed, fills, &live) {
-        // No tracks on a plane layer, not even these.
-        if !(t.is_starved() || only_islands(&t)) || routed.is_plane_layer(fills[t.fill].layer) {
+    let found = thermal::thermals(routed, fills, &live);
+    let unseen = unseen(routed, fills, &found);
+    for t in found.into_iter().chain(unseen) {
+        let wanting = t.is_starved() || only_islands(&t);
+        if !wanting && !doubtful(&t) {
             continue;
         }
         let view = View {
@@ -129,7 +133,10 @@ fn changes(routed: &Board, before: usize, fills: &[Fill], pierce: bool) -> Chang
             index: &index,
             stitches: &all.vias,
         };
-        let Some(new) = view.fix(&t, pierce) else {
+        let plane = routed.is_plane_layer(fills[t.fill].layer);
+        // No tracks on a plane layer, not even these.
+        let new = (wanting && !plane && has_spokes(&t)).then(|| view.fix(&t, pierce));
+        let Some(new) = new.flatten().or_else(|| view.elsewhere(&t)) else {
             continue;
         };
         for t in &new.tracks {
@@ -168,7 +175,103 @@ fn only_islands(t: &Thermal) -> bool {
     t.spokes.is_empty() && t.dead > 0
 }
 
+/// Does the count of the pad rest on spokes that KiCad may see otherwise: those shared with a
+/// neighbour, and those into islands?
+fn doubtful(t: &Thermal) -> bool {
+    t.spokes.len() + t.tracks.len() < MIN_SPOKES
+}
+
+fn has_spokes(t: &Thermal) -> bool {
+    t.spokes.len() + t.shared + t.dead > 0
+}
+
+/// The pads next to copper of a fill of their net into which we see no spoke, though KiCad, whose
+/// fill is a little different, may see one: without any. `found`: those with spokes.
+fn unseen(board: &Board, fills: &[Fill], found: &[Thermal]) -> Vec<Thermal> {
+    let seen: HashSet<(usize, usize)> = found.iter().map(|t| (t.pad, t.fill)).collect();
+    let mut out = Vec::new();
+    for (f, fill) in fills.iter().enumerate() {
+        let reach = board.rules.thermal_gap + MIN_FILL_WIDTH;
+        for (k, pad) in board.pads.iter().enumerate() {
+            if pad.net == Some(fill.net)
+                && pad.layers.contains(&fill.layer)
+                && !seen.contains(&(k, f))
+                && !fill
+                    .parts_in(pad.shape.bbox(pad.at).inflate(reach), |_| 0.0)
+                    .is_empty()
+            {
+                out.push(Thermal {
+                    pad: k,
+                    fill: f,
+                    spokes: Vec::new(),
+                    dead: 0,
+                    shared: 0,
+                    tracks: Vec::new(),
+                });
+            }
+        }
+    }
+    out
+}
+
 impl View<'_> {
+    /// For a pad with no room for what it needs on the layer of the fill: KiCad counts tracks
+    /// on every layer, if they end where the fill has copper, too. Cuts in tracks that are
+    /// there, then short tracks from the pad into a pour of the net on a layer with room. The
+    /// pad is joined better by them, though not on the layer in question.
+    fn elsewhere(&self, t: &Thermal) -> Option<Changes> {
+        let Self { board, fills, .. } = *self;
+        let pad = &board.pads[t.pad];
+        let counts = |t2: &Track| thermal::counts(board, fills, self.live, (t.pad, t.fill), t2);
+        let own = |i: &usize| board.tracks[*i].net == fills[t.fill].net;
+        let mut have = t.spokes.len();
+        have += if has_spokes(t) {
+            t.tracks.len()
+        } else {
+            (0..board.tracks.len())
+                .filter(own)
+                .filter(|&i| counts(&board.tracks[i]))
+                .count()
+        };
+        let cuts: Vec<_> = (self.before..board.tracks.len())
+            .filter(own)
+            .filter(|&i| !counts(&board.tracks[i]))
+            .filter(|&i| pad.layers.contains(&board.tracks[i].layer))
+            .filter_map(|i| self.cut(t, i, true))
+            .take(MIN_SPOKES.saturating_sub(have))
+            .collect();
+        have += cuts.len();
+        let mut tracks: Vec<Track> = Vec::new();
+        let others = fills.iter().enumerate().filter(|(f, o)| {
+            *f != t.fill
+                && o.net == fills[t.fill].net
+                && pad.layers.contains(&o.layer)
+                && !board.is_plane_layer(o.layer)
+        });
+        for (f, other) in others {
+            let there = Thermal {
+                fill: f,
+                ..t.clone()
+            };
+            let good = |p: Point| {
+                let stub = self.track(&there, pad.at, p);
+                // Copper around the end on both layers: it must not dangle.
+                counts(&stub) && self.live.at(fills, f, p) && other.covers(p)
+            };
+            let mut stubs = self.stubs(&there, good);
+            stubs.truncate(MIN_SPOKES.saturating_sub(have));
+            have += stubs.len();
+            tracks.extend(stubs);
+        }
+        // Of a pad without spokes we only guess that it has one in KiCad: one more is enough.
+        let wanted = if has_spokes(t) { MIN_SPOKES } else { 1 };
+        (have >= wanted && !(cuts.is_empty() && tracks.is_empty())).then(|| Changes {
+            cuts,
+            tracks,
+            ..Changes::default()
+        })
+    }
+
     /// What gives the pad of `t` the spokes it needs.
     fn fix(&self, t: &Thermal, pierce: bool) -> Option<Changes> {
         if let Some((cuts, tracks)) = self.spokes_for(t, &[]).or_else(|| self.bridged(t)) {
@@ -229,26 +332,7 @@ impl View<'_> {
         let Self { board, fills, .. } = *self;
         let fill = &fills[t.fill];
         let pad = &board.pads[t.pad];
-        // Where to cut the track `i` so that it counts, or does not.
-        let cut = |i: usize, wanted: bool| {
-            let track = &board.tracks[i];
-            let (from, to) = match (self.on_pad(t, track.start), self.on_pad(t, track.end)) {
-                (true, false) => (track.start, track.end),
-                (false, true) => (track.end, track.start),
-                _ => return None,
-            };
-            let counts = |p: Point| {
-                let (start, end) = (from, p);
-                let piece = Track {
-                    start,
-                    end,
-                    ..*track
-                };
-                thermal::counts(board, fills, self.live, (t.pad, t.fill), &piece)
-            };
-            let ok = |&p: &Point| !self.on_pad(t, p) && counts(p) == wanted;
-            along(from, to, fill.step()).find(ok).map(|p| (i, p))
-        };
+        let cut = |i: usize, wanted: bool| self.cut(t, i, wanted);
         let have = t.spokes.len() + t.shared + t.tracks.len();
         let more: Vec<_> = (self.before..board.tracks.len())
             .filter(|i| board.tracks[*i].net == fill.net && !t.tracks.contains(i))
@@ -274,6 +358,28 @@ impl View<'_> {
         };
         let stub = self.stubs(t, dead).into_iter().next()?;
         Some((Vec::new(), vec![stub]))
+    }
+
+    /// Where to cut the track `i` so that it counts as a spoke of `t`, or does not.
+    fn cut(&self, t: &Thermal, i: usize, wanted: bool) -> Option<(usize, Point)> {
+        let track = &self.board.tracks[i];
+        let (from, to) = match (self.on_pad(t, track.start), self.on_pad(t, track.end)) {
+            (true, false) => (track.start, track.end),
+            (false, true) => (track.end, track.start),
+            _ => return None,
+        };
+        let counts = |p: Point| {
+            let (start, end) = (from, p);
+            let piece = Track {
+                start,
+                end,
+                ..*track
+            };
+            thermal::counts(self.board, self.fills, self.live, (t.pad, t.fill), &piece)
+        };
+        let ok = |&p: &Point| !self.on_pad(t, p) && counts(p) == wanted;
+        let mut at = along(from, to, self.fills[t.fill].step());
+        at.find(ok).map(|p| (i, p))
     }
 
     /// Short straight tracks from the pad of `t` to the nearest points that are `good`, in all
@@ -770,6 +876,40 @@ mod tests {
         assert_eq!(tracks_length(&tracks), length);
         b.tracks = tracks;
         assert_eq!(sigil_core::drc::check(&b).warnings(), 0);
+    }
+
+    /// Walls leave the pad one spoke and no room for another. The second layer has room: a track
+    /// there that ends over the copper of the first one counts, but only in a pour of the net.
+    #[test]
+    fn a_pad_without_room_gets_a_track_on_another_layer() {
+        for pour in [true, false] {
+            let mut b = board();
+            let mut layer = b.layers[0].clone();
+            layer.id = LayerId(1);
+            b.layers.push(layer);
+            b.pads.iter_mut().for_each(|p| p.layers.push(LayerId(1)));
+            if pour {
+                let plane = Plane {
+                    layer: LayerId(1),
+                    ..b.planes[0].clone()
+                };
+                b.planes.push(plane);
+            }
+            let mut tracks = vec![
+                wall(p(8.6, 8.6), p(8.6, 11.4)),
+                wall(p(8.6, 8.6), p(13.0, 8.6)),
+                wall(p(8.6, 11.4), p(13.0, 11.4)),
+            ];
+            let mut vias = Vec::new();
+            let fixed = add_spokes(&b, &mut tracks, &mut vias);
+            assert_eq!((fixed, vias.len()), (pour as usize, 0));
+            assert_eq!(tracks.len(), 3 + pour as usize);
+            assert!(tracks[3..].iter().all(|t| t.layer == LayerId(1)));
+            b.tracks = tracks;
+            let r = sigil_core::drc::check(&b);
+            assert!(r.violations.is_empty());
+            assert_eq!(r.warnings(), !pour as usize, "{:?}", r.issues);
+        }
     }
 
     #[test]

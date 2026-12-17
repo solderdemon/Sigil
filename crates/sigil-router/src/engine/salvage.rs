@@ -166,6 +166,7 @@ impl<S: WavefrontSolver> Router<S> {
             // More than in the clean-up: there are few of these moves, and they count more.
             max_searches: 100,
             max_nets: 30,
+            slack: 0.0,
         };
         for _ in 0..self.options.push_passes {
             let mut moves = Vec::new();

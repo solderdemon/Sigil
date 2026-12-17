@@ -1,5 +1,7 @@
 //! Via (and length) clean-up after the negotiation has converged.
 
+use std::collections::HashSet;
+
 use sigil_core::Board;
 use tracing::info;
 
@@ -23,7 +25,21 @@ const CLEANUP_GROUP: usize = 8;
 /// what is left for more of them.
 const PASSES_BEFORE_PUSH: u32 = 2;
 
-/// Another pushing pass takes as long as the last one; not worth it after so few moves.
+/// What the copper of other nets costs in a pushing pass. Where one price finds nothing
+/// more, another does.
+const PRICES: [f32; 2] = [50.0, 30.0];
+/// Half the size (in cells) of the square that a move clears around a via.
+const RADII: [u32; 2] = [5, 10];
+/// Whole nets, single vias, the surroundings of vias.
+const KINDS: u32 = 3;
+/// Every kind of move at every price.
+const ROUND: u32 = KINDS * PRICES.len() as u32;
+
+/// How much longer (in free cells) a move may make the tracks. Moves that gain nothing
+/// themselves make room for others; the last round takes only real gains.
+const SLACK: f64 = 100.0;
+
+/// No more passes after one of each kind with no more moves than this.
 const FEW_MOVES: usize = 3;
 
 impl<S: WavefrontSolver> Router<S> {
@@ -57,22 +73,42 @@ impl<S: WavefrontSolver> Router<S> {
         };
         self.cleanup_fixed(grid, board, nets, cong, workers, first, out)
             .await?;
-        let goal = Goal {
-            search_via: cleanup_via_cost,
-            via_value: cleanup_via_cost as f64,
-            present: 50.0,
-            max_searches: 24,
-            max_nets: 12,
-        };
         let vias = |nets: &[NetState]| nets.iter().map(|n| n.vias.len() as i64).sum::<i64>();
-        let mut changed = false;
+        let (mut changed, mut few) = (false, 0);
         for pass in 0..push_passes {
+            let (kind, step) = (pass % KINDS, pass / KINDS);
+            // The other way round in every second round.
+            let radius = RADII[(step + pass / ROUND) as usize % RADII.len()];
+            let around = kind == 2;
+            let goal = Goal {
+                search_via: cleanup_via_cost,
+                via_value: cleanup_via_cost as f64,
+                present: PRICES[step as usize % PRICES.len()],
+                slack: if pass + ROUND < push_passes {
+                    SLACK
+                } else {
+                    0.0
+                },
+                max_searches: if around { 60 } else { 24 },
+                max_nets: if around { 20 } else { 12 },
+            };
             let before = vias(nets);
             let mut order: Vec<usize> = (0..nets.len())
                 .filter(|&k| !nets[k].vias.is_empty())
                 .collect();
             order.sort_by_key(|&k| std::cmp::Reverse(nets[k].vias.len()));
-            let moves = order.into_iter().map(Move::Net).collect();
+            let moves = if kind == 0 {
+                order.into_iter().map(Move::Net).collect()
+            } else {
+                let vias = order.iter().flat_map(|&k| {
+                    let cells = one_via_each(&nets[k]).into_iter();
+                    cells.map(move |c| match around {
+                        true => Move::Around(k, c, radius),
+                        false => Move::Via(k, c),
+                    })
+                });
+                vias.collect()
+            };
             let taken = self
                 .push_all(grid, board, nets, cong, workers, moves, goal, out)
                 .await?;
@@ -83,7 +119,8 @@ impl<S: WavefrontSolver> Router<S> {
                 vias_removed = (before - vias(nets)) / grid.nl as i64,
                 "nets pushed aside"
             );
-            if taken <= FEW_MOVES {
+            few = if taken <= FEW_MOVES { few + 1 } else { 0 };
+            if few == KINDS {
                 break;
             }
         }
@@ -193,4 +230,18 @@ impl<S: WavefrontSolver> Router<S> {
         }
         Ok(())
     }
+}
+
+/// A via for every set of paths of `net` that vias have in common: taking the paths of one
+/// via out takes those of the others out, too.
+fn one_via_each(net: &NetState) -> Vec<CellIdx> {
+    let mut cells = net.vias.clone();
+    cells.sort_unstable();
+    let mut seen: HashSet<Vec<usize>> = HashSet::new();
+    cells.retain(|c| {
+        let paths = (0..net.paths.len()).filter(|&i| net.paths[i].contains(c));
+        let paths: Vec<usize> = paths.collect();
+        !paths.is_empty() && seen.insert(paths)
+    });
+    cells
 }

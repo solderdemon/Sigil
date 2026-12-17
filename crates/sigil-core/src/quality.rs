@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use crate::{
     board::{Board, LayerId, NetId},
-    drc::DrcReport,
+    drc::{DrcReport, Issue, IssueKind},
     geom::Point,
     units::Nm,
 };
@@ -44,6 +44,9 @@ pub struct Metrics {
     /// Warning-level issues (useless vias, acute angles).
     #[cfg_attr(feature = "serde", serde(default))]
     pub drc_warnings: usize,
+    /// Those of the warnings that KiCad calls errors: pads with too few thermal spokes.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub starved: usize,
 }
 
 impl Metrics {
@@ -94,6 +97,10 @@ pub fn measure(board: &Board, drc: &DrcReport) -> Metrics {
         drc_shorts: drc.shorts(),
         drc_errors: drc.errors(),
         drc_warnings: drc.warnings(),
+        starved: {
+            let starved = |i: &&Issue| i.kind == IssueKind::StarvedThermal;
+            drc.issues.iter().filter(starved).count()
+        },
     }
 }
 
@@ -183,7 +190,8 @@ pub fn compare(result: &Metrics, reference: &Metrics, limits: Thresholds) -> Com
 
 /// Index of the best of several results of the same board (e.g. restarts with different
 /// net orders). A clean result beats any unclean one; unclean ones rank by unconnected
-/// connections, then DRC violations; clean ones by [`compare`]'s score against the first
+/// connections, then DRC violations; clean ones by starved pads (errors in KiCad), then by
+/// [`compare`]'s score against the first
 /// clean result (the mean of the via and length ratios — the same trade-off the
 /// Freerouting comparison uses), then by bends. `None` for an empty slice.
 pub fn best(results: &[Metrics]) -> Option<usize> {
@@ -191,7 +199,7 @@ pub fn best(results: &[Metrics]) -> Option<usize> {
     let key = |m: &Metrics| match base {
         Some(b) if m.is_clean() => {
             let c = compare(m, b, Thresholds::default());
-            (0, 0, c.score.unwrap_or(f64::INFINITY), m.bends)
+            (0, m.starved, c.score.unwrap_or(f64::INFINITY), m.bends)
         }
         _ => (1, m.unconnected, m.drc_violations as f64, m.bends),
     };
@@ -296,7 +304,7 @@ mod tests {
             unconnected,
             ..Default::default()
         };
-        let results = [
+        let mut results = [
             m(100, 1000.0, 1), // fewest vias, but broken
             m(200, 1000.0, 0),
             m(180, 1050.0, 0), // (0.9 + 1.05) / 2 = 0.975 < 1
@@ -305,5 +313,8 @@ mod tests {
         assert_eq!(best(&results), Some(3));
         assert_eq!(best(&results[..1]), Some(0));
         assert_eq!(best(&[]), None);
+        // Fewer vias do not make up for a starved pad.
+        results[3].starved = 1;
+        assert_ne!(best(&results), Some(3));
     }
 }

@@ -88,9 +88,10 @@ kept only if it has fewer vias and is conflict-free in both directions (its line
 outside others' footprints, others' lines/vias outside its new footprints). Repeated
 until a pass removes nothing (at most `cleanup_passes`).
 
-Then `shove` tries each net with vias with foreign copper as a cost instead of a wall; the
-nets in its way are repaired and may push others in turn. The whole move is committed only if
-it ends without a conflict and the nets together are better off
+Then `shove` tries each net with vias, and each via on its own, and the surroundings of each via, with foreign copper as a cost
+(two prices in turn) instead of a wall; the nets in its way are repaired and may push others in turn. The whole move is committed only if
+it ends without a conflict and the nets together are better off; early passes also take moves that
+only make the tracks a little longer, because they make room for others
 ([ADR-0013](adr/0013-pushing-nets-aside.md)).
 
 Pad keep-outs that depend on who is routing are hard and lifted only for the pad's own

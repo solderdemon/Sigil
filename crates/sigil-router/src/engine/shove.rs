@@ -36,6 +36,11 @@ pub(super) enum Move {
     Net(usize),
     /// Join the piece of an incomplete net that has this cell to the rest of the net.
     Join(usize, CellIdx),
+    /// Take out the paths of a net that use this via, and join what falls apart.
+    Via(usize, CellIdx),
+    /// Take out the paths of all nets within some cells of this via of a net, and join what
+    /// falls apart, this net first.
+    Around(usize, CellIdx, u32),
 }
 
 /// What a move is for. Better is: fewer missing connections, then a lower sum of vias and
@@ -52,6 +57,8 @@ pub(super) struct Goal {
     /// A move is given up when it needs more searches or moves more nets than this.
     pub(super) max_searches: usize,
     pub(super) max_nets: usize,
+    /// How much worse (in cells) a move may make things.
+    pub(super) slack: f64,
 }
 
 /// A net as it is in the move, and how often it counts in `occ` / `vocc`.
@@ -117,8 +124,8 @@ impl Draft<'_> {
     }
 }
 
-fn better((open, cost): (i64, f64)) -> bool {
-    open < 0 || (open == 0 && cost < -0.5)
+fn better((open, cost): (i64, f64), slack: f64) -> bool {
+    open < 0 || (open == 0 && cost < slack - 0.5)
 }
 
 /// The pieces that `net` is in, biggest first; plane terminals are not listed cell by
@@ -268,7 +275,9 @@ impl<S: WavefrontSolver> Router<S> {
             cong.add(grid, &p.net, -p.weight);
             cong.add(grid, &nets[k], 1);
         }
-        Ok(pays?.then(|| {
+        // With slack, a net that came back on its old way would count as a move.
+        let new = |(&k, p): (&usize, &Placed)| p.net.paths != nets[k].paths;
+        Ok((pays? && draft.changed.iter().any(new)).then(|| {
             let changed = draft.changed.into_iter();
             changed.map(|(k, p)| (k, p.net)).collect()
         }))
@@ -285,7 +294,10 @@ impl<S: WavefrontSolver> Router<S> {
         goal: Goal,
         out: &mut RouteResult,
     ) -> Result<bool, RouteError> {
-        let (Move::Net(first) | Move::Join(first, _)) = what;
+        let (Move::Net(first)
+        | Move::Join(first, _)
+        | Move::Via(first, _)
+        | Move::Around(first, ..)) = what;
         let search = Search {
             via_cost: goal.search_via,
             margin: None,
@@ -294,6 +306,28 @@ impl<S: WavefrontSolver> Router<S> {
         let budget = out.expansions as usize + goal.max_searches;
         let mut queue = VecDeque::from([first]);
         let mut start = true;
+        let mut together = 0;
+        if let Move::Around(_, via, radius) = what {
+            if !draft.nets[first].vias.contains(&via) {
+                return Ok(false);
+            }
+            for (k, net) in clear_around(grid, board, draft.nets, first, via, radius) {
+                cong.add(grid, &draft.nets[k], -1);
+                cong.add(grid, &net, PLACED);
+                draft.changed.insert(
+                    k,
+                    Placed {
+                        net,
+                        weight: PLACED,
+                    },
+                );
+                if k != first {
+                    queue.push_back(k);
+                }
+            }
+            together = queue.len();
+            start = false;
+        }
         while let Some(k) = queue.pop_front() {
             // Take the net out. The entry in `changed` always says what is in `cong`.
             let old = draft.get(k).clone();
@@ -329,6 +363,15 @@ impl<S: WavefrontSolver> Router<S> {
                         return Ok(false);
                     }
                 }
+                Move::Via(_, via) if start => {
+                    if !net.paths.iter().any(|p| p.contains(&via)) {
+                        return Ok(false);
+                    }
+                    let kept = prune(&net, |i| !net.paths[i].contains(&via));
+                    (net.paths, net.open) = (kept.paths, kept.open);
+                    self.join_all(grid, cong, &mut net, may_miss, goal, out)
+                        .await?;
+                }
                 _ if start => {
                     let spec = self.search_net(grid, cong, &net, search).await;
                     spec.count_in(out);
@@ -356,8 +399,9 @@ impl<S: WavefrontSolver> Router<S> {
             let new = queue.iter().filter(|k| !draft.changed.contains_key(k));
             let moved = draft.changed.len() + new.count();
             // The nets that still have to move will hardly gain by it.
+            together = together.saturating_sub(1);
             if moved > goal.max_nets
-                || !better(draft.change(grid, goal, &queue))
+                || (together == 0 && !better(draft.change(grid, goal, &queue), goal.slack))
                 || (!queue.is_empty() && out.expansions as usize >= budget)
             {
                 return Ok(false);
@@ -398,6 +442,19 @@ impl<S: WavefrontSolver> Router<S> {
                 && !vfp.iter().any(|c| vias.contains(c))
         });
         (net.paths, net.open) = (kept.paths, kept.open);
+        self.join_all(grid, cong, net, may_miss, goal, out).await
+    }
+
+    /// Join the loose pieces of `net` until no more than `may_miss` are left.
+    async fn join_all(
+        &mut self,
+        grid: &mut RoutingGrid,
+        cong: &mut Congestion,
+        net: &mut NetState,
+        may_miss: usize,
+        goal: Goal,
+        out: &mut RouteResult,
+    ) -> Result<(), RouteError> {
         let mut closed: HashSet<CellIdx> = HashSet::new();
         while net.open > may_miss {
             let ends = loose_ends(net);
@@ -522,4 +579,42 @@ fn commit(
         lines.add(&nets[*k], 1);
     }
     false
+}
+
+/// The nets with paths within `radius` cells of `via` (on any layer), without those paths:
+/// `first`, then the others, those with the least to lay again first. Nets with planes stay.
+fn clear_around(
+    grid: &RoutingGrid,
+    board: &Board,
+    nets: &[NetState],
+    first: usize,
+    via: CellIdx,
+    radius: u32,
+) -> Vec<(usize, NetState)> {
+    let (nx, plane) = (grid.nx, grid.nx * grid.ny);
+    let xy = |c: CellIdx| ((c % plane) % nx, (c % plane) / nx);
+    let (x, y) = xy(via);
+    let near = |&c: &CellIdx| {
+        let (a, b) = xy(c);
+        a.abs_diff(x) <= radius && b.abs_diff(y) <= radius
+    };
+    let mut found: Vec<(usize, usize, NetState)> = Vec::new();
+    for (k, net) in nets.iter().enumerate() {
+        if k != first && net.planes > 0 {
+            continue;
+        }
+        let hit: Vec<bool> = net.paths.iter().map(|p| p.iter().any(near)).collect();
+        if !hit.contains(&true) {
+            continue;
+        }
+        let kept = prune(net, |i| !hit[i]);
+        let len = |paths: &[Vec<CellIdx>]| paths.iter().map(Vec::len).sum::<usize>();
+        let gone = len(&net.paths) - len(&kept.paths);
+        let mut net = net.clone();
+        (net.paths, net.open) = (kept.paths, kept.open);
+        (net.fp, net.vfp, net.vias) = footprints(grid, board, &net, &net.paths);
+        found.push((if k == first { 0 } else { gone }, k, net));
+    }
+    found.sort_by_key(|&(gone, k, _)| (gone, k));
+    found.into_iter().map(|(_, k, net)| (k, net)).collect()
 }

@@ -93,7 +93,8 @@ Order matters: each step unblocks the next.
          ([ADR-0016](docs/adr/0016-thermal-spokes.md))
    - [x] Islands closed by foreign tracks: stitched to another layer with a via (ADR-0016)
    - [x] Starved pads that are joined on another layer only (ADR-0016)
-   - [ ] Too many vias on solderdemon_6502-handheld: 222 at best, Freerouting 156 (signals alone 198 vs 154)
+   - [ ] Too many vias on solderdemon_6502-handheld: 189, Freerouting 156 (signals alone
+         162 vs 154; 20 on /GND, mostly stitches for islands of the pour)
    - [ ] Starved thermals that are left (KiCad errors; z80 0–2, Freerouting's z80 0; z80-lite 5–6): KiCad
          counts one spoke fewer than we do
    - [x] Via size per net class (`use_via`,
@@ -675,3 +676,15 @@ Order matters: each step unblocks the next.
   222 vias, 14 538 mm. Freerouting 2.4.1 (`via_costs=120`): 392 s, 156 vias, 14 190 mm. Defaults, one attempt: 6 s, 276 vias, one
   starved thermal. Settings alone do not close the gap (3 seeds each: via cost 30 → 120 gives 278 → 252 vias; more clean-up
   passes nothing; a higher clean-up via cost is worse). Next: why signals need more vias here.
+- 2026-12-17 — Quality before speed (the owner's call). Fewer vias: the pushing passes differ in the price of foreign copper, move
+  single vias, take moves that gain nothing yet, and lay the tracks around a via again all together (ADR-0013, update); attempts
+  try via costs up to 4×. Starved thermals: cuts and short tracks on another layer, doubtful spokes do not count, attempts with
+  starved pads come last (ADR-0016). `scripts/kicad_check.py`: rule areas that only keep pours out were exported by KiCad as full
+  keep-outs; now they are windows in the planes (roscram01: 3 open → 0, 61 → 24 vias). `--tries N` lets KiCad pick the best of N.
+  Results, all against 28e11ec: 24 KiCad boards, seed 1: 1832 → 1342 vias, open 3 → 0, starved 16 → 12. Six boards that had some, with
+  `--tries 8`: five clean, z80-lite 1 left. handheld: 189 vias (162 on signals; Freerouting 156 and 154), 14 288 mm, no errors in KiCad
+  (seed 5, `--via-cost 60`, the best of six). Third-party boards without the 17 slowest, seed 0: dev −11 %, holdout −14 % vias,
+  none worse. The 17 slowest were not run with this version; some will take longer than the 120 s limit of `corpus.py`.
+  Time: about 3× on those boards (z80 3 → 13 s, m68k 11 → 58 s, handheld 6 → 32 s). Learned: more passes of one kind do nothing,
+  different kinds do; most /GND vias on the handheld are stitches for islands, not routing. Next: speed. Ideas: do not try a move
+  again where nothing has changed since, smaller search windows for moves, `the_larger_clearance_of_two_nets_is_kept` takes over 60 s.
