@@ -738,3 +738,9 @@ Order matters: each step unblocks the next.
   instead of 60 searches for them: 7 % less or no less time, 1066 and 1045 vias. Keeping g in the heap, to compute the bound once per cell: no
   fewer cycles. Learned: the number of searches says little, count the cells; and compare cycles (`/usr/bin/time -l`), as wall
   time varied by 60 % with other work on the machine. Next: 4 of 10 cores are busy in the clean-up.
+- 2026-12-18 — Idle cores in the clean-up, nothing changed. 3.9 of 10 cores are busy, as a group of 8 moves waits for the slowest. Groups of 16:
+  z80 17.5 → 13.5 s, handheld 31 → 27 s, m68k no faster. The dev boards did not show the price (4 seeds: 2068 vias both), others did:
+  KiCad, 18 boards, 2 seeds: 1556 → 1568 vias, starved 12 → 15; third-party boards dev 2258 → 2295, holdout 1098 → 1115 vias. Left
+  out, as quality comes first. Groups of 32: 2128 vias on the dev boards. Moves of like cost in one group, guessed from the pass
+  before: 13.9 → 13.6 s in a simulation on recorded moves of z80, not built; with perfect foresight it would be 7.6 s. The held-out KiCad boards
+  were not run over 4 seeds to the end.
