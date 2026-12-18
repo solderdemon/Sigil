@@ -2,7 +2,14 @@
 const invoke = window.__TAURI__?.core?.invoke;
 const $ = (id) => document.getElementById(id);
 const LAYER_COLORS = ["#e5484d", "#f5a524", "#3e9bff", "#30a46c", "#a463f2", "#e0e0e0"];
+const STAGES = {
+  negotiation: "Routing",
+  salvage: "Connecting the rest",
+  cleanup: "Cleaning up",
+  pushing: "Removing vias",
+};
 let board = null;
+let opened = null; // The board as it was opened, as JSON: every route starts from it.
 
 $("file").addEventListener("change", async (e) => {
   const f = e.target.files[0];
@@ -14,6 +21,7 @@ $("file").addEventListener("change", async (e) => {
     $("status").textContent = `Error: ${err}`;
     return;
   }
+  opened = JSON.stringify(board);
   $("route").disabled = !invoke;
   $("save").disabled = true;
   $("status").textContent = `${f.name}: ${board.layers.length} layers, ${board.nets.length} nets, ${board.pads.length} pads`;
@@ -21,17 +29,60 @@ $("file").addEventListener("change", async (e) => {
 });
 
 $("route").addEventListener("click", async () => {
-  $("status").textContent = "Routing…";
+  const start = performance.now();
+  let update = null, stopping = false;
+  const show = () => {
+    const parts = [stopping ? "Stopping…" : update ? `${STAGES[update.stage] ?? update.stage}, pass ${update.pass + 1}` : "Starting…"];
+    if (update) {
+      if (update.open) parts.push(`${update.open} open`);
+      if (update.conflicts) parts.push(`${update.conflicts} nets in conflict`);
+      parts.push(`${update.vias} vias`);
+      $("progress").value = update.total ? update.done / update.total : 0;
+    }
+    parts.push(`${Math.floor((performance.now() - start) / 1000)} s`);
+    $("status").textContent = parts.join(" · ");
+  };
+  const onProgress = new window.__TAURI__.core.Channel();
+  onProgress.onmessage = (u) => { update = u; if (timer) show(); };
+  $("stop").onclick = () => {
+    stopping = true;
+    $("stop").disabled = true;
+    show();
+    invoke("stop_route");
+  };
+  const saveWas = $("save").disabled;
+  setRouting(true);
+  let timer = setInterval(show, 500);
+  show();
+  let message;
   try {
-    const r = await invoke("route_board", { boardJson: JSON.stringify(board), backend: $("backend").value });
+    const r = await invoke("route_board", { boardJson: opened, backend: $("backend").value, onProgress });
     board = JSON.parse(r.boardJson);
     $("save").disabled = false;
-    $("status").textContent = `${r.routed}/${r.routed + r.failed} nets · ${r.tracks} tracks · ${r.vias} vias · ${r.backend.toUpperCase()} ${r.millis} ms`;
+    message = `${r.stopped ? "Stopped: " : ""}${r.routed}/${r.routed + r.failed} nets · ${r.tracks} tracks · ${r.vias} vias · ${r.backend.toUpperCase()} ${(r.millis / 1000).toFixed(1)} s`;
     draw();
   } catch (err) {
-    $("status").textContent = `Error: ${err}`;
+    $("save").disabled = saveWas;
+    message = `Error: ${err}`;
+  } finally {
+    clearInterval(timer);
+    timer = null; // Updates that come late must not hide the result.
+    setRouting(false);
   }
+  $("status").textContent = message;
 });
+
+// One route at a time, and no other board while it runs.
+function setRouting(on) {
+  $("route").hidden = on;
+  $("stop").hidden = !on;
+  $("stop").disabled = false;
+  $("progress").hidden = !on;
+  $("progress").value = 0;
+  $("file").disabled = on;
+  $("backend").disabled = on;
+  if (on) $("save").disabled = true;
+}
 
 // Download the session file; import it in KiCad via File → Import → Specctra Session.
 $("save").addEventListener("click", async () => {

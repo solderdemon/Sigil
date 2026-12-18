@@ -30,4 +30,4 @@ The choice between attempts (`optimize::Attempt`, `optimize::best`) moved from t
 - With a time limit the result depends on the speed of the computer. Without one it stays the
   same for a seed.
 - There is no overall percentage: how many passes are to come is not known beforehand.
-- Not done: the desktop app does not use it yet.
+- Desktop: a Stop button, and a line with the stage, pass and vias while a board is routed.

@@ -189,7 +189,7 @@ Order matters: each step unblocks the next.
 6. **Usable from day one**
    - [ ] Desktop: open `.dsn`, live progress per PathFinder iteration, cancel, layer toggles, zoom/pan, save `.ses`
    - [x] CLI: `sigil route board.dsn -o board.ses`
-   - [ ] Desktop: open `.dsn` ✅ and save `.ses` ✅ — progress/cancel/layers still to do
+   - [ ] Desktop: open `.dsn` ✅ and save `.ses` ✅, progress and stop ✅ — layers still to do
    - [ ] Hook into the SolderDemon `route_card.py` / swarm flow in place of the Freerouting jar
 
 ## Phase 2 — Native KiCad
@@ -209,7 +209,8 @@ Order matters: each step unblocks the next.
 
 ## Phase 4 — Products
 
-- [ ] Desktop: proper UI framework, layer toggles, zoom/pan, progress + cancel, open/save dialogs
+- [x] Desktop: progress and Stop button (ADR-0019)
+- [ ] Desktop: proper UI framework, layer toggles, zoom/pan, open/save dialogs
 - [ ] Desktop: packaging/signing (macOS, Windows, Linux), `cargo tauri icon`
 - [x] WASM: TypeScript types for the board JSON, progress callback, early stop
       ([ADR-0019](docs/adr/0019-progress-and-early-stop.md))
@@ -749,3 +750,6 @@ Order matters: each step unblocks the next.
 - 2026-12-18 — Progress and early stop (ADR-0019): the router calls a watch between batches and can be told to end with what it has.
   CLI `--time-limit`, `routeJson` with a progress callback, attempts and a time limit, TypeScript types. z80 with 3 s: complete and clean,
   177 vias instead of 129. Half-done: the desktop app does not show the progress or cancel yet.
+- 2026-12-18 — Desktop: progress and a Stop button, over a Tauri channel, at most ten updates a second. Every route starts from the board as
+  it was opened, as tracks on the board are kept: a second route after a stop would have been stuck with the half-done copper.
+  Driven by a script in the real window on z80: stopped after 4 s it is complete with 175 vias, 0.2 s after the click.

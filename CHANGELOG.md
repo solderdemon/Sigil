@@ -5,6 +5,7 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Desktop: progress while routing, and a Stop button that keeps what is routed so far. Routing again starts from the board as it was opened.
 - `routeJson` takes a third argument `on_progress`, called often with a `RouteProgress` as JSON; when it returns `false`, the route
   ends early with what is there by then (ADR-0019). New options: `pushPasses`, `seed`, `attempts`, `timeLimitMs`.
 - TypeScript types for the JSON of the `sigil-wasm` package.
