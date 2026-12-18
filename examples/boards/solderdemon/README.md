@@ -63,6 +63,7 @@ against (via count, total length, DRC).
 | 2026-12-16 | 0.1 cut-outs keep the edge clearance | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | byte-identical on z80 and m68k (no cut-outs), time not measured again. solderdemon_6502-badge in KiCad: 3 edge errors → 0 |
 | 2026-12-16 | 0.1 spokes counted as KiCad does | **95/95** | **0 / 0 / 0 err / 0 warn** | 196 | 9 506 mm | 3.1 s | — | byte-identical on z80 and m68k (no pours), time not measured again. z80 with its pours in KiCad, 3 seeds: 9 starved thermals → 2 |
 | 2026-12-17 | 0.1 more kinds of moves | **95/95** | **0 / 0 / 0 err / 0 warn** | 127 | 9 516 mm | 12.7 s | — | ADR-0013, update; mean over 3 seeds 176 → 124 vias. `-a 10`: **116 vias, 9 553 mm**, 104 s. m68k default 103 vias, 27 007 mm, 58 s. Third-party boards: −11 % (dev) and −14 % (holdout) vias, open connections not worse, about 3× the time |
+| 2026-12-17 | 0.1 tighter bounds for big nets | **95/95** | **0 / 0 / 0 err / 0 warn** | 127 | 9 516 mm | 12.9 s | — | byte-identical on z80, m68k, the handheld and 18 third-party boards. m68k 58 → 45 s |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

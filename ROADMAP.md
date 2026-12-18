@@ -688,3 +688,17 @@ Order matters: each step unblocks the next.
   Time: about 3× on those boards (z80 3 → 13 s, m68k 11 → 58 s, handheld 6 → 32 s). Learned: more passes of one kind do nothing,
   different kinds do; most /GND vias on the handheld are stitches for islands, not routing. Next: speed. Ideas: do not try a move
   again where nothing has changed since, smaller search windows for moves, `the_larger_clearance_of_two_nets_is_kept` takes over 60 s.
+- 2026-12-17 — Speed, first step. Searches with many targets (a net's own tracks) bound the distance by tight boxes around groups of
+  targets instead of one box around all of them, so they visit fewer cells. Output is byte-identical on the handheld, z80, m68k and 18 dev
+  boards: m68k 58 → 45 s, handheld 34 → 28 s, z80 unchanged (13 s), the dev boards 274 → 226 s in all.
+  Tried and left out, because it costs vias: moves in an ordered queue without waiting for the end of each batch of 8 (handheld
+  22 s, m68k 39 s, z80 10 s, but 5–8 % more vias; a move tried against an older state fails more often; one move at a time gives
+  the old quality, so it is not a bug). Search windows around a move: 20–80 cells, up to twice as fast, 5–14 % more vias. Skipping moves
+  with no change within 8 cells since the last pass: about 5 %, only measured together with the queue. m68k varies by ±8 vias
+  between seeds with the queue and ±3 without: compare several seeds.
+- 2026-12-18 — Speed, exact tries that did not pay (results byte-identical, time not better, so left out): trying the next groups
+  of moves ahead while one group is decided on, and throwing that work away (stopping its searches) when the group changes
+  something: m68k 45 s with none ahead, 50–58 s with one or two groups ahead, as most groups change something. Remembering
+  each cell's A* bound in a grid-sized array: m68k 47 → 51 s, the memory costs more than computing it again. Learned: in the
+  clean-up the threads mostly wait for the slowest move of a group of 8; that wait is part of the result (a move sees the
+  commits of earlier groups), so more speed there changes the routing, and so far that has cost vias.

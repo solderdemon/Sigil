@@ -14,7 +14,7 @@ use crate::{
 #[derive(Debug, Clone)]
 pub(crate) struct Resume {
     heur: Heuristic,
-    /// Per cell the index in `Heuristic::points` of its nearest target, [`INF`] = not looked
+    /// Per cell the index in `Heuristic::boxes` of the nearest one, [`INF`] = not looked
     /// for yet; empty when the search is cheap.
     nearest: Vec<u32>,
     /// Open cells: key f = g + h, g in `dist`. The radix heap takes no key below the
@@ -23,20 +23,20 @@ pub(crate) struct Resume {
     far: RadixHeap<CellIdx>,
 }
 
-/// With more target positions than this the nearest one to a cell is remembered.
-const FEW_POINTS: usize = 16;
+/// With more boxes of targets than this the nearest one to a cell is remembered.
+const FEW_BOXES: usize = 16;
 
 impl Resume {
     #[inline]
     fn h(&mut self, i: CellIdx, at: (u32, u32, u32)) -> u32 {
-        if self.nearest.is_empty() || self.heur.left.len() <= FEW_POINTS {
+        if self.nearest.is_empty() || self.heur.left.len() <= FEW_BOXES {
             return self.heur.h_at(at);
         }
         let near = &mut self.nearest[i as usize];
         if *near == INF || !self.heur.alive[*near as usize] {
             *near = self.heur.nearest(at);
         }
-        self.heur.to_spot(at, self.heur.points[*near as usize])
+        self.heur.to_box(at, self.heur.boxes[*near as usize])
     }
 
     #[inline]
@@ -74,8 +74,8 @@ pub struct CpuSolver {
 }
 
 /// Admissible, consistent A* heuristic: a lower bound of the cost to the nearest target —
-/// exact per target when there are few distinct positions, else to the targets' bounding
-/// box. Per target it is the sum of
+/// exact per target when there are few distinct positions, else to the bounding boxes of those
+/// that are close together. Per target or box it is the sum of
 ///
 /// * `min_step` × Manhattan distance (in cells). With 45° steps the octile distance,
 ///   `unit · (max − min) + diag_cost(unit) · min` of `(dx, dy)`: every diagonal step costs at
@@ -97,26 +97,26 @@ struct Heuristic {
     extra: Vec<(u32, u32)>,
     nx: u32,
     plane: u32,
-    /// Distinct target positions, sorted; empty = use the bounding box.
-    points: Vec<Spot>,
-    /// Which of `points` are targets still ([`Heuristic::narrow`]), and those alone.
+    /// The targets by tiles of `tile` × `tile` cells, sorted by tile.
+    tile: u32,
+    tiles: Vec<(u32, u32)>,
+    boxes: Vec<TargetBox>,
+    /// Which of `boxes` have targets left ([`Heuristic::narrow`]), and those alone.
     alive: Vec<bool>,
-    left: Vec<Spot>,
-    bbox: (u32, u32, u32, u32),
-    /// Layers with a target, one bit each.
-    layers: u32,
+    left: Vec<TargetBox>,
 }
 
-/// Targets at one position, on `layers` (one bit each).
+/// Bounding box of targets on `layers` (one bit each).
 #[derive(Debug, Clone, Copy)]
-struct Spot {
-    x: u32,
-    y: u32,
+struct TargetBox {
+    x: (u32, u32),
+    y: (u32, u32),
     layers: u32,
 }
 
-/// Above this many distinct target positions, fall back to the bounding box.
-const MAX_POINTS: usize = 256;
+/// Up to this many boxes the tiles are as small as possible. The tracks of a net are mostly
+/// straight, and the box of a straight piece is exact.
+const MAX_BOXES: usize = 64;
 
 /// Caps of the layer-change and direction costs in the heuristic: no overflow on any grid.
 const MAX_VIA: u32 = 1 << 24;
@@ -124,24 +124,38 @@ const MAX_EXTRA: u32 = 1 << 10;
 
 impl Heuristic {
     fn new(grid: &RoutingGrid, req: &WaveRequest) -> Self {
-        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
-        let mut points: Vec<Spot> = Vec::new();
-        for &t in &req.targets {
-            let (x, y, l) = grid.coords(t);
-            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-            let layers = 1 << l.min(31);
-            points.push(Spot { x, y, layers });
-        }
-        points.sort_unstable_by_key(|p| (p.x, p.y));
-        points.dedup_by(|b, a| {
-            let same = (a.x, a.y) == (b.x, b.y);
-            a.layers |= if same { b.layers } else { 0 };
-            same
-        });
-        let layers = points.iter().fold(0, |m, p| m | p.layers);
-        if points.len() > MAX_POINTS {
-            points.clear();
-        }
+        let mut cells: Vec<(u32, u32, u32)> = req.targets.iter().map(|&t| grid.coords(t)).collect();
+        cells.sort_unstable();
+        let positions = cells.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).count();
+        let mut tile = if positions <= FEW_BOXES { 1 } else { 8 };
+        let (tiles, boxes) = loop {
+            let mut by_tile: Vec<_> = cells
+                .iter()
+                .map(|&c| ((c.0 / tile, c.1 / tile), c))
+                .collect();
+            by_tile.sort_unstable();
+            let groups = by_tile.chunk_by(|a, b| a.0 == b.0);
+            let (tiles, boxes): (Vec<_>, Vec<_>) = groups
+                .map(|group| {
+                    let (_, (x, y, _)) = group[0];
+                    let mut b = TargetBox {
+                        x: (x, x),
+                        y: (y, y),
+                        layers: 0,
+                    };
+                    for &(_, (x, y, l)) in group {
+                        b.x = (b.x.0.min(x), b.x.1.max(x));
+                        b.y = (b.y.0.min(y), b.y.1.max(y));
+                        b.layers |= 1 << l.min(31);
+                    }
+                    (group[0].0, b)
+                })
+                .unzip();
+            if boxes.len() <= MAX_BOXES {
+                break (tiles, boxes);
+            }
+            tile *= 2;
+        };
         let unit = if req.targets.is_empty() {
             0
         } else {
@@ -172,27 +186,24 @@ impl Heuristic {
                 .collect(),
             nx: grid.nx,
             plane: grid.nx * grid.ny,
-            alive: vec![true; points.len()],
-            left: points.clone(),
-            points,
-            bbox: (x0, y0, x1, y1),
-            layers,
+            tile,
+            tiles,
+            alive: vec![true; boxes.len()],
+            left: boxes.clone(),
+            boxes,
         }
     }
 
     /// Only the targets of `req` are left. The heuristic can only grow by this.
     fn narrow(&mut self, grid: &RoutingGrid, req: &WaveRequest) {
-        if self.points.is_empty() {
-            return;
-        }
         self.alive.fill(false);
         for &t in &req.targets {
             let (x, y, _) = grid.coords(t);
-            if let Ok(k) = self.points.binary_search_by_key(&(x, y), |p| (p.x, p.y)) {
+            if let Ok(k) = self.tiles.binary_search(&(x / self.tile, y / self.tile)) {
                 self.alive[k] = true;
             }
         }
-        let left = self.points.iter().zip(&self.alive).filter(|p| *p.1);
+        let left = self.boxes.iter().zip(&self.alive).filter(|p| *p.1);
         self.left = left.map(|p| *p.0).collect();
     }
 
@@ -202,11 +213,11 @@ impl Heuristic {
         (r % self.nx, r / self.nx, i / self.plane)
     }
 
-    /// Index of a nearest point that is left. The minimum first: that loop is vectorised.
+    /// Index of a nearest box that is left. The minimum first: that loop is vectorised.
     fn nearest(&self, at: (u32, u32, u32)) -> u32 {
         let h = self.h_at(at);
-        (0..self.points.len() as u32)
-            .find(|&k| self.alive[k as usize] && self.to_spot(at, self.points[k as usize]) == h)
+        (0..self.boxes.len() as u32)
+            .find(|&k| self.alive[k as usize] && self.to_box(at, self.boxes[k as usize]) == h)
             .unwrap_or(0)
     }
 
@@ -220,31 +231,19 @@ impl Heuristic {
         if self.unit == 0 {
             return 0;
         }
-        if self.points.is_empty() {
-            let (x0, y0, x1, y1) = self.bbox;
-            let via = if self.layers >> l.min(31) & 1 == 0 {
-                self.via
-            } else {
-                0
-            };
-            return via
-                + self.cost(
-                    x0.saturating_sub(x) + x.saturating_sub(x1),
-                    y0.saturating_sub(y) + y.saturating_sub(y1),
-                );
-        }
         self.left
             .iter()
-            .map(|&p| self.to_spot((x, y, l), p))
+            .map(|&b| self.to_box((x, y, l), b))
             .min()
             .unwrap_or(0)
     }
 
     #[inline]
-    fn to_spot(&self, (x, y, l): (u32, u32, u32), p: Spot) -> u32 {
-        let (dx, dy) = (p.x.abs_diff(x), p.y.abs_diff(y));
+    fn to_box(&self, (x, y, l): (u32, u32, u32), b: TargetBox) -> u32 {
+        let beside = |v: u32, (lo, hi): (u32, u32)| lo.saturating_sub(v) + v.saturating_sub(hi);
+        let (dx, dy) = (beside(x, b.x), beside(y, b.y));
         let (h, v) = self.extra[l as usize];
-        let here = p.layers >> l.min(31) & 1 == 1;
+        let here = b.layers >> l.min(31) & 1 == 1;
         let more = if here {
             (dx * h + dy * v).min(self.via)
         } else {
@@ -363,7 +362,7 @@ impl CpuSolver {
             return self.solve_bends(grid, req);
         }
         let heur = Heuristic::new(grid, req);
-        let nearest = if heur.unit > 0 && heur.points.len() > FEW_POINTS {
+        let nearest = if heur.unit > 0 && heur.boxes.len() > FEW_BOXES {
             self.fresh(grid)
         } else {
             Vec::new()
@@ -801,7 +800,14 @@ mod tests {
                     let best = targets.iter().map(|&t| (f.dist[t as usize], t));
                     best.min().unwrap()
                 };
+                // Without a heuristic: the bounds never hide a nearer target.
+                let blind = WaveRequest {
+                    min_step: 0,
+                    ..req.clone()
+                };
                 let (dist, t) = pick(&new);
+                let plain = pick(&CpuSolver::default().solve_sync(&grid, &blind));
+                assert_eq!((dist, t), plain, "case {case}");
                 if dist == INF {
                     assert_eq!(pick(&field).0, INF, "case {case}");
                     break;
