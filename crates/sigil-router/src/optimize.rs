@@ -5,9 +5,47 @@
 //! moves by ±15 % with tie-breaking alone (ROADMAP log, 2026-12-13). Restarts turn that
 //! noise into a search: every attempt is independent, so a front-end can run them in
 //! parallel (the CLI uses threads; this crate has none, to stay wasm-compatible) and pick
-//! the winner with [`sigil_core::quality::best`].
+//! the winner with [`best`].
 
-use crate::RouteOptions;
+use sigil_core::{
+    Board,
+    drc::{self, DrcReport},
+    quality::{self, Metrics},
+};
+
+use crate::{RouteOptions, RouteResult};
+
+/// One finished attempt, judged by the DRC.
+#[derive(Debug, Clone)]
+pub struct Attempt {
+    pub options: RouteOptions,
+    pub result: RouteResult,
+    /// The board with the copper of `result`.
+    pub board: Board,
+    pub report: DrcReport,
+    pub metrics: Metrics,
+}
+
+impl Attempt {
+    /// Put the copper of `result` on `board` and check it.
+    pub fn new(mut board: Board, options: RouteOptions, result: RouteResult) -> Self {
+        result.apply(&mut board);
+        let report = drc::check(&board);
+        Self {
+            metrics: quality::measure(&board, &report),
+            options,
+            result,
+            board,
+            report,
+        }
+    }
+}
+
+/// Index of the best attempt by [`quality::best`]; `None` if there is none.
+pub fn best(attempts: &[Attempt]) -> Option<usize> {
+    let metrics: Vec<Metrics> = attempts.iter().map(|a| a.metrics.clone()).collect();
+    quality::best(&metrics)
+}
 
 /// Via cost of later attempts, as a multiple of the base. Costlier vias give fewer of them on
 /// most boards (solderdemon_6502-handheld: 8 % at 4×), but now and then leave a connection

@@ -1279,6 +1279,7 @@ fn a_connection_pushes_another_net_aside() {
             &mut [],
             moves,
             goal,
+            (crate::Stage::Pushing, 0),
             &mut out,
         );
         let taken = pollster::block_on(push).unwrap();
@@ -1369,6 +1370,7 @@ fn a_via_is_saved_by_pushing_another_net_aside() {
             &mut [],
             moves,
             goal,
+            (crate::Stage::Pushing, 0),
             &mut out,
         );
         let taken = pollster::block_on(push).unwrap();
@@ -1455,4 +1457,51 @@ fn a_pad_is_left_around_a_corner() {
         b.pads.push(wall);
     }
     assert_open(&b, RouteOptions::default(), &[], 0);
+}
+
+/// Stopping at any moment leaves copper without faults, only less of it; a watch that never
+/// stops changes nothing.
+#[test]
+fn a_stopped_route_is_still_clean() {
+    use std::{cell::RefCell, ops::ControlFlow, rc::Rc};
+
+    for (b, threads) in [
+        (pin_rows(12, 0.2, 0.0), 1),
+        (pin_rows(12, 0.2, 0.0), 3),
+        (board_with_planes(), 1),
+    ] {
+        let run = |limit: usize| {
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let log = seen.clone();
+            let mut router = Router::new(CpuSolver::default(), RouteOptions::default())
+                .with_executor(Arc::new(Threads(threads)))
+                .with_watch(Box::new(move |p| {
+                    log.borrow_mut().push(*p);
+                    if log.borrow().len() > limit {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                }));
+            let res = pollster::block_on(router.route(&b)).unwrap();
+            (res, seen.take())
+        };
+        let (full, seen) = run(usize::MAX);
+        let plain = route(&b, RouteOptions::default());
+        assert!(!full.stopped);
+        assert_eq!((&full.tracks, &full.vias), (&plain.tracks, &plain.vias));
+        assert!(seen.len() > 3, "{seen:?}");
+        for limit in 0..seen.len() {
+            let (res, calls) = run(limit);
+            assert!(res.stopped);
+            assert_eq!(calls.len(), limit + 1, "asked again after the stop");
+            let mut routed = b.clone();
+            res.apply(&mut routed);
+            let report = drc::check(&routed);
+            assert!(report.violations.is_empty(), "{limit}: {report:?}");
+            assert_eq!(report.errors(), 0, "{limit}: {report:?}");
+            // At the first call nothing is routed yet.
+            assert!(limit > 0 || res.routed.is_empty());
+        }
+    }
 }

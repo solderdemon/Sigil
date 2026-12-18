@@ -9,6 +9,7 @@
 
 use std::future::Future;
 use std::pin::pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use crate::{CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver};
@@ -35,6 +36,30 @@ impl Executor for Sequential {
             t();
         }
     }
+}
+
+/// Run `job` for `0..n` on the threads of `exec`, each taking the next one when it is done;
+/// results in order.
+pub fn map<T: Send>(exec: &dyn Executor, n: usize, job: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let mut done: Vec<Vec<(usize, T)>> = Vec::new();
+    done.resize_with(exec.threads().clamp(1, n.max(1)), Vec::new);
+    let (next, job) = (&next, &job);
+    let tasks = done.iter_mut().map(|done| {
+        Box::new(move || {
+            loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                done.push((i, job(i)));
+            }
+        }) as Box<dyn FnOnce() + Send + '_>
+    });
+    exec.run(tasks.collect());
+    let mut done: Vec<(usize, T)> = done.into_iter().flatten().collect();
+    done.sort_unstable_by_key(|r| r.0);
+    done.into_iter().map(|(_, r)| r).collect()
 }
 
 /// A blocking solver that can run on another thread.
@@ -97,5 +122,18 @@ pub(crate) fn block_ready<F: Future>(f: F) -> F::Output {
     match f.as_mut().poll(&mut cx) {
         Poll::Ready(v) => v,
         Poll::Pending => unreachable!("a synchronous solver never suspends"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_keeps_the_order() {
+        for threads in [1, 3] {
+            assert_eq!(map(&Sequential(threads), 5, |i| i * i), [0, 1, 4, 9, 16]);
+            assert!(map(&Sequential(threads), 0, |i| i).is_empty());
+        }
     }
 }

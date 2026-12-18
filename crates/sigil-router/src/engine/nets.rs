@@ -41,6 +41,17 @@ pub(super) struct NetState {
     pub(super) margin: Option<u32>,
 }
 
+impl NetState {
+    /// Connections that are missing now, also when the net was not routed yet.
+    pub(super) fn missing(&self) -> usize {
+        if self.routed {
+            self.open
+        } else {
+            self.terminals.len().saturating_sub(1)
+        }
+    }
+}
+
 /// Copper found for one net.
 #[derive(Clone, Default)]
 pub(super) struct Found {

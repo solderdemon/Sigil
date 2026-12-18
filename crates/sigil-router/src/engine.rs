@@ -75,7 +75,7 @@ use std::sync::Arc;
 use sigil_core::{Board, Fill, LayerId, NetId, Nm, Track, Via};
 use tracing::{debug, info};
 
-use crate::{RouteError, RoutingGrid, WavefrontSolver, parallel::Executor};
+use crate::{Progress, RouteError, RoutingGrid, Stage, Watch, WavefrontSolver, parallel::Executor};
 
 pub use geometry::backtrace;
 pub use negotiate::BATCH_MARGIN;
@@ -98,6 +98,9 @@ pub struct Router<S: WavefrontSolver> {
     /// Runs the nets of a PathFinder batch at once (same output as without; ADR-0006).
     /// Used with `batch > 1` and a solver that can [`WavefrontSolver::fork`].
     pub executor: Option<Arc<dyn Executor>>,
+    /// Told about the progress; can end the route early (ADR-0019).
+    pub watch: Option<Watch>,
+    stopped: bool,
 }
 
 impl<S: WavefrontSolver> Router<S> {
@@ -106,6 +109,8 @@ impl<S: WavefrontSolver> Router<S> {
             solver,
             options,
             executor: None,
+            watch: None,
+            stopped: false,
         }
     }
 
@@ -115,9 +120,38 @@ impl<S: WavefrontSolver> Router<S> {
         self
     }
 
+    /// Report the progress to `watch`, which can end the route early.
+    pub fn with_watch(mut self, watch: Watch) -> Self {
+        self.watch = Some(watch);
+        self
+    }
+
+    /// Report where we are; returns whether to stop here.
+    fn halt(&mut self, grid: &RoutingGrid, nets: &[NetState], at: At) -> bool {
+        let Some(watch) = self.watch.as_mut().filter(|_| !self.stopped) else {
+            return self.stopped;
+        };
+        let vias: usize = nets.iter().map(|n| n.vias.len()).sum();
+        let progress = Progress {
+            stage: at.stage,
+            pass: at.pass,
+            done: at.done,
+            total: at.total,
+            open: nets.iter().map(NetState::missing).sum(),
+            conflicts: at.conflicts,
+            vias: vias / grid.nl as usize,
+        };
+        self.stopped = watch(&progress).is_break();
+        if self.stopped {
+            info!(?progress, "stopped early");
+        }
+        self.stopped
+    }
+
     pub async fn route(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
+        self.stopped = false;
         let with_zones = self.route_once(board).await?;
-        if zone_layers(board, &self.options).is_empty() {
+        if self.stopped || zone_layers(board, &self.options).is_empty() {
             return Ok(with_zones);
         }
         let open = |r: &RouteResult| unconnected(board, &r.tracks, &r.vias);
@@ -182,6 +216,7 @@ impl<S: WavefrontSolver> Router<S> {
         .await?;
         emit(&grid, board, &nets, &self.options, &mut out);
         out.sweep = self.solver.sweep_stats();
+        out.stopped = self.stopped;
         Ok(out)
     }
 
@@ -216,7 +251,7 @@ impl<S: WavefrontSolver> Router<S> {
         workers: &mut [Worker],
         out: &mut RouteResult,
     ) -> Result<(), RouteError> {
-        if nets.iter().all(|n| n.planes == 0) {
+        if self.stopped || nets.iter().all(|n| n.planes == 0) {
             return Ok(());
         }
         let mut missing = missing(grid, board, nets);
@@ -258,6 +293,16 @@ impl<S: WavefrontSolver> Router<S> {
         }
         Ok(())
     }
+}
+
+/// Where a stage is, for [`Progress`].
+#[derive(Clone, Copy)]
+struct At {
+    stage: Stage,
+    pass: u32,
+    done: usize,
+    total: usize,
+    conflicts: usize,
 }
 
 /// The fills that connect their nets for the router: on plane layers, and on the inner

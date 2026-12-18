@@ -7,7 +7,7 @@ use sigil_core::Board;
 use tracing::info;
 
 use super::{
-    Router,
+    At, Router,
     congestion::Congestion,
     geometry::footprints,
     nets::{Found, NetState, install},
@@ -16,7 +16,7 @@ use super::{
     shove::{Goal, Move, loose_ends},
     workers::Worker,
 };
-use crate::{CellIdx, RouteError, RoutingGrid, WavefrontSolver};
+use crate::{CellIdx, RouteError, RoutingGrid, Stage, WavefrontSolver};
 
 /// Rounds over the nets that lost connections; stops earlier when a round gains nothing.
 const ROUNDS: usize = 4;
@@ -117,12 +117,22 @@ impl<S: WavefrontSolver> Router<S> {
             margin: None,
             pathfinder: false,
         };
-        for _ in 0..ROUNDS {
+        let at = |pass, done, total| At {
+            stage: Stage::Salvage,
+            pass,
+            done,
+            total,
+            conflicts: 0,
+        };
+        for round in 0..ROUNDS {
             let mut gained = false;
             lost.sort_by_key(|&(k, _)| (nets[k].open, k));
-            for &(k, open) in &lost {
+            for (i, &(k, open)) in lost.iter().enumerate() {
                 if nets[k].open <= open {
                     continue;
+                }
+                if self.halt(grid, nets, at(round as u32, i, lost.len())) {
+                    break;
                 }
                 let spec = self.search_net(grid, cong, &nets[k], search).await;
                 spec.count_in(out);
@@ -152,7 +162,7 @@ impl<S: WavefrontSolver> Router<S> {
                 install(grid, board, cong, &mut nets[k], Some(keep));
                 lines.add(&nets[k], 1);
             }
-            if !gained {
+            if !gained || self.stopped {
                 break;
             }
         }
@@ -169,14 +179,24 @@ impl<S: WavefrontSolver> Router<S> {
             slack: 0.0,
             max_missing: None,
         };
-        for _ in 0..self.options.push_passes {
+        for pass in 0..self.options.push_passes {
             let mut moves = Vec::new();
             for &(k, _) in lost.iter().filter(|&&(k, open)| nets[k].open > open) {
                 let ends = loose_ends(&nets[k]);
                 moves.extend(ends.into_iter().map(|c| Move::Join(k, c)));
             }
             let taken = self
-                .push_all(grid, board, nets, cong, workers, moves, goal, out)
+                .push_all(
+                    grid,
+                    board,
+                    nets,
+                    cong,
+                    workers,
+                    moves,
+                    goal,
+                    (Stage::Salvage, ROUNDS as u32 + pass),
+                    out,
+                )
                 .await?;
             if taken == 0 {
                 break;

@@ -6,7 +6,7 @@ use sigil_core::Board;
 use tracing::info;
 
 use super::{
-    Router,
+    At, Router,
     congestion::Congestion,
     geometry::{footprints, path_length},
     missing,
@@ -17,7 +17,7 @@ use super::{
     shove::{Goal, Move},
     workers::{Worker, sync_workers},
 };
-use crate::{CellIdx, RouteError, RoutingGrid, WavefrontSolver};
+use crate::{CellIdx, RouteError, RoutingGrid, Stage, WavefrontSolver};
 
 /// Via clean-up with batches: nets whose candidates are searched against one state.
 const CLEANUP_GROUP: usize = 8;
@@ -64,7 +64,7 @@ impl<S: WavefrontSolver> Router<S> {
             cleanup_via_cost,
             ..
         } = self.options;
-        if cleanup_passes == 0 {
+        if cleanup_passes == 0 || self.stopped {
             return Ok(());
         }
         let first = if push_passes > 0 {
@@ -119,7 +119,17 @@ impl<S: WavefrontSolver> Router<S> {
                 vias.collect()
             };
             let taken = self
-                .push_all(grid, board, nets, cong, workers, moves, goal, out)
+                .push_all(
+                    grid,
+                    board,
+                    nets,
+                    cong,
+                    workers,
+                    moves,
+                    goal,
+                    (Stage::Pushing, pass),
+                    out,
+                )
                 .await?;
             changed |= taken > 0;
             info!(
@@ -129,11 +139,11 @@ impl<S: WavefrontSolver> Router<S> {
                 "nets pushed aside"
             );
             few = if taken <= FEW_MOVES { few + 1 } else { 0 };
-            if few == KINDS {
+            if few == KINDS || self.stopped {
                 break;
             }
         }
-        if changed {
+        if changed && !self.stopped {
             let max_missing = limit(grid, nets);
             self.cleanup_fixed(grid, board, nets, cong, workers, 1, max_missing, out)
                 .await?;
@@ -187,7 +197,17 @@ impl<S: WavefrontSolver> Router<S> {
             } else {
                 1
             };
-            for chunk in order.chunks(group) {
+            for (i, chunk) in order.chunks(group).enumerate() {
+                let at = At {
+                    stage: Stage::Cleanup,
+                    pass,
+                    done: i * group,
+                    total: order.len(),
+                    conflicts: 0,
+                };
+                if self.halt(grid, nets, at) {
+                    break;
+                }
                 let found = if workers.is_empty() {
                     let mut found = Vec::with_capacity(chunk.len());
                     for &k in chunk {
@@ -244,7 +264,7 @@ impl<S: WavefrontSolver> Router<S> {
                 nets_improved = improved,
                 "via clean-up"
             );
-            if improved == 0 {
+            if improved == 0 || self.stopped {
                 break;
             }
         }

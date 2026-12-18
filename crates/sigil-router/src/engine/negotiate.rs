@@ -6,14 +6,14 @@ use sigil_core::Board;
 use tracing::info;
 
 use super::{
-    Router,
+    At, Router,
     congestion::Congestion,
-    nets::{NetState, install},
+    nets::{Found, NetState, install},
     options::RouteResult,
     search::{Search, Win},
     workers::{Worker, sync_workers},
 };
-use crate::{CellIdx, RouteError, RoutingGrid, WavefrontSolver};
+use crate::{CellIdx, RouteError, RoutingGrid, Stage, WavefrontSolver};
 
 /// Margin (cells) around a net's terminals when grouping nets into batches.
 pub const BATCH_MARGIN: u32 = 10;
@@ -52,7 +52,22 @@ impl<S: WavefrontSolver> Router<S> {
             // Workers start the iteration at the main state (history and present changed).
             let mut log: Vec<[Vec<CellIdx>; 4]> = Vec::new();
             sync_workers(workers, grid, cong);
+            let mut at = At {
+                stage: Stage::Negotiation,
+                pass: iter,
+                done: 0,
+                total: todo.len(),
+                conflicts: if iter == 0 {
+                    0
+                } else {
+                    conflicted.iter().filter(|&&c| c).count()
+                },
+            };
             for chunk in batches(grid, nets, &todo, self.options.batch, apart) {
+                if self.halt(grid, nets, at) {
+                    break;
+                }
+                at.done += chunk.len();
                 let chunk = &chunk[..];
                 out.batches += 1;
                 if chunk.len() > 1 && !workers.is_empty() {
@@ -97,7 +112,7 @@ impl<S: WavefrontSolver> Router<S> {
             if n_conf < low {
                 (low, low_at) = (n_conf, iter);
             }
-            if n_conf == 0 || iter - low_at >= self.options.stall_iterations {
+            if self.stopped || n_conf == 0 || iter - low_at >= self.options.stall_iterations {
                 break;
             }
             for &c in &found.hot {
@@ -107,6 +122,14 @@ impl<S: WavefrontSolver> Router<S> {
             cong.present = (cong.present * self.options.present_growth)
                 .min(self.options.present_max.max(cong.present));
             cong.refresh_all(grid);
+        }
+        // Stopped before their turn came.
+        for net in nets.iter_mut().filter(|n| !n.routed) {
+            let found = Found {
+                paths: Vec::new(),
+                open: net.missing(),
+            };
+            install(grid, board, cong, net, Some(found));
         }
         self.salvage(grid, board, nets, &conflicted, cong, workers, out)
             .await

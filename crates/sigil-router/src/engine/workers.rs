@@ -159,6 +159,8 @@ impl<S: WavefrontSolver> Router<S> {
                             },
                             options: opts.clone(),
                             executor: None,
+                            watch: None,
+                            stopped: false,
                         };
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);
