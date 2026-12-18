@@ -18,6 +18,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - Pads that tracks have cut off from a pour of their net get short tracks into it as thermal
   spokes, as the last step (ADR-0016). Rust: `RouteOptions::add_spokes`, CLI: `--no-add-spokes`,
   `--thermal-gap-mm`. Boards without pours route as before.
+- Boards with pours on more than one layer get fewer vias (9 % over 18 boards): pads on cut-off islands get short
+  tracks on another layer before a via is tried (ADR-0016).
 - `drcJson`: `starved_thermal` warnings count spokes as KiCad 10 does, so other pads than
   before are reported.
 - Faster, with the same results: 30–40 % less time over the test boards, up to 3.5× on boards

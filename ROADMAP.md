@@ -93,8 +93,8 @@ Order matters: each step unblocks the next.
          ([ADR-0016](docs/adr/0016-thermal-spokes.md))
    - [x] Islands closed by foreign tracks: stitched to another layer with a via (ADR-0016)
    - [x] Starved pads that are joined on another layer only (ADR-0016)
-   - [ ] Too many vias on solderdemon_6502-handheld: 189, Freerouting 156 (signals alone
-         162 vs 154; 20 on /GND, mostly stitches for islands of the pour)
+   - [ ] Too many vias on solderdemon_6502-handheld: 174, 164 and 165 with the defaults (seeds 0–2),
+         Freerouting 156. Hardly any are stitches for islands of the pour now, the rest are on signals
    - [ ] Starved thermals that are left (KiCad errors; z80 0–2, Freerouting's z80 0; z80-lite 5–6): KiCad
          counts one spoke fewer than we do
    - [x] Via size per net class (`use_via`,
@@ -716,3 +716,9 @@ Order matters: each step unblocks the next.
   6502 (short) and m68k (clearance) have no errors left, same number of vias; watchy 8 → 3 errors, 6 → 7 open (tracks went through the
   antenna before). What is left there and on tigard are tracks to the shape's own pads: the shape has no net for KiCad.
   Known gap: a DSN exported by hand from KiCad still lacks them, and the router cannot know.
+- 2026-12-18 — Fewer stitches (ADR-0016). The last step put a via on a closed island before it tried a short track on another
+  layer. Now the via comes after it. KiCad, 18 boards, seeds 0–2, the same routes before this step: 2773 → 2524 vias, starved
+  23 → 22, 0 open, no other errors. handheld 191 / 182 / 177 → 174 / 164 / 165 vias (one starved pad more with seed 2). Third-party
+  boards with planes, seed 0, without the 9 slowest: dev 759 → 756, holdout 913 → 911 vias, all else the same. z80 and m68k in
+  `examples/` (no pours) byte-identical. Not run: the 9 slowest. Learned: compare post-passes on saved routes, that takes 3 minutes
+  for 36 routings with KiCad. Next: the signal vias of the handheld.

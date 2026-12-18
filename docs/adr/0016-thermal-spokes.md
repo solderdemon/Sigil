@@ -44,6 +44,11 @@ them the same. All of them were on signal layers, where tracks cut the pour.
   pad into a pour of the net on another layer. Real copper, and the pad is joined better by it, but not on
   the layer in question. It is also tried where the count rests on spokes KiCad may see otherwise: shared
   with a neighbour, into islands only, or into copper so near that we see no spoke and KiCad one.
+- **A stitch comes after everything that needs no via** (changed 2026-12-18). The order is now: cuts, spokes and
+  bridges on the layer; cuts and tracks on another layer; a stitch; cuts that only make the count right. Before, a
+  through-hole pad on a closed island got a via even where a short track on the other layer, into a pour of the
+  same net, was enough. An island that is not stitched hangs on its pad alone, and the pad is joined on the
+  other layer. Pads on one layer only still get their via.
 - **Among several attempts, starved pads count before vias** (`quality::best`).
 - **The fill gives a spoke where KiCad does** (same date): its end has to be covered by copper, the pen need
   not fit in the direction of the spoke. We missed spokes between close tracks, and with them the pads.
@@ -78,6 +83,10 @@ them the same. All of them were on signal layers, where tracks cut the pour.
 - With the last step and the better count: 24 KiCad boards, seeds 0 and 1: 19 + 28 → 11 + 16 starved
   thermals, vias the same, 0 new open. z80 over 3 seeds 9 → 2, 6502-handheld (seed 0) 5 → 0.
 - With the other layers (2026-12-17): 24 KiCad boards, seed 1: 16 → 12, seed 0 (used for tuning): 13 → 5.
+- With stitches after tracks on another layer (2026-12-18): 18 KiCad boards, seeds 0–2, the same routes before this step:
+  2773 → 2524 vias, 23 → 22 starved, 0 open, no other errors. Trying the cuts that only please the count before a
+  stitch, too, saved 4 more vias in 1681 (seeds 0 and 1), and leaving islands of pads that are not starved alone another 7: not
+  worth less real copper.
   Our fill will never match KiCad's to the last pad; `kicad_check.py --tries N` lets KiCad choose.
 - What is left is mostly where our count is one too high: spokes that foreign clearance makes too
   narrow for KiCad, and neighbouring pads that share a spoke (z80-lite). Our fill is sampled. Computing

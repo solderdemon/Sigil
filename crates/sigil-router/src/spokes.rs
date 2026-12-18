@@ -12,10 +12,10 @@
 //! * where the copper around the pad is an island that tracks have cut off, a *bridge*: a
 //!   short track from the pad across the island to the next copper of the pour that is
 //!   joined to something, around corners if need be;
-//! * where foreign tracks close the island completely, a *stitch*: a via from the island to
-//!   copper of the net on another layer;
 //! * where there is no room on this layer, a short track into a pour on another one, which
-//!   KiCad counts, too.
+//!   KiCad counts, too;
+//! * where that does not help either, a *stitch*: a via from the island to copper of the net on
+//!   another layer.
 //!
 //! Only copper of the pad's own net is added, and not where it would push back the pour of
 //! another net on a layer with tracks, so no fill changes; a stitch may go through a plane of
@@ -135,8 +135,18 @@ fn changes(routed: &Board, before: usize, fills: &[Fill], pierce: bool) -> Chang
         };
         let plane = routed.is_plane_layer(fills[t.fill].layer);
         // No tracks on a plane layer, not even these.
-        let new = (wanting && !plane && has_spokes(&t)).then(|| view.fix(&t, pierce));
-        let Some(new) = new.flatten().or_else(|| view.elsewhere(&t)) else {
+        let here = wanting && !plane && has_spokes(&t);
+        let flat = || here.then(|| view.on_this_layer(&t)).flatten();
+        let stitched = || here.then(|| view.stitched(&t, pierce)).flatten();
+        let recounted = || (here && t.is_starved()).then(|| view.recount(&t)).flatten();
+        let elsewhere = || view.elsewhere(&t);
+        // A via costs more than anything else here, so it comes after all that does without;
+        // cuts that only make the count right come last.
+        let new = flat()
+            .or_else(elsewhere)
+            .or_else(stitched)
+            .or_else(recounted);
+        let Some(new) = new else {
             continue;
         };
         for t in &new.tracks {
@@ -272,15 +282,18 @@ impl View<'_> {
         })
     }
 
-    /// What gives the pad of `t` the spokes it needs.
-    fn fix(&self, t: &Thermal, pierce: bool) -> Option<Changes> {
-        if let Some((cuts, tracks)) = self.spokes_for(t, &[]).or_else(|| self.bridged(t)) {
-            return Some(Changes {
-                cuts,
-                tracks,
-                ..Changes::default()
-            });
-        }
+    /// Cuts and tracks on the layer of the fill that give the pad of `t` the spokes it needs.
+    fn on_this_layer(&self, t: &Thermal) -> Option<Changes> {
+        let (cuts, tracks) = self.spokes_for(t, &[]).or_else(|| self.bridged(t))?;
+        Some(Changes {
+            cuts,
+            tracks,
+            ..Changes::default()
+        })
+    }
+
+    /// The same with vias from its islands to copper on other layers.
+    fn stitched(&self, t: &Thermal, pierce: bool) -> Option<Changes> {
         // Stitch one island after the other until it is enough, that with most spokes first.
         let spokes =
             self.fills[t.fill].spokes(&self.board.pads[t.pad], self.board.rules.thermal_gap);
@@ -311,8 +324,12 @@ impl View<'_> {
                 });
             }
         }
-        // `only_islands` alone is no fault.
-        let (cuts, tracks) = t.is_starved().then(|| self.recounted(t)).flatten()?;
+        None
+    }
+
+    /// [`View::recounted`] as changes.
+    fn recount(&self, t: &Thermal) -> Option<Changes> {
+        let (cuts, tracks) = self.recounted(t)?;
         Some(Changes {
             cuts,
             tracks,
@@ -813,21 +830,35 @@ mod tests {
         }
     }
 
-    /// Closed islands on the first layer, copper of the net or of another one on the second.
+    /// A closed island around the first pad, and a plane of the net `second` on a second layer.
+    /// `through`: the first pad is on both layers, as the two others are.
+    fn with_island(second: u32, kind: LayerKind, through: bool) -> Board {
+        let mut b = board();
+        let mut layer = b.layers[0].clone();
+        (layer.id, layer.kind) = (LayerId(1), kind);
+        b.layers.push(layer);
+        let plane = Plane {
+            net: NetId(second),
+            layer: LayerId(1),
+            ..b.planes[0].clone()
+        };
+        b.planes.push(plane);
+        // So that the copper outside the ring joins two pads.
+        b.pads.push(Pad {
+            at: p(25.0, 4.0),
+            ..b.pads[1].clone()
+        });
+        for pad in &mut b.pads[!through as usize..] {
+            pad.layers.push(LayerId(1));
+        }
+        b
+    }
+
+    /// The pad is on one layer only: nothing but a via leads out of the island.
     #[test]
     fn a_closed_island_gets_a_stitch() {
         let routed = |second: u32, kind: LayerKind| {
-            let mut b = board();
-            let mut layer = b.layers[0].clone();
-            (layer.id, layer.kind) = (LayerId(1), kind);
-            b.layers.push(layer);
-            let plane = Plane {
-                net: NetId(second),
-                layer: LayerId(1),
-                ..b.planes[0].clone()
-            };
-            b.planes.push(plane);
-            b.pads.iter_mut().for_each(|p| p.layers.push(LayerId(1)));
+            let mut b = with_island(second, kind, false);
             let (mut tracks, mut vias) = (ring(0.0), Vec::new());
             let fixed = add_spokes(&b, &mut tracks, &mut vias);
             assert_eq!((fixed, tracks.len()), (vias.len(), 4));
@@ -836,13 +867,28 @@ mod tests {
             b
         };
         let b = routed(1, LayerKind::Signal);
-        // One inside the ring and one outside, where the copper touches only the other pad.
-        assert_eq!(b.vias.len(), 2);
+        assert_eq!(b.vias.len(), 1);
         let r = sigil_core::drc::check(&b);
         assert!(r.violations.is_empty(), "{:?}", r.violations);
+        assert_eq!(r.unconnected, 0);
         // Nothing of the net to stitch to.
         assert!(routed(2, LayerKind::Signal).vias.is_empty());
         assert!(routed(2, LayerKind::Plane).vias.is_empty());
+    }
+
+    /// The same island, but the pad is on both layers: tracks on the other one do, without a via.
+    #[test]
+    fn tracks_on_another_layer_come_before_a_stitch() {
+        let mut b = with_island(1, LayerKind::Signal, true);
+        let (mut tracks, mut vias) = (ring(0.0), Vec::new());
+        assert_eq!(add_spokes(&b, &mut tracks, &mut vias), 1);
+        assert!(vias.is_empty(), "{vias:?}");
+        assert_eq!(tracks.len(), 4 + MIN_SPOKES);
+        assert!(tracks[4..].iter().all(|t| t.layer == LayerId(1)));
+        b.tracks = tracks;
+        let r = sigil_core::drc::check(&b);
+        assert!(r.violations.is_empty(), "{:?}", r.violations);
+        assert_eq!((r.unconnected, r.warnings()), (0, 0), "{:?}", r.issues);
     }
 
     /// A pad with spokes into two closed islands, and a track of the net on the other layer:
