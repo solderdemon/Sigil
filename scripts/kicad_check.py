@@ -5,6 +5,8 @@ For every board: copy it (the original is never touched), delete its tracks and 
 DSN, route it with Sigil, import the SES, refill the zones, run `kicad-cli pcb drc`. Faults the
 board has without any track do not count; only new ones are reported.
 
+KiCad leaves text and graphics on copper layers out of the DSN; they are added as keep-outs.
+
 Needs the Python that comes with KiCad. On macOS:
 
     K=/Applications/KiCad/KiCad.app/Contents
@@ -56,8 +58,12 @@ def prepare(src, pcb, dsn):
         board.Delete(z)
     if not pcbnew.ExportSpecctraDSN(board, str(dsn)):
         raise RuntimeError("DSN export failed")
+    text = dsn.read_text()
+    if "(unit um)" not in text:
+        raise RuntimeError("DSN is not in um")
     if areas:
-        dsn.write_text(cut_planes(dsn.read_text(), areas))
+        text = cut_planes(text, areas)
+    dsn.write_text(keep_off(text, copper_graphics(board)))
     zones = [z for z in board.Zones() if not z.GetIsRuleArea()]
     rules = {
         "--edge-clearance-mm": board.GetDesignSettings().m_CopperEdgeClearance,
@@ -65,6 +71,48 @@ def prepare(src, pcb, dsn):
         "--thermal-gap-mm": max((z.GetThermalReliefGap() for z in zones), default=0),
     }
     return {k: v / 1e6 for k, v in rules.items() if v > 0}
+
+
+def copper_graphics(board):
+    """The text and shapes on copper layers that are no pads, tracks or zones, as polygons by
+    layer name. KiCad leaves them out of a DSN, and tracks would cross them."""
+    import pcbnew
+
+    items = list(board.GetDrawings())
+    for part in board.GetFootprints():
+        items += [*part.GraphicalItems(), *part.GetFields()]
+    rules = board.GetDesignSettings().m_NetSettings.GetDefaultNetclass()
+    # Room for a track to a pad that is part of a shape, as in an antenna or a solder jumper.
+    room = rules.GetClearance() + rules.GetTrackWidth()
+    shapes = {}
+    for item in items:
+        if not item.IsOnCopperLayer() or not getattr(item, "IsVisible", lambda: True)():
+            continue
+        layer = item.GetLayer()
+        shape = pcbnew.SHAPE_POLY_SET()
+        item.TransformShapeToPolygon(shape, layer, 0, 5000, pcbnew.ERROR_OUTSIDE)
+        shape.Simplify()
+        for pad in board.GetPads():
+            if pad.IsOnLayer(layer) and shape.Collide(pad.GetEffectiveShape(layer), 0):
+                around = pcbnew.SHAPE_POLY_SET()
+                pad.TransformShapeToPolygon(around, layer, room, 5000, pcbnew.ERROR_OUTSIDE)
+                shape.BooleanSubtract(around)
+        shapes.setdefault(board.GetLayerName(layer), pcbnew.SHAPE_POLY_SET()).BooleanAdd(shape)
+    return shapes
+
+
+def keep_off(text, shapes):
+    """Add a keep-out to the DSN `text` (in um) for every outline in `shapes` (by layer)."""
+    out = []
+    for layer, polygons in shapes.items():
+        for i in range(polygons.OutlineCount()):
+            ring = polygons.Outline(i)
+            points = [ring.CPoint(k) for k in range(ring.PointCount())]
+            xy = " ".join(f"{q.x / 1000:g} {-q.y / 1000:g}" for q in points + points[:1])
+            out.append(f'    (keepout "" (polygon "{layer}" 0 {xy}))\n')
+    start = text.index("(structure")
+    at = text.index("    (via ", start)
+    return text[:at] + "".join(out) + text[at:]
 
 
 def cut_planes(text, areas):
@@ -90,8 +138,6 @@ def cut_planes(text, areas):
             out += f" (window (polygon {m['layer']} 0 {xy}))"
         return out
 
-    if "(unit um)" not in text:
-        raise RuntimeError("DSN is not in um")
     plane = r'(?<=\(plane )(?P<net>"[^"]*"|\S+) \(polygon (?P<layer>"[^"]*"|\S+) 0(?P<xy>[-\d.\s]+)\)'
     return re.sub(plane, windows, text)
 

@@ -711,3 +711,8 @@ Order matters: each step unblocks the next.
   350 → 302, m68k-030-cpld 383 → 343 vias, starved 5 → 2, open 0. 18 third-party boards with planes, 2 seeds: dev 180 → 173, holdout
   1402 → 1396 vias, open and errors the same. z80 (no planes) is byte-identical. KiCad caught a first version that
   passed our own checks: it cut the planes of m68k-030 up with tracks (60 vias, 7 starved).
+- 2026-12-18 — Copper text and graphics (board text, antennas, solder jumpers) are not in the DSN that KiCad exports, so tracks crossed
+  them. `scripts/kicad_check.py` now adds them as keep-outs; around a pad that is part of a shape there is room for a track. KiCad:
+  6502 (short) and m68k (clearance) have no errors left, same number of vias; watchy 8 → 3 errors, 6 → 7 open (tracks went through the
+  antenna before). What is left there and on tigard are tracks to the shape's own pads: the shape has no net for KiCad.
+  Known gap: a DSN exported by hand from KiCad still lacks them, and the router cannot know.
