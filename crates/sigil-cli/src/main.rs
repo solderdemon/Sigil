@@ -1,6 +1,11 @@
 //! `sigil` — scriptable entry point. Everything the desktop app can do should be doable here.
 
-use std::{collections::BTreeMap, path::PathBuf, time::Instant};
+use std::{
+    collections::BTreeMap,
+    ops::ControlFlow,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -13,7 +18,11 @@ use sigil_core::{
     to_mm,
 };
 use sigil_io::Format;
-use sigil_router::{CpuSolver, RouteOptions, RouteResult, Router, SweepSolver};
+use sigil_router::{
+    CpuSolver, RouteOptions, RouteResult, Router, SweepSolver, WavefrontSolver,
+    optimize::{self, Attempt},
+    parallel,
+};
 
 #[derive(Parser)]
 #[command(name = "sigil", version, about = "GPU-accelerated PCB autorouter")]
@@ -50,6 +59,8 @@ enum Cmd {
         /// How many violations to list.
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        #[command(flatten)]
+        rules: RuleArgs,
     },
     /// Route a board and print stage timings and quality metrics as JSON (stdout).
     Bench {
@@ -71,6 +82,63 @@ enum Cmd {
     },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
+}
+
+/// What a DSN does not say about the board. Give the same to `route` and `drc`.
+#[derive(Args)]
+struct RuleArgs {
+    /// Treat this layer as a power / ground plane: no tracks on it, and its zones connect
+    /// their nets. For boards whose plane layers are marked `signal`. Repeatable.
+    #[arg(long, value_name = "LAYER")]
+    plane_layer: Vec<String>,
+    /// Clearance of the planes (zones) in mm; a DSN does not say it. Default: KiCad's.
+    #[arg(long)]
+    plane_clearance_mm: Option<f64>,
+    /// Gap between a plane (zone) and pads of its own net, bridged by thermal spokes, in mm;
+    /// a DSN does not say it. Default: KiCad's.
+    #[arg(long)]
+    thermal_gap_mm: Option<f64>,
+    /// Copper-to-edge clearance in mm; a DSN does not say it, so give the board's own rule
+    /// here (KiCad: Board Setup > Constraints).
+    #[arg(long)]
+    edge_clearance_mm: Option<f64>,
+}
+
+impl RuleArgs {
+    fn apply(&self, board: &mut Board) -> Result<()> {
+        for name in &self.plane_layer {
+            let Some(layer) = board.layers.iter_mut().find(|l| l.name == *name) else {
+                bail!("--plane-layer: no layer {name}");
+            };
+            layer.kind = LayerKind::Plane;
+        }
+        let rules = &mut board.rules;
+        for (option, value, rule) in [
+            (
+                "plane-clearance-mm",
+                self.plane_clearance_mm,
+                &mut rules.plane_clearance,
+            ),
+            (
+                "thermal-gap-mm",
+                self.thermal_gap_mm,
+                &mut rules.thermal_gap,
+            ),
+            (
+                "edge-clearance-mm",
+                self.edge_clearance_mm,
+                &mut rules.edge_clearance,
+            ),
+        ] {
+            if let Some(c) = value {
+                if !(c >= 0.0 && c.is_finite()) {
+                    bail!("--{option} must be 0 or more");
+                }
+                *rule = mm(c);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Routing options shared by `route` and `bench`.
@@ -100,21 +168,8 @@ struct RouteArgs {
     /// Do not give pads that are left with too few thermal spokes new ones.
     #[arg(long)]
     no_add_spokes: bool,
-    /// Treat this layer as a power / ground plane: no tracks on it, and its zones connect
-    /// their nets. For boards whose plane layers are marked `signal`. Repeatable.
-    #[arg(long, value_name = "LAYER")]
-    plane_layer: Vec<String>,
-    /// Clearance of the planes (zones) in mm; a DSN does not say it. Default: KiCad's.
-    #[arg(long)]
-    plane_clearance_mm: Option<f64>,
-    /// Gap between a plane (zone) and pads of its own net, bridged by thermal spokes, in mm;
-    /// a DSN does not say it. Default: KiCad's.
-    #[arg(long)]
-    thermal_gap_mm: Option<f64>,
-    /// Copper-to-edge clearance in mm; a DSN does not say it, so give the board's own rule
-    /// here (KiCad: Board Setup > Constraints).
-    #[arg(long)]
-    edge_clearance_mm: Option<f64>,
+    #[command(flatten)]
+    rules: RuleArgs,
     /// PathFinder iteration budget.
     #[arg(long, default_value_t = RouteOptions::default().max_iterations)]
     max_iterations: u32,
@@ -202,6 +257,16 @@ struct RouteArgs {
     /// for a single attempt, 1 per attempt with `--attempts`.
     #[arg(short, long)]
     threads: Option<usize>,
+    /// Stop after this many seconds with what is routed by then: without faults, but with more
+    /// vias than a full run, and incomplete if there was not enough time to connect everything.
+    /// The result then depends on the speed of the computer.
+    #[arg(long, value_name = "SECONDS", value_parser = seconds)]
+    time_limit: Option<Duration>,
+}
+
+fn seconds(s: &str) -> Result<Duration, String> {
+    let s: f64 = s.parse().map_err(|_| "not a number".to_string())?;
+    Duration::try_from_secs_f64(s).map_err(|e| e.to_string())
 }
 
 impl RouteArgs {
@@ -283,6 +348,9 @@ fn main() -> Result<()> {
                 t.elapsed()
             );
             eprintln!("{}", drc_summary(&report));
+            if res.stopped {
+                eprintln!("stopped by --time-limit");
+            }
             if !res.failed.is_empty() {
                 let names: Vec<&str> = res
                     .failed
@@ -331,8 +399,14 @@ fn main() -> Result<()> {
                 sigil_core::to_mm(b.track_length())
             );
         }
-        Cmd::Drc { input, ses, limit } => {
+        Cmd::Drc {
+            input,
+            ses,
+            limit,
+            rules,
+        } => {
             let mut b = load(&input)?;
+            rules.apply(&mut b)?;
             if let Some(ses) = ses {
                 apply_ses(&mut b, &ses)?;
             }
@@ -440,6 +514,7 @@ fn main() -> Result<()> {
                     "nets_routed": res.routed.len(),
                     "nets_failed": res.failed.len(),
                     "grid_conflicts": res.conflicts,
+                    "stopped": res.stopped,
                     "iterations": res.iterations,
                     "expansions": res.expansions,
                     "batches": res.batches,
@@ -599,32 +674,50 @@ impl sigil_router::parallel::Executor for Threads {
     }
 }
 
-async fn route(
+fn route(
     board: &Board,
     backend: Backend,
     options: RouteOptions,
     threads: usize,
+    deadline: Option<Instant>,
 ) -> Result<RouteResult> {
-    if matches!(backend, Backend::Sweep) {
-        let solver = SweepSolver {
-            batched: true,
-            ..Default::default()
-        };
-        return Ok(Router::new(solver, options).route(board).await?);
+    fn run<S: WavefrontSolver>(
+        mut router: Router<S>,
+        board: &Board,
+        deadline: Option<Instant>,
+    ) -> Result<RouteResult> {
+        if let Some(end) = deadline {
+            router = router.with_watch(Box::new(move |_| {
+                if Instant::now() < end {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                }
+            }));
+        }
+        Ok(pollster::block_on(router.route(board))?)
     }
-    #[cfg(feature = "gpu")]
-    if matches!(backend, Backend::Gpu) {
-        let gpu = sigil_gpu::GpuSolver::new().await?;
-        return Ok(Router::new(gpu, options).route(board).await?);
+    match backend {
+        Backend::Auto | Backend::Cpu => {
+            let router = Router::new(CpuSolver::default(), options)
+                .with_executor(std::sync::Arc::new(Threads(threads)));
+            run(router, board, deadline)
+        }
+        Backend::Sweep => {
+            let solver = SweepSolver {
+                batched: true,
+                ..Default::default()
+            };
+            run(Router::new(solver, options), board, deadline)
+        }
+        #[cfg(feature = "gpu")]
+        Backend::Gpu => {
+            let gpu = pollster::block_on(sigil_gpu::GpuSolver::new())?;
+            run(Router::new(gpu, options), board, deadline)
+        }
+        #[cfg(not(feature = "gpu"))]
+        Backend::Gpu => bail!("built without the `gpu` feature"),
     }
-    #[cfg(not(feature = "gpu"))]
-    if matches!(backend, Backend::Gpu) {
-        bail!("built without the `gpu` feature");
-    }
-    Ok(Router::new(CpuSolver::default(), options)
-        .with_executor(std::sync::Arc::new(Threads(threads)))
-        .route(board)
-        .await?)
 }
 
 /// A routed board: the copper applied, its DRC report, and (with `--attempts`) one summary
@@ -640,31 +733,15 @@ struct Routed {
 }
 
 /// Route `board` with `args`; with `--attempts N > 1`, N independent attempts
-/// ([`sigil_router::optimize::variants`]) run on CPU threads (`--jobs`) and the best one by
-/// [`quality::best`] wins. GPU attempts run one after another (one device).
+/// ([`optimize::variants`]) run on CPU threads (`--jobs`) and the best one by
+/// [`optimize::best`] wins. GPU attempts run one after another (one device).
 fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
+    args.rules.apply(&mut board)?;
+    let deadline = match args.time_limit {
+        // An end too far away to be a point in time is none.
+        Some(limit) => Instant::now().checked_add(limit),
+        None => None,
     };
-    for name in &args.plane_layer {
-        let Some(layer) = board.layers.iter_mut().find(|l| l.name == *name) else {
-            bail!("--plane-layer: no layer {name}");
-        };
-        layer.kind = LayerKind::Plane;
-    }
-    if let Some(c) = args.plane_clearance_mm {
-        board.rules.plane_clearance = mm(c);
-    }
-    if let Some(c) = args.thermal_gap_mm {
-        board.rules.thermal_gap = mm(c);
-    }
-    if let Some(c) = args.edge_clearance_mm {
-        if !(c >= 0.0 && c.is_finite()) {
-            bail!("--edge-clearance-mm must be 0 or more");
-        }
-        board.rules.edge_clearance = mm(c);
-    }
     let n = args.attempts.max(1);
     let backend = match args.backend {
         // The CPU is faster today: z80 2.2 s vs 34 s on the GPU, m68k 9.6 s vs 203 s
@@ -673,90 +750,72 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
         b => b,
     };
     let cpu = matches!(backend, Backend::Cpu);
-    let variants = sigil_router::optimize::variants(&args.options(), n, cpu);
+    let variants = optimize::variants(&args.options(), n, cpu);
+    let cores = std::thread::available_parallelism().map_or(1, |p| p.get());
     let jobs = if cpu || matches!(backend, Backend::Sweep) {
-        args.jobs
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |p| p.get()))
-            .clamp(1, n)
+        args.jobs.unwrap_or(cores).clamp(1, n)
     } else {
         1
     };
-    let cores = std::thread::available_parallelism().map_or(1, |p| p.get());
     let threads = args.threads.unwrap_or(if n > 1 { 1 } else { cores }).max(1);
-    let attempt = |i: usize| -> Result<Routed> {
+    let run = |i: usize| -> Result<Option<(Attempt, f64, Value)>> {
+        if i > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
+            return Ok(None);
+        }
+        let options = variants[i].clone();
         let t = Instant::now();
-        let res = pollster::block_on(route(&board, backend, variants[i].clone(), threads))?;
+        let res = route(&board, backend, options.clone(), threads, deadline)?;
         let route_s = t.elapsed().as_secs_f64();
-        let mut b = board.clone();
-        res.apply(&mut b);
         let t = Instant::now();
-        let report = drc::check(&b);
+        let a = Attempt::new(board.clone(), options, res);
         let drc_s = t.elapsed().as_secs_f64();
-        let m = quality::measure(&b, &report);
+        let (o, m) = (&a.options, &a.metrics);
         if n > 1 {
             eprintln!(
                 "attempt {i}: seed {}, via cost {}, bend cost {}: {} vias, {:.1} mm, {} bends, {} ({route_s:.1} s)",
-                variants[i].seed,
-                variants[i].via_cost,
-                variants[i].bend_cost,
+                o.seed,
+                o.via_cost,
+                o.bend_cost,
                 m.vias,
                 to_mm(m.length),
                 m.bends,
-                drc_summary(&report),
+                drc_summary(&a.report),
             );
         }
         let summary = json!({
-            "seed": variants[i].seed,
-            "via_cost": variants[i].via_cost,
-            "bend_cost": variants[i].bend_cost,
+            "seed": o.seed,
+            "via_cost": o.via_cost,
+            "bend_cost": o.bend_cost,
             "seconds": round3(route_s),
             "vias": m.vias,
             "length_mm": round3(to_mm(m.length)),
             "bends": m.bends,
             "clean": m.is_clean(),
+            "stopped": a.result.stopped,
         });
-        Ok(Routed {
-            board: b,
-            res,
-            report,
-            drc_s,
-            attempts: vec![summary],
-        })
+        Ok(Some((a, drc_s, summary)))
     };
-    let next = AtomicUsize::new(0);
-    let done: Mutex<Vec<Option<Result<Routed>>>> = Mutex::new((0..n).map(|_| None).collect());
-    std::thread::scope(|s| {
-        for _ in 0..jobs {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    let r = attempt(i);
-                    done.lock().unwrap()[i] = Some(r);
-                }
-            });
+    let (mut done, mut drc_s, mut attempts) = (Vec::new(), Vec::new(), Vec::new());
+    for r in parallel::map(&Threads(jobs), n, run) {
+        if let Some((attempt, seconds, summary)) = r? {
+            done.push(attempt);
+            drc_s.push(seconds);
+            attempts.push(summary);
         }
-    });
-    let done: Vec<Routed> = done
-        .into_inner()
-        .unwrap()
-        .into_iter()
-        .map(|r| r.expect("every attempt ran"))
-        .collect::<Result<_>>()?;
-    let metrics: Vec<_> = done
-        .iter()
-        .map(|r| quality::measure(&r.board, &r.report))
-        .collect();
-    let best = quality::best(&metrics).unwrap_or(0);
-    let mut attempts: Vec<Value> = done.iter().map(|r| r.attempts[0].clone()).collect();
+    }
+    let best = optimize::best(&done).expect("the first attempt always runs");
     if n > 1 {
         attempts[best]["best"] = json!(true);
         eprintln!("best: attempt {best}");
     }
-    let win = done.into_iter().nth(best).expect("best is an index");
-    Ok(Routed { attempts, ..win })
+    let win = done.swap_remove(best);
+    Ok(Routed {
+        board: win.board,
+        res: win.result,
+        report: win.report,
+        drc_s: drc_s[best],
+        attempts,
+    })
 }
 
 fn gpu_info() -> Result<()> {

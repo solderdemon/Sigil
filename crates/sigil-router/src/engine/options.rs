@@ -185,6 +185,9 @@ pub struct RouteResult {
     pub conflicts: usize,
     /// Nets routed on parallel workers (ADR-0006).
     pub parallel_nets: u32,
+    /// The [`crate::Watch`] ended the route early: nets may be open that a full run connects,
+    /// and the clean-up is not finished.
+    pub stopped: bool,
     /// Counters of the sweep prototype, when it was the solver.
     pub sweep: Option<crate::SweepStats>,
 }

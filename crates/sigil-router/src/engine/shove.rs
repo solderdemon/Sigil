@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use sigil_core::Board;
 
 use super::{
-    Router, SCALE,
+    At, Router, SCALE,
     congestion::Congestion,
     geometry::{backtrace, footprints, path_length},
     missing,
@@ -21,7 +21,7 @@ use super::{
     search::Search,
     workers::{Worker, sync_workers},
 };
-use crate::{CellIdx, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, solver::INF};
+use crate::{CellIdx, RouteError, RoutingGrid, Stage, WaveRequest, WavefrontSolver, solver::INF};
 
 /// Moves tried against one state (in parallel when there are workers).
 const GROUP: usize = 8;
@@ -487,6 +487,7 @@ impl<S: WavefrontSolver> Router<S> {
         workers: &mut [Worker],
         moves: Vec<Move>,
         goal: Goal,
+        (stage, pass): (Stage, u32),
         out: &mut RouteResult,
     ) -> Result<usize, RouteError> {
         if moves.is_empty() {
@@ -502,7 +503,18 @@ impl<S: WavefrontSolver> Router<S> {
         // With: is it the second try?
         let mut todo: VecDeque<(Move, bool)> = moves.into_iter().map(|m| (m, false)).collect();
         let mut taken = 0;
+        let total = todo.len();
         while !todo.is_empty() {
+            let at = At {
+                stage,
+                pass,
+                done: total.saturating_sub(todo.len()),
+                total,
+                conflicts: 0,
+            };
+            if self.halt(grid, nets, at) {
+                break;
+            }
             let chunk: Vec<(Move, bool)> = todo.drain(..group.min(todo.len())).collect();
             let results = if workers.is_empty() {
                 let mut results = Vec::with_capacity(chunk.len());
