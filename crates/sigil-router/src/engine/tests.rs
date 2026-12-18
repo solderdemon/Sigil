@@ -1268,6 +1268,7 @@ fn a_connection_pushes_another_net_aside() {
             max_searches: 24,
             max_nets: 12,
             slack: 0.0,
+            max_missing: None,
         };
         let mut out = RouteResult::default();
         let push = router.push_all(
@@ -1300,18 +1301,31 @@ fn a_connection_pushes_another_net_aside() {
 }
 
 /// Net 1 dives under net 2. Taking out one of its vias pushes net 2 around a pad of net 1
-/// and saves both vias; with no room for that, nothing changes.
+/// and saves both vias; with no room for that, nothing changes. Nor does
+/// it when more connections are missing on the board (net 3 is not routed) than may be.
 #[test]
 fn a_via_is_saved_by_pushing_another_net_aside() {
-    for way_around in [true, false] {
+    for (way_around, max_missing) in [
+        (true, None),
+        (true, Some(1)),
+        (true, Some(0)),
+        (false, None),
+    ] {
+        let pays = way_around && max_missing != Some(0);
         let mut b = board(2);
-        b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+        b.nets = vec![
+            Net::new(NetId(1), "A"),
+            Net::new(NetId(2), "B"),
+            Net::new(NetId(3), "C"),
+        ];
         let (left, right) = if way_around { (4.0, 16.0) } else { (0.8, 19.2) };
         b.pads = vec![
             pad(left, 10.0, 1, 0),
             pad(right, 10.0, 1, 0),
             pad(10.0, 0.8, 2, 0),
             pad(10.0, 19.2, 2, 0),
+            pad(1.0, 1.0, 3, 0),
+            pad(19.0, 1.0, 3, 0),
         ];
         let options = RouteOptions::default();
         let mut grid = prepare_grid(&b, &options, "cpu").unwrap();
@@ -1335,6 +1349,7 @@ fn a_via_is_saved_by_pushing_another_net_aside() {
         assert_eq!((vias(&nets[one]), vias(&nets[two])), (2, 0));
 
         let before = nets[two].paths.clone();
+        let occupied = (cong.occ.clone(), cong.vocc.clone());
         let moves = vec![Move::Via(one, nets[one].vias[0])];
         let goal = Goal {
             search_via: 200,
@@ -1343,6 +1358,7 @@ fn a_via_is_saved_by_pushing_another_net_aside() {
             max_searches: 24,
             max_nets: 12,
             slack: 0.0,
+            max_missing,
         };
         let mut out = RouteResult::default();
         let push = router.push_all(
@@ -1356,10 +1372,11 @@ fn a_via_is_saved_by_pushing_another_net_aside() {
             &mut out,
         );
         let taken = pollster::block_on(push).unwrap();
-        assert_eq!(taken, way_around as usize);
-        assert_eq!(vias(&nets[one]), if way_around { 0 } else { 2 });
+        assert_eq!(taken, pays as usize);
+        assert_eq!(vias(&nets[one]), if pays { 0 } else { 2 });
         assert_eq!((nets[one].open, nets[two].open), (0, 0));
-        assert_eq!(nets[two].paths == before, !way_around);
+        assert_eq!(nets[two].paths == before, !pays);
+        assert_eq!((cong.occ, cong.vocc) == occupied, !pays);
     }
 }
 

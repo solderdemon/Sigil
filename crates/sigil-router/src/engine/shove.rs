@@ -14,6 +14,7 @@ use super::{
     Router, SCALE,
     congestion::Congestion,
     geometry::{backtrace, footprints, path_length},
+    missing,
     nets::{Found, NetState},
     options::RouteResult,
     salvage::{Lines, prune},
@@ -59,6 +60,9 @@ pub(super) struct Goal {
     pub(super) max_nets: usize,
     /// How much worse (in cells) a move may make things.
     pub(super) slack: f64,
+    /// No move may leave more connections missing than this, as far as the planes go: vias
+    /// make holes in them. What a move connects must stay connected, too. `None` = do not look (it takes a check of the whole board per move).
+    pub(super) max_missing: Option<usize>,
 }
 
 /// A net as it is in the move, and how often it counts in `occ` / `vocc`.
@@ -492,6 +496,7 @@ impl<S: WavefrontSolver> Router<S> {
         cong.refresh_all(grid);
         sync_workers(workers, grid, cong);
         let mut lines = Lines::new(grid, nets);
+        let mut max_missing = goal.max_missing;
         let mut log: Vec<[Vec<CellIdx>; 4]> = Vec::new();
         let group = if self.options.batch > 1 { GROUP } else { 1 };
         // With: is it the second try?
@@ -523,10 +528,29 @@ impl<S: WavefrontSolver> Router<S> {
                 let Some(changed) = changed? else { continue };
                 let fresh = !changed.iter().any(|(k, _)| touched.contains(k));
                 if fresh && commit(grid, nets, cong, &mut lines, &changed) {
+                    let swap = |nets: &mut [NetState], changed: &mut [(usize, NetState)]| {
+                        for (k, net) in changed {
+                            std::mem::swap(&mut nets[*k], net);
+                        }
+                    };
+                    // From here on `changed` is what was there before.
+                    let mut changed = changed;
+                    swap(nets, &mut changed);
+                    let left = max_missing.map(|m| (m, missing(grid, board, nets).connections));
+                    if left.is_some_and(|(max, now)| now > max) {
+                        for (k, old) in &changed {
+                            cong.add(grid, &nets[*k], -1);
+                            lines.add(&nets[*k], -1);
+                            cong.add(grid, old, 1);
+                            lines.add(old, 1);
+                        }
+                        swap(nets, &mut changed);
+                        continue;
+                    }
+                    max_missing = left.map(|(_, now)| now);
                     taken += 1;
-                    for (k, net) in changed {
+                    for (k, old) in changed {
                         touched.insert(k);
-                        let old = std::mem::replace(&mut nets[k], net);
                         if !workers.is_empty() {
                             let net = &nets[k];
                             log.push([old.fp, old.vfp, net.fp.clone(), net.vfp.clone()]);

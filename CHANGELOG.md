@@ -28,6 +28,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - Routing results differ again: more kinds of those moves, for 10–30 % fewer vias at several times the
   time (ADR-0013). The default of `RouteOptions::push_passes` / `--push-passes` is 18 (was 4); `4` is fast.
 - Faster, with the same results: searches towards big nets visit fewer cells (about 20 % less time on larger boards).
+- Boards with planes: a clean-up step that cuts a pad off from a plane is dropped alone, not the whole clean-up with it. Fewer vias
+  on some of them, also with `push_passes` 0 a different result.
 - Attempts (`variants`) use via costs up to 4× the base, and the best one is chosen by starved pads
   before vias. Rust: `quality::Metrics::starved`.
 - Pads that could not be left are reached around corners (ADR-0014). Rust:

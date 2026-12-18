@@ -9,6 +9,7 @@ use super::{
     Router,
     congestion::Congestion,
     geometry::{footprints, path_length},
+    missing,
     nets::{Found, NetState},
     options::{RouteOptions, RouteResult},
     salvage::Lines,
@@ -71,12 +72,19 @@ impl<S: WavefrontSolver> Router<S> {
         } else {
             cleanup_passes
         };
-        self.cleanup_fixed(grid, board, nets, cong, workers, first, out)
+        // Vias make holes in the planes: nothing may cut off more pads than now.
+        let planes = nets.iter().any(|n| n.planes > 0);
+        let limit = |grid: &RoutingGrid, nets: &[NetState]| {
+            planes.then(|| missing(grid, board, nets).connections)
+        };
+        let max_missing = limit(grid, nets);
+        self.cleanup_fixed(grid, board, nets, cong, workers, first, max_missing, out)
             .await?;
         let vias = |nets: &[NetState]| nets.iter().map(|n| n.vias.len() as i64).sum::<i64>();
         let (mut changed, mut few) = (false, 0);
         for pass in 0..push_passes {
             let (kind, step) = (pass % KINDS, pass / KINDS);
+            let max_missing = limit(grid, nets);
             // The other way round in every second round.
             let radius = RADII[(step + pass / ROUND) as usize % RADII.len()];
             let around = kind == 2;
@@ -91,6 +99,7 @@ impl<S: WavefrontSolver> Router<S> {
                 },
                 max_searches: if around { 60 } else { 24 },
                 max_nets: if around { 20 } else { 12 },
+                max_missing,
             };
             let before = vias(nets);
             let mut order: Vec<usize> = (0..nets.len())
@@ -125,7 +134,8 @@ impl<S: WavefrontSolver> Router<S> {
             }
         }
         if changed {
-            self.cleanup_fixed(grid, board, nets, cong, workers, 1, out)
+            let max_missing = limit(grid, nets);
+            self.cleanup_fixed(grid, board, nets, cong, workers, 1, max_missing, out)
                 .await?;
         }
         Ok(())
@@ -138,7 +148,8 @@ impl<S: WavefrontSolver> Router<S> {
     /// With batches (`batch > 1`, ADR-0006) the candidates of [`CLEANUP_GROUP`] nets are
     /// searched against the same state — on the workers in parallel, if any — and
     /// accepted one by one with the same checks against the state as it is then, so the
-    /// result stays conflict-free and does not depend on the thread count.
+    /// result stays conflict-free and does not depend on the thread count. For `max_missing`
+    /// see [`Goal`].
     #[allow(clippy::too_many_arguments)]
     async fn cleanup_fixed(
         &mut self,
@@ -148,6 +159,7 @@ impl<S: WavefrontSolver> Router<S> {
         cong: &mut Congestion,
         workers: &mut [Worker],
         passes: u32,
+        mut max_missing: Option<usize>,
         out: &mut RouteResult,
     ) -> Result<(), RouteError> {
         // To check the other direction of a conflict.
@@ -203,11 +215,19 @@ impl<S: WavefrontSolver> Router<S> {
                         let clean = better
                             && lines.clear(cong, paths.iter().flatten(), (&fp, &vfp, &new_vias));
                         if clean {
-                            improved += 1;
-                            saved += nets[k].vias.len() as i64 - new_vias.len() as i64;
+                            let before = nets[k].clone();
                             let net = &mut nets[k];
                             net.open = open;
                             (net.fp, net.vfp, net.vias, net.paths) = (fp, vfp, new_vias, paths);
+                            let left =
+                                max_missing.map(|m| (m, missing(grid, board, nets).connections));
+                            if left.is_some_and(|(max, now)| now > max) {
+                                nets[k] = before;
+                            } else {
+                                max_missing = left.map(|(_, now)| now);
+                                improved += 1;
+                                saved += old_v as i64 - new_v as i64;
+                            }
                         }
                     }
                     cong.add(grid, &nets[k], 1);

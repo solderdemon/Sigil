@@ -65,3 +65,12 @@ A higher via cost from the start gives fewer vias still (handheld 205 → 198 at
 leaves a connection open on other boards, so the default stays at 30 and `--attempts` tries up to 4×.
 Without a preferred direction in the clean-up: no difference. The price is time, see the ROADMAP log:
 quality was put first on purpose.
+
+## Update 2026-12-18: the clean-up and the planes
+A via makes a hole in every plane, and can cut a pad off from one. This was only looked at after the whole clean-up, and then
+everything was done again without pushing. Now, on boards with planes, each change (of the passes against fixed copper, too) is
+committed only if no more connections are missing than before it (`Goal::max_missing`). The limit only goes down: what a
+change happens to connect stays connected. So the clean-up cannot make the planes worse, and the second run is gone.
+
+That takes a connectivity check of the whole board per committed change, 20 ms on a board of 95 nets. Checking once per pass
+and trying the halves of a bad one again took three times as long.

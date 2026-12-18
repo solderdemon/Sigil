@@ -185,9 +185,7 @@ impl<S: WavefrontSolver> Router<S> {
         Ok(out)
     }
 
-    /// The clean-up, and then the planes again: it moves vias, too. When that leaves more
-    /// pads cut off than there were, once more without pushing nets aside (which moves more
-    /// vias).
+    /// The clean-up, and then the planes again, for what was cut off before it.
     #[allow(clippy::too_many_arguments)]
     async fn tidy(
         &mut self,
@@ -199,30 +197,10 @@ impl<S: WavefrontSolver> Router<S> {
         out: &mut RouteResult,
     ) -> Result<(), RouteError> {
         let pushes = self.options.push_passes;
-        if pushes == 0 || nets.iter().all(|n| n.planes == 0) {
-            self.cleanup(grid, board, nets, cong, workers, pushes, out)
-                .await?;
-            return self
-                .settle_planes(grid, board, nets, cong, workers, out)
-                .await;
-        }
-        let before = nets.to_vec();
-        let (present, history) = (cong.present, cong.history.clone());
-        let open = missing(grid, board, nets).connections;
-        for pushes in [pushes, 0] {
-            self.cleanup(grid, board, nets, cong, workers, pushes, out)
-                .await?;
-            self.settle_planes(grid, board, nets, cong, workers, out)
-                .await?;
-            if pushes == 0 || missing(grid, board, nets).connections <= open {
-                break;
-            }
-            info!("planes cut up by the clean-up: again without pushing");
-            restore(grid, board, cong, nets, before.clone());
-            (cong.present, cong.history) = (present, history.clone());
-            cong.refresh_all(grid);
-        }
-        Ok(())
+        self.cleanup(grid, board, nets, cong, workers, pushes, out)
+            .await?;
+        self.settle_planes(grid, board, nets, cong, workers, out)
+            .await
     }
 
     /// Vias of other nets make holes in the planes. Look at what is left of them, and

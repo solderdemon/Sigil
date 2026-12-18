@@ -702,3 +702,12 @@ Order matters: each step unblocks the next.
   each cell's A* bound in a grid-sized array: m68k 47 → 51 s, the memory costs more than computing it again. Learned: in the
   clean-up the threads mostly wait for the slowest move of a group of 8; that wait is part of the result (a move sees the
   commits of earlier groups), so more speed there changes the routing, and so far that has cost vias.
+- 2026-12-18 — The 17 slowest third-party boards, not run since the new moves: none worse in open connections, vias fewer on most
+  (Issue420 405 → 220, Issue190 unchanged), one that timed out before finishes now, two (dev) still take over 285 s. Time up to 10×
+  (Issue113 12 → 112 s, Issue420 26 → 254 s).
+  Found on Issue732-CM5: when the clean-up cut a pad off from a plane, *all* pushing moves were thrown away. Now every change of the
+  clean-up is checked against the planes when it is committed, and only that change is dropped (ADR-0013, update).
+  CM5 218 → 186 vias, RoyalBlue54L 9 → 7 open. KiCad, four 4-layer boards with inner pours: 6502 118 → 100, m68k 171 → 146, m68k-030
+  350 → 302, m68k-030-cpld 383 → 343 vias, starved 5 → 2, open 0. 18 third-party boards with planes, 2 seeds: dev 180 → 173, holdout
+  1402 → 1396 vias, open and errors the same. z80 (no planes) is byte-identical. KiCad caught a first version that
+  passed our own checks: it cut the planes of m68k-030 up with tracks (60 vias, 7 starved).
