@@ -93,8 +93,9 @@ Order matters: each step unblocks the next.
          ([ADR-0016](docs/adr/0016-thermal-spokes.md))
    - [x] Islands closed by foreign tracks: stitched to another layer with a via (ADR-0016)
    - [x] Starved pads that are joined on another layer only (ADR-0016)
-   - [ ] Too many vias on solderdemon_6502-handheld: 174, 164 and 165 with the defaults (seeds 0–2),
-         Freerouting 156. Hardly any are stitches for islands of the pour now, the rest are on signals
+   - [x] Too many vias on solderdemon_6502-handheld: 153 and 149 with the defaults (seeds 0 and 1),
+         Freerouting 156 (ADR-0013, ADR-0016)
+   - [ ] Time of one attempt: z80 20 s, above the target of 10 s; the clean-up takes most of it
    - [ ] Starved thermals that are left (KiCad errors; z80 0–2, Freerouting's z80 0; z80-lite 5–6): KiCad
          counts one spoke fewer than we do
    - [x] Via size per net class (`use_via`,
@@ -722,3 +723,9 @@ Order matters: each step unblocks the next.
   boards with planes, seed 0, without the 9 slowest: dev 759 → 756, holdout 913 → 911 vias, all else the same. z80 and m68k in
   `examples/` (no pours) byte-identical. Not run: the 9 slowest. Learned: compare post-passes on saved routes, that takes 3 minutes
   for 36 routings with KiCad. Next: the signal vias of the handheld.
+- 2026-12-18 — Fewer signal vias (ADR-0013, update): the slack of the pushing moves falls slowly, as in annealing, and a via counts more
+  where moves are compared. KiCad, 18 boards, seeds 0 and 1: 1681 → 1556 vias, starved 13 → 12, 0 open; the 10 of them not tuned on
+  −7 %. handheld 153 and 149 vias (Freerouting 156), with 1 and 3 starved pads in KiCad (before: 1 and 0). z80, 6 seeds: mean 129 → 120
+  vias (seed 0 alone 127 → 129), m68k, 3 seeds: 103 → 94. 168 third-party boards: dev −3 %, holdout −1 %, none worse in open connections.
+  The price: length about +1 %, time z80 13 → 20 s, handheld 27 → 38 s, m68k 46 → 60 s. Not run: the slower third-party boards.
+  Learned: one setting at a time drowns in the noise (±3 % over 16 runs); follow a trend over several. Next: time of the clean-up.

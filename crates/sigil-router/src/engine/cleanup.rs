@@ -36,9 +36,13 @@ const KINDS: u32 = 3;
 /// Every kind of move at every price.
 const ROUND: u32 = KINDS * PRICES.len() as u32;
 
-/// How much longer (in free cells) a move may make the tracks. Moves that gain nothing
-/// themselves make room for others; the last round takes only real gains.
-const SLACK: f64 = 100.0;
+/// How much worse (in free cells) a move may make things in the first round. Moves that gain
+/// nothing themselves make room for others. It falls evenly from round to round, as in annealing,
+/// and the last one takes only real gains.
+const SLACK: f64 = 200.0;
+
+/// What a via counts when moves are compared, as a multiple of what it costs in the searches.
+const VIA_VALUE: f64 = 1.75;
 
 /// No more passes after one of each kind with no more moves than this.
 const FEW_MOVES: usize = 3;
@@ -88,15 +92,14 @@ impl<S: WavefrontSolver> Router<S> {
             // The other way round in every second round.
             let radius = RADII[(step + pass / ROUND) as usize % RADII.len()];
             let around = kind == 2;
+            // Rounds after this one, and after the first.
+            let last = push_passes.div_ceil(ROUND) - 1;
+            let left = last - pass / ROUND;
             let goal = Goal {
                 search_via: cleanup_via_cost,
-                via_value: cleanup_via_cost as f64,
+                via_value: cleanup_via_cost as f64 * VIA_VALUE,
                 present: PRICES[step as usize % PRICES.len()],
-                slack: if pass + ROUND < push_passes {
-                    SLACK
-                } else {
-                    0.0
-                },
+                slack: SLACK * left as f64 / last.max(1) as f64,
                 max_searches: if around { 60 } else { 24 },
                 max_nets: if around { 20 } else { 12 },
                 max_missing,

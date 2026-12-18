@@ -74,3 +74,22 @@ change happens to connect stays connected. So the clean-up cannot make the plane
 
 That takes a connectivity check of the whole board per committed change, 20 ms on a board of 95 nets. Checking once per pass
 and trying the halves of a bad one again took three times as long.
+
+## Update 2026-12-18: the slack falls slowly
+On the handheld no net stood out against Freerouting's result: the vias too many were in other places with every seed,
+so the passes were stuck in a local minimum. Two changes:
+
+- The slack of a move starts at 200 cells, one via in the searches, and falls evenly to 0 over five rounds (200, 150, 100,
+  50, 0). It was 100, 100, 0. `push_passes` is 30 now (was 18).
+- Where moves are compared, a via counts 1.75 times what it costs in the searches (`VIA_VALUE`).
+
+Sums over 8 dev boards and 2 seeds, vias and processor time: before 1118 and 525 s; slack 200, 100, 50, 0: 1090, 648 s; seven
+rounds: 1022, 999 s; a via worth 1.75: 1099, 503 s; both, four rounds: 1046, 617 s; both, five rounds (200, 130, 70, 30, 0): 1023,
+725 s; as built: 1031, 728 s. The better of two seeds, for twice the time: 1064. One setting alone is within the noise, the
+trend over all of them is not.
+
+Did not help: a higher start with three rounds (1115), a third price of 15 (1095 for 674 s), clearing 8 and 20 cells around a via
+(1156), larger limits of searches and nets for moves of single nets (1136).
+
+Not tuned on: 10 KiCad boards, 2 seeds: 563 → 525 vias, length +0.9 %, time +29 %. KiCad's DRC on all 18 boards: 1681 → 1556, starved
+13 → 12, nothing open. 168 third-party boards, seed 0: dev 2326 → 2258, holdout 1109 → 1098, open connections the same.

@@ -150,7 +150,7 @@ impl Default for RouteOptions {
             seed: 0,
             smooth: true,
             cleanup_length: true,
-            push_passes: 18,
+            push_passes: 30,
             neck_width: None,
         }
     }
