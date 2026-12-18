@@ -95,7 +95,7 @@ Order matters: each step unblocks the next.
    - [x] Starved pads that are joined on another layer only (ADR-0016)
    - [x] Too many vias on solderdemon_6502-handheld: 153 and 149 with the defaults (seeds 0 and 1),
          Freerouting 156 (ADR-0013, ADR-0016)
-   - [ ] Time of one attempt: z80 20 s, above the target of 10 s; the clean-up takes most of it
+   - [ ] Time of one attempt: z80 18 s, above the target of 10 s; the clean-up takes most of it
    - [ ] Starved thermals that are left (KiCad errors; z80 0–2, Freerouting's z80 0; z80-lite 5–6): KiCad
          counts one spoke fewer than we do
    - [x] Via size per net class (`use_via`,
@@ -729,3 +729,12 @@ Order matters: each step unblocks the next.
   vias (seed 0 alone 127 → 129), m68k, 3 seeds: 103 → 94. 168 third-party boards: dev −3 %, holdout −1 %, none worse in open connections.
   The price: length about +1 %, time z80 13 → 20 s, handheld 27 → 38 s, m68k 46 → 60 s. Not run: the slower third-party boards.
   Learned: one setting at a time drowns in the noise (±3 % over 16 runs); follow a trend over several. Next: time of the clean-up.
+- 2026-12-18 — Time of the clean-up. 83 % of it are the A* searches, and half of those was the distance to the boxes of targets. That is
+  computed with SIMD for all boxes at once now: z80 21 → 18 s, handheld 39 → 32 s, m68k 59 → 54 s, byte-identical on these, on
+  18 KiCad boards and on 3 of them with `--diagonal`. Tried and left out (dev boards, 2 seeds, 1031 vias and 782 s of processor time before):
+  stopping the repair searches of a move at 500 cells above the lower bound: 489 s, but 1186 vias; at 800: 1044 vias, no
+  faster. So the long detours, 15–20 % of the searches and over half of the work, are where the gain comes from. Stopping at what the move can
+  still gain: hardly ever reached. Surroundings of vias in groups of 24 instead of 8: 4–16 % less time, 1062 vias; at most 10 or 16
+  instead of 60 searches for them: 7 % less or no less time, 1066 and 1045 vias. Keeping g in the heap, to compute the bound once per cell: no
+  fewer cycles. Learned: the number of searches says little, count the cells; and compare cycles (`/usr/bin/time -l`), as wall
+  time varied by 60 % with other work on the machine. Next: 4 of 10 cores are busy in the clean-up.

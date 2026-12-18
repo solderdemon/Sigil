@@ -31,6 +31,7 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   time (ADR-0013). The default of `RouteOptions::push_passes` / `--push-passes` is 18 (was 4); `4` is fast.
 - Routing results differ once more: about 7 % fewer vias for 30–60 % more time and 1 % more length (ADR-0013). The default of
   `push_passes` is 30 (was 18).
+- Faster, with the same results: the distance bound of the searches uses SIMD (8–17 % less time on three boards).
 - Faster, with the same results: searches towards big nets visit fewer cells (about 20 % less time on larger boards).
 - Boards with planes: a clean-up step that cuts a pad off from a plane is dropped alone, not the whole clean-up with it. Fewer vias
   on some of them, also with `push_passes` 0 a different result.

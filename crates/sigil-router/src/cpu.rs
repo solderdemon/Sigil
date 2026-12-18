@@ -103,7 +103,7 @@ struct Heuristic {
     boxes: Vec<TargetBox>,
     /// Which of `boxes` have targets left ([`Heuristic::narrow`]), and those alone.
     alive: Vec<bool>,
-    left: Vec<TargetBox>,
+    left: Lanes,
 }
 
 /// Bounding box of targets on `layers` (one bit each).
@@ -112,6 +112,46 @@ struct TargetBox {
     x: (u32, u32),
     y: (u32, u32),
     layers: u32,
+}
+
+/// Boxes field by field, so that the distance to all of them is computed with SIMD: most of the
+/// time of a search goes there.
+#[derive(Debug, Clone, Default)]
+struct Lanes {
+    /// Index in `Heuristic::boxes`.
+    index: Vec<u32>,
+    x0: Vec<u32>,
+    x1: Vec<u32>,
+    y0: Vec<u32>,
+    y1: Vec<u32>,
+    /// Per layer and box: 0 where the box has targets on the layer, else all bits.
+    off: Vec<Vec<u32>>,
+}
+
+impl Lanes {
+    fn new(boxes: &[TargetBox], alive: &[bool], layers: usize) -> Self {
+        let index: Vec<u32> = (0..boxes.len() as u32)
+            .filter(|&k| alive[k as usize])
+            .collect();
+        let field = |f: &dyn Fn(TargetBox) -> u32| -> Vec<u32> {
+            index.iter().map(|&k| f(boxes[k as usize])).collect()
+        };
+        let on = |b: TargetBox, l: usize| b.layers >> l.min(31) & 1 == 1;
+        Self {
+            x0: field(&|b| b.x.0),
+            x1: field(&|b| b.x.1),
+            y0: field(&|b| b.y.0),
+            y1: field(&|b| b.y.1),
+            off: (0..layers)
+                .map(|l| field(&|b| if on(b, l) { 0 } else { u32::MAX }))
+                .collect(),
+            index,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.index.len()
+    }
 }
 
 /// Up to this many boxes the tiles are as small as possible. The tracks of a net are mostly
@@ -169,6 +209,7 @@ impl Heuristic {
                 cost.min(MAX_EXTRA)
             }
         };
+        let alive = vec![true; boxes.len()];
         Self {
             unit,
             diag: if grid.diagonal && unit > 0 {
@@ -188,8 +229,8 @@ impl Heuristic {
             plane: grid.nx * grid.ny,
             tile,
             tiles,
-            alive: vec![true; boxes.len()],
-            left: boxes.clone(),
+            left: Lanes::new(&boxes, &alive, grid.nl as usize),
+            alive,
             boxes,
         }
     }
@@ -203,8 +244,7 @@ impl Heuristic {
                 self.alive[k] = true;
             }
         }
-        let left = self.boxes.iter().zip(&self.alive).filter(|p| *p.1);
-        self.left = left.map(|p| *p.0).collect();
+        self.left = Lanes::new(&self.boxes, &self.alive, self.extra.len());
     }
 
     #[inline]
@@ -213,12 +253,38 @@ impl Heuristic {
         (r % self.nx, r / self.nx, i / self.plane)
     }
 
-    /// Index of a nearest box that is left. The minimum first: that loop is vectorised.
+    /// Index of a nearest box that is left.
     fn nearest(&self, at: (u32, u32, u32)) -> u32 {
-        let h = self.h_at(at);
-        (0..self.boxes.len() as u32)
-            .find(|&k| self.alive[k as usize] && self.to_box(at, self.boxes[k as usize]) == h)
-            .unwrap_or(0)
+        let mut all = [0; MAX_BOXES];
+        let all = &mut all[..self.left.len()];
+        self.to_left(at, all);
+        let least = all.iter().copied().min().unwrap_or(0);
+        let k = all.iter().position(|&h| h == least);
+        k.map_or(0, |k| self.left.index[k])
+    }
+
+    /// [`Self::to_box`] for every box that is left. Without branches, for SIMD.
+    #[inline]
+    fn to_left(&self, (x, y, l): (u32, u32, u32), out: &mut [u32]) {
+        let n = out.len();
+        let b = &self.left;
+        let (x0, x1, y0, y1) = (&b.x0[..n], &b.x1[..n], &b.y0[..n], &b.y1[..n]);
+        let off = &b.off[l as usize][..n];
+        let (h, v) = self.extra[l as usize];
+        let beside = |v: u32, lo: u32, hi: u32| lo.saturating_sub(v) + v.saturating_sub(hi);
+        if self.diag == 0 {
+            for k in 0..n {
+                let (dx, dy) = (beside(x, x0[k], x1[k]), beside(y, y0[k], y1[k]));
+                let more = ((dx * h + dy * v) | off[k]).min(self.via);
+                out[k] = (dx + dy) * self.unit + more;
+            }
+        } else {
+            for k in 0..n {
+                let (dx, dy) = (beside(x, x0[k], x1[k]), beside(y, y0[k], y1[k]));
+                let more = ((dx * h + dy * v) | off[k]).min(self.via);
+                out[k] = self.cost(dx, dy) + more;
+            }
+        }
     }
 
     #[inline]
@@ -227,15 +293,14 @@ impl Heuristic {
     }
 
     #[inline]
-    fn h_at(&self, (x, y, l): (u32, u32, u32)) -> u32 {
+    fn h_at(&self, at: (u32, u32, u32)) -> u32 {
         if self.unit == 0 {
             return 0;
         }
-        self.left
-            .iter()
-            .map(|&b| self.to_box((x, y, l), b))
-            .min()
-            .unwrap_or(0)
+        let mut all = [0; MAX_BOXES];
+        let all = &mut all[..self.left.len()];
+        self.to_left(at, all);
+        all.iter().copied().min().unwrap_or(0)
     }
 
     #[inline]
