@@ -87,7 +87,7 @@ export interface RouteOptions {
   pitchMm?: number;
   /** Price of a via, in grid cells of track. */
   viaCost?: number;
-  /** Passes that push other nets aside for fewer vias; default 18, `4` is fast. */
+  /** Passes that push other nets aside for fewer vias; default 30, `4` is fast. */
   pushPasses?: number;
   /** Variation of the net order. */
   seed?: number;

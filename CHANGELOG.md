@@ -5,12 +5,19 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- `routeJson` takes a third argument `on_progress`, called often with a `RouteProgress` as JSON; when it returns `false`, the route
+  ends early with what is there by then (ADR-0019). New options: `pushPasses`, `seed`, `attempts`, `timeLimitMs`.
+- TypeScript types for the JSON of the `sigil-wasm` package.
+- Rust: `Router::with_watch`, `Progress`, `RouteResult::stopped`, `optimize::{Attempt, best}`, `parallel::map`.
+  CLI: `--time-limit SECONDS`; `drc` takes `--plane-layer`, `--plane-clearance-mm`, `--thermal-gap-mm` and `--edge-clearance-mm`
+  like `route`.
 - Net classes can have their own via: read from `use_via` in a DSN, used by the router and
   written to the session. Board JSON: optional `via: { diameter, drill }` (nm) on a net; without
   it the net uses the via of `rules`. Rust: `Net::via`, `Board::via_of`, `ViaSize`. Boards whose
   classes name other vias than the first one route differently.
 
 ### Changed
+- `routeJson` rejects options of a wrong type and unknown backends; they were ignored before.
 - Inner layers that zones fill are used as planes also when the DSN marks them `signal`
   (ADR-0017): their nets are connected to them, and other tracks mostly keep off. More vias and
   more time on such boards; others route as before. Rust: `RouteOptions::zone_track_cost`, CLI:

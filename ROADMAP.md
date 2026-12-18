@@ -211,7 +211,9 @@ Order matters: each step unblocks the next.
 
 - [ ] Desktop: proper UI framework, layer toggles, zoom/pan, progress + cancel, open/save dialogs
 - [ ] Desktop: packaging/signing (macOS, Windows, Linux), `cargo tauri icon`
-- [ ] WASM: publish npm package (CI), TypeScript types for the board JSON, progress callbacks
+- [x] WASM: TypeScript types for the board JSON, progress callback, early stop
+      ([ADR-0019](docs/adr/0019-progress-and-early-stop.md))
+- [ ] WASM: publish npm package (CI)
 - [ ] WASM: run in a Web Worker
 - [ ] CLI: KiCad plugin / batch mode
 - [x] CI: GitHub Actions (fmt, clippy, tests, wasm check)
@@ -744,3 +746,6 @@ Order matters: each step unblocks the next.
   out, as quality comes first. Groups of 32: 2128 vias on the dev boards. Moves of like cost in one group, guessed from the pass
   before: 13.9 → 13.6 s in a simulation on recorded moves of z80, not built; with perfect foresight it would be 7.6 s. The held-out KiCad boards
   were not run over 4 seeds to the end.
+- 2026-12-18 — Progress and early stop (ADR-0019): the router calls a watch between batches and can be told to end with what it has.
+  CLI `--time-limit`, `routeJson` with a progress callback, attempts and a time limit, TypeScript types. z80 with 3 s: complete and clean,
+  177 vias instead of 129. Half-done: the desktop app does not show the progress or cancel yet.
