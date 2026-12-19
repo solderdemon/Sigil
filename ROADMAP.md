@@ -196,9 +196,9 @@ Order matters: each step unblocks the next.
          default batch 16 + overlap, `auto` = CPU
    - [ ] Parallel restarts *and* threads per attempt without oversubscribing cores
 6. **Usable from day one**
-   - [ ] Desktop: open `.dsn`, live progress per PathFinder iteration, cancel, layer toggles, zoom/pan, save `.ses`
+   - [x] Desktop: open `.dsn`, live progress per PathFinder iteration, cancel, layer toggles, zoom/pan, save `.ses`
    - [x] CLI: `sigil route board.dsn -o board.ses`
-   - [ ] Desktop: open `.dsn` ✅ and save `.ses` ✅, progress and stop ✅ — layers still to do
+   - [x] Desktop: open `.dsn` ✅, save `.ses` ✅, progress and stop ✅, layer toggles and zoom/pan ✅
    - [ ] Hook into the SolderDemon `route_card.py` / swarm flow in place of the Freerouting jar
 
 ## Phase 2 — Native KiCad
@@ -219,7 +219,7 @@ Order matters: each step unblocks the next.
 ## Phase 4 — Products
 
 - [x] Desktop: progress and Stop button (ADR-0019)
-- [ ] Desktop: proper UI framework, layer toggles, zoom/pan, open/save dialogs
+- [ ] Desktop: proper UI framework, open/save dialogs
 - [ ] Desktop: packaging/signing (macOS, Windows, Linux), `cargo tauri icon`
 - [x] WASM: TypeScript types for the board JSON, progress callback, early stop
       ([ADR-0019](docs/adr/0019-progress-and-early-stop.md))
@@ -796,3 +796,7 @@ Order matters: each step unblocks the next.
   m68k and Freerouting's z80: still 0 warnings; rosco_m68k's own EasyEDA wiring: 18 → 26. Typed clearances (`smd_smd`, on 150 of 195 corpus
   boards) are pad-to-pad, so not checked; the ones that matter to routing are on 3 boards, and `board_outline` / `hole_to_hole` on one
   (Altium). Pad-hole spacing waits for the KiCad importer. Learned: look at how often a thing occurs in the corpus before building it.
+- 2026-12-19 — Desktop viewer: layer toggles (copper layers with All/None, plus pads, vias and planes), cursor-centred wheel zoom,
+  drag pan, fit/zoom controls and keyboard shortcuts (`F`/`0`, `+`/`-`), plus real pad shapes (circles and rounded rectangles),
+  board boundary polygons and translucent plane fills. Verified interactively in a browser on a routed `demo-4layer.json`
+  (toggles, wheel/button zoom, drag pan, fit, zero console errors) and built with `cargo build -p sigil-desktop`.

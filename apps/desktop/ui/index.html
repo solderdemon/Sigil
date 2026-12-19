@@ -24,7 +24,26 @@
     <span id="status">No board loaded</span>
     <span id="gpu" class="muted"></span>
   </header>
-  <main><canvas id="view"></canvas></main>
+  <main>
+    <div class="viewport">
+      <canvas id="view"></canvas>
+      <div id="zoom-bar" class="zoom-bar" hidden>
+        <button id="zoom-out" type="button" title="Zoom out (-)">−</button>
+        <button id="zoom-fit" type="button" title="Fit board (F)">100%</button>
+        <button id="zoom-in" type="button" title="Zoom in (+)">+</button>
+      </div>
+    </div>
+    <aside id="layers" hidden aria-label="Layers">
+      <div class="layers-head">
+        <strong>Layers</strong>
+        <button id="layers-all" type="button" class="mini">All</button>
+        <button id="layers-none" type="button" class="mini">None</button>
+      </div>
+      <div id="layer-list"></div>
+      <div class="layers-sep"></div>
+      <div id="item-list"></div>
+    </aside>
+  </main>
   <script src="main.js"></script>
 </body>
 </html>

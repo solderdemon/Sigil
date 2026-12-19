@@ -9,5 +9,20 @@ progress { width: 120px; }
 [hidden] { display: none !important; }
 #status { font-variant-numeric: tabular-nums; }
 .muted { opacity: .6; margin-left: auto; }
-main { flex: 1; min-height: 0; }
-canvas { width: 100%; height: 100%; display: block; background: #10141a; }
+main { flex: 1; min-height: 0; display: flex; }
+.viewport { flex: 1; min-width: 0; position: relative; }
+canvas { width: 100%; height: 100%; display: block; background: #10141a; cursor: grab; touch-action: none; }
+canvas.panning { cursor: grabbing; }
+.zoom-bar { position: absolute; right: 12px; bottom: 12px; display: flex; gap: 4px; background: rgba(16, 20, 26, 0.85); padding: 4px; border: 1px solid #8885; border-radius: 8px; }
+.zoom-bar button { padding: 2px 8px; color: #e6e9ef; border-color: #8885; font-variant-numeric: tabular-nums; }
+.zoom-bar button:hover { background: #fff1; }
+#layers { width: 176px; flex-shrink: 0; border-left: 1px solid #8884; padding: 10px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; user-select: none; }
+.layers-head { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; }
+.layers-head strong { margin-right: auto; }
+.mini { font-size: 11px; padding: 2px 6px; }
+.layers-sep { border-top: 1px solid #8884; margin: 4px 0; }
+.layer-row { display: flex; align-items: center; gap: 7px; padding: 2px 0; cursor: pointer; }
+.layer-row input { margin: 0; cursor: pointer; }
+.swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+.layer-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.layer-tag { font-size: 10px; opacity: .6; margin-left: auto; }
