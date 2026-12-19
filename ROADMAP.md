@@ -194,7 +194,7 @@ Order matters: each step unblocks the next.
    - [x] CPU multi-threaded: nets of a PathFinder batch and via clean-up candidates on
          worker threads via an `Executor` from the front-end ([ADR-0006](docs/adr/0006-parallel-pathfinder-batches.md));
          default batch 16 + overlap, `auto` = CPU
-   - [ ] Parallel restarts *and* threads per attempt without oversubscribing cores
+   - [x] Parallel restarts *and* threads per attempt without oversubscribing cores
 6. **Usable from day one**
    - [x] Desktop: open `.dsn`, live progress per PathFinder iteration, cancel, layer toggles, zoom/pan, save `.ses`
    - [x] CLI: `sigil route board.dsn -o board.ses`
@@ -800,3 +800,9 @@ Order matters: each step unblocks the next.
   drag pan, fit/zoom controls and keyboard shortcuts (`F`/`0`, `+`/`-`), plus real pad shapes (circles and rounded rectangles),
   board boundary polygons and translucent plane fills. Verified interactively in a browser on a routed `demo-4layer.json`
   (toggles, wheel/button zoom, drag pan, fit, zero console errors) and built with `cargo build -p sigil-desktop`.
+- 2026-12-19 — Parallel restarts and per-attempt threads without oversubscribing cores (`sigil-cli::plan_concurrency`):
+  defaults split `cores` across parallel `--attempts` (`jobs = min(cores, attempts)`, `threads = max(1, cores / jobs)`),
+  setting only `--jobs` gives each job `cores / jobs` threads, and setting only `--threads` caps `jobs` to `cores / threads`;
+  `Threads::run` also executes one task on the calling thread instead of spawning an extra OS thread.
+  `z80.dsn -a 2` on 10 cores: **74.9 s → 34.3 s** (2.2× faster), identical copper (attempt 0: 129 vias / 9 638.7 mm;
+  attempt 1: 126 vias / 9 534.3 mm, DRC 0/0/0/0).

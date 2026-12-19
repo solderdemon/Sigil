@@ -254,12 +254,12 @@ struct RouteArgs {
     /// attempts = better result for more time. `--backend auto` uses the CPU here.
     #[arg(short, long, default_value_t = 1)]
     attempts: usize,
-    /// Attempts run in parallel on the CPU (default: all cores).
+    /// Attempts run in parallel on the CPU (default: all cores, or `cores / --threads`).
     #[arg(short, long)]
     jobs: Option<usize>,
     /// Threads of one CPU route: with `--batch > 1` the nets of a batch are routed in
-    /// parallel, with exactly the result of one thread (ADR-0006). Default: all cores
-    /// for a single attempt, 1 per attempt with `--attempts`.
+    /// parallel, with exactly the result of one thread (ADR-0006). Default: `cores / --jobs`
+    /// (at least 1), so restarts and per-attempt threads share the CPU without oversubscribing.
     #[arg(short, long)]
     threads: Option<usize>,
     /// Stop after this many seconds with what is routed by then: without faults, but with more
@@ -674,11 +674,19 @@ impl sigil_router::parallel::Executor for Threads {
         self.0
     }
 
-    fn run<'a>(&self, tasks: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+    fn run<'a>(&self, mut tasks: Vec<Box<dyn FnOnce() + Send + 'a>>) {
+        let Some(last) = tasks.pop() else {
+            return;
+        };
+        if tasks.is_empty() {
+            last();
+            return;
+        }
         std::thread::scope(|s| {
             for t in tasks {
                 s.spawn(t);
             }
+            last();
         });
     }
 }
@@ -822,12 +830,14 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
     let cpu = matches!(backend, Backend::Cpu);
     let variants = optimize::variants(&args.options(), n, cpu);
     let cores = std::thread::available_parallelism().map_or(1, |p| p.get());
-    let jobs = if cpu || matches!(backend, Backend::Sweep) {
-        args.jobs.unwrap_or(cores).clamp(1, n)
-    } else {
-        1
-    };
-    let threads = args.threads.unwrap_or(if n > 1 { 1 } else { cores }).max(1);
+    let (jobs, threads) = plan_concurrency(
+        cores,
+        n,
+        args.jobs,
+        args.threads,
+        cpu || matches!(backend, Backend::Sweep),
+        cpu,
+    );
     let run = |i: usize| -> Result<Option<(Attempt, f64, Value)>> {
         if i > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
             return Ok(None);
@@ -900,4 +910,86 @@ fn gpu_info() -> Result<()> {
     }
     #[cfg(not(feature = "gpu"))]
     bail!("built without the `gpu` feature")
+}
+
+/// Choose `(jobs, threads_per_job)` for `attempts` runs on `cores` CPU cores without
+/// oversubscribing when the user did not pass both flags explicitly.
+fn plan_concurrency(
+    cores: usize,
+    attempts: usize,
+    jobs: Option<usize>,
+    threads: Option<usize>,
+    parallel_jobs: bool,
+    parallel_threads: bool,
+) -> (usize, usize) {
+    let cores = cores.max(1);
+    let attempts = attempts.max(1);
+    if !parallel_jobs {
+        return (1, 1);
+    }
+    if !parallel_threads {
+        return (jobs.unwrap_or(cores).clamp(1, attempts), 1);
+    }
+    match (jobs, threads) {
+        (Some(j), Some(t)) => (j.clamp(1, attempts), t.max(1)),
+        (Some(j), None) => {
+            let j = j.clamp(1, attempts);
+            (j, (cores / j).max(1))
+        }
+        (None, Some(t)) => {
+            let t = t.max(1);
+            ((cores / t).clamp(1, attempts), t)
+        }
+        (None, None) => {
+            let j = cores.min(attempts);
+            (j, (cores / j).max(1))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrency_splits_cores_without_oversubscribing() {
+        // Default: maximise parallel attempts first, then give each its share of cores.
+        assert_eq!(plan_concurrency(10, 1, None, None, true, true), (1, 10));
+        assert_eq!(plan_concurrency(10, 2, None, None, true, true), (2, 5));
+        assert_eq!(plan_concurrency(10, 3, None, None, true, true), (3, 3));
+        assert_eq!(plan_concurrency(10, 4, None, None, true, true), (4, 2));
+        assert_eq!(plan_concurrency(10, 10, None, None, true, true), (10, 1));
+        assert_eq!(plan_concurrency(10, 20, None, None, true, true), (10, 1));
+
+        // Only --jobs: remaining cores go to threads per attempt.
+        assert_eq!(plan_concurrency(10, 10, Some(2), None, true, true), (2, 5));
+        assert_eq!(plan_concurrency(10, 10, Some(1), None, true, true), (1, 10));
+        assert_eq!(plan_concurrency(10, 2, Some(8), None, true, true), (2, 5));
+
+        // Only --threads: cap parallel attempts to cores / threads.
+        assert_eq!(plan_concurrency(10, 10, None, Some(4), true, true), (2, 4));
+        assert_eq!(
+            plan_concurrency(10, 10, None, Some(10), true, true),
+            (1, 10)
+        );
+        assert_eq!(
+            plan_concurrency(10, 10, None, Some(16), true, true),
+            (1, 16)
+        );
+
+        // Both explicit: respect both (clamping jobs to attempts).
+        assert_eq!(
+            plan_concurrency(10, 6, Some(4), Some(4), true, true),
+            (4, 4)
+        );
+        assert_eq!(
+            plan_concurrency(10, 2, Some(4), Some(4), true, true),
+            (2, 4)
+        );
+
+        // Sweep (parallel jobs only) and GPU (single device).
+        assert_eq!(plan_concurrency(10, 4, None, None, true, false), (4, 1));
+        assert_eq!(plan_concurrency(10, 4, Some(2), None, true, false), (2, 1));
+        assert_eq!(plan_concurrency(10, 4, None, None, false, false), (1, 1));
+    }
 }
