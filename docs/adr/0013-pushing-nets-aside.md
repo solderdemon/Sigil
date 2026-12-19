@@ -93,3 +93,14 @@ Did not help: a higher start with three rounds (1115), a third price of 15 (1095
 
 Not tuned on: 10 KiCad boards, 2 seeds: 563 → 525 vias, length +0.9 %, time +29 %. KiCad's DRC on all 18 boards: 1681 → 1556, starved
 13 → 12, nothing open. 168 third-party boards, seed 0: dev 2326 → 2258, holdout 1109 → 1098, open connections the same.
+
+## Update 2026-12-19: no rounds for nothing
+When a round of six passes ends with as many vias as it began with, the passes go on with the last round, the one
+without slack, instead of the next. Passes of one kind that move little never ended it on some boards: every other kind still took
+moves that gain nothing. Not simply the end: on Mars-64 the fourth round gains nothing and the last one two vias.
+
+- 17 dev boards, 5–60 s each, 2 seeds: 1703 and 1699 vias, both as before; 349 → 321 s and 298 → 285 s.
+- 16 holdout boards, seed 0: 1389 vias, as before; open connections and errors the same.
+- m68k-030-cpu with GND and +5V planes, 4 seeds: 14, 23, 14 and 20 passes; before, they were still going after 20 to 23.
+  Seeds 0 and 1 lose no via by it (6 and 10 removed).
+- z80 and m68k gain in every round: nothing changes, 17 and 50 s.

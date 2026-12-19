@@ -41,6 +41,7 @@ Order matters: each step unblocks the next.
          ([ADR-0017](docs/adr/0017-full-zones-on-signal-layers.md))
    - [x] EasyEDA files (`(PCB`, lengths in 10 mil although they say mil)
    - [x] EasyEDA: sessions in its own unit, 10 mil, and with its names of vias (`Board::easyeda`)
+   - [x] Clean-up that goes on without a gain: on to the last round (ADR-0013, update)
    - [ ] EasyEDA: check a session with an import there (needs the project, not only its DSN)
    - [ ] Issue289 FHT-8086 (EasyEDA, 6 layers): 57 of 637 connections stay open (were 71–77). Lack of
          room, not of ways out (ADR-0018): nets would have to cross the full rows only once
@@ -762,3 +763,7 @@ Order matters: each step unblocks the next.
   Seen on m68k-030-cpu with planes: after 7 minutes on two threads (stopped in pass 19–22) the pushing passes had removed 5–11 of about
   700 vias, nearly all in the first eight; moves without a gain keep it going. Next: end the clean-up when a round of passes removes
   nothing; pads cut off from planes.
+- 2026-12-19 — The clean-up goes on to its last round when a round gains no via (ADR-0013, update). Same vias on 17 dev and 16 holdout
+  boards, 4–8 % less time on the dev boards; m68k-030-cpu with planes needs 14–23 passes instead of up to 30. z80 and m68k unchanged: they
+  gain in every round. m68k-030-cpu with planes is still slow (6–8 minutes on two threads, four runs at once): the first two rounds
+  take most of it, probably as every change is checked against the planes; not profiled. Next: that check.

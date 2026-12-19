@@ -20,6 +20,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   classes name other vias than the first one route differently.
 
 ### Changed
+- The clean-up skips rounds of moves that no longer gain anything (ADR-0013): less time on some boards, the same number of vias
+  on the test boards.
 - Boards that do not converge are negotiated again, up to three times, for fewer open connections and more time (ADR-0012).
   Rust: `RouteOptions::renegotiations`, CLI: `--renegotiations`; `0` gives the old result. Boards that converge route as before.
 - `routeJson` rejects options of a wrong type and unknown backends; they were ignored before.

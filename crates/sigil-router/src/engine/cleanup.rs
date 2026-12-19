@@ -86,14 +86,19 @@ impl<S: WavefrontSolver> Router<S> {
             .await?;
         let vias = |nets: &[NetState]| nets.iter().map(|n| n.vias.len() as i64).sum::<i64>();
         let (mut changed, mut few) = (false, 0);
-        for pass in 0..push_passes {
+        // The last round, and the vias when this one began.
+        let last = push_passes.div_ceil(ROUND).saturating_sub(1);
+        let mut at_start = vias(nets);
+        let mut next = 0;
+        while next < push_passes {
+            let pass = next;
+            next += 1;
             let (kind, step) = (pass % KINDS, pass / KINDS);
             let max_missing = limit(grid, nets);
             // The other way round in every second round.
             let radius = RADII[(step + pass / ROUND) as usize % RADII.len()];
             let around = kind == 2;
-            // Rounds after this one, and after the first.
-            let last = push_passes.div_ceil(ROUND) - 1;
+            // Rounds after this one.
             let left = last - pass / ROUND;
             let goal = Goal {
                 search_via: cleanup_via_cost,
@@ -144,6 +149,14 @@ impl<S: WavefrontSolver> Router<S> {
             few = if taken <= FEW_MOVES { few + 1 } else { 0 };
             if few == KINDS || self.stopped {
                 break;
+            }
+            if next % ROUND == 0 {
+                // Where a round of moves with slack gains nothing, the next ones hardly do: on
+                // to the last one, which takes only real gains.
+                if vias(nets) >= at_start {
+                    next = next.max(last * ROUND);
+                }
+                at_start = vias(nets);
             }
         }
         if changed && !self.stopped {
