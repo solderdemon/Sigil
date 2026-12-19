@@ -5,6 +5,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- DRC (`drcJson`, `sigil drc`): `acute_angle` is also reported where a track ends in the middle of another track of its net. A warning, so
+  `is_clean` does not change.
 - `sigil bench`: `seconds.stages` says where the route time went (start, negotiation, salvage, cleanup, pushing, finish). Micro-benches of the
   CPU solver: `cargo bench -p sigil-router`.
 - Sessions for boards from EasyEDA are written in its own unit (10 mil) and with its names of vias. Board JSON: optional

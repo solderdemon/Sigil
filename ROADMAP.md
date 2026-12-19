@@ -69,8 +69,9 @@ Order matters: each step unblocks the next.
          board-edge clearance, via hole-to-hole and annular ring, dangling tracks, weak
          connections (errors); acute angles, useless vias (warnings). Router keeps them
    - [x] KiCad as the judge: `scripts/kicad_check.py` (DSN export → route → SES import → KiCad DRC)
-   - [ ] DRC: pad-hole spacing (DSN has no pad drills), typed (`smd_smd`) clearances,
-         acute angles at T-junctions in the middle of a track
+   - [x] DRC: acute angles at T-junctions in the middle of a track (ADR-0007, update)
+   - [x] DRC: typed (`smd_smd`) clearances: left out on purpose, they are pad-to-pad (placement); see ADR-0007, update
+   - [ ] DRC: pad-hole spacing: impossible from a DSN (no pad drills); needs the `.kicad_pcb` importer
    - [ ] DFM: teardrops, track entry into pads (off-centre / at corners), via in pad
    - [x] Per-stage timings of a route: `sigil bench` → `seconds.stages` (start, negotiation, salvage, cleanup, pushing, finish);
          taken from the progress reports, so the router has no clock. Grid build is inside `start`, emit inside `finish`
@@ -791,3 +792,7 @@ Order matters: each step unblocks the next.
   start 0.09 s, finish 0.04 s, so the time of one attempt (open item above) is almost all in the pushing passes. Result byte-identical to
   before. Solver on 300×200×4 cells: full field 10.7 ms (bend cost 20.8), A* 5.2 ms (22.4), window 5.4 ms (18.3). Learned: the bend cost
   is 2–4× the time; "start" cannot split the grid build from the first batch without a clock inside the router.
+- 2026-12-19 — DRC: a track that ends in the middle of another of its net is checked for the acute angle, too (warning, ADR-0007 update). z80,
+  m68k and Freerouting's z80: still 0 warnings; rosco_m68k's own EasyEDA wiring: 18 → 26. Typed clearances (`smd_smd`, on 150 of 195 corpus
+  boards) are pad-to-pad, so not checked; the ones that matter to routing are on 3 boards, and `board_outline` / `hole_to_hole` on one
+  (Altium). Pad-hole spacing waits for the KiCad importer. Learned: look at how often a thing occurs in the corpus before building it.

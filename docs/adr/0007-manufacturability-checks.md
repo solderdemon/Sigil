@@ -36,3 +36,17 @@ post-pass). Freerouting's z80 result passes all the new checks.
   vias (was 162). Results that were "clean" before may now be reported unclean.
 - The checks still trust the importer (pad shapes, outline); pad drills are not in DSN,
   so pad-hole spacing is not checked. Pad–pad and pad–edge are placement, not checked.
+
+## Update 2026-12-19: T-junctions, typed clearances, pad holes
+- `AcuteAngle` also covers a track that ends in the *middle* of another track of its net: the
+  narrower wedge beside the branch is the angle, so any branch but a right-angled one counts.
+  Still a warning. z80 and m68k (Sigil's and Freerouting's z80): 0 warnings, as before. In the
+  third-party copper of rosco_m68k from EasyEDA it finds 8 more (18 → 26 with its own wiring).
+- Typed clearances are left out on purpose. 150 of the 195 corpus boards have some, nearly all
+  `smd_smd` (and `default_smd`): pad to pad, i.e. placement, which the router cannot change and
+  the DRC does not judge. The types that concern routing (`wire_via`, `via_via`, `smd_via`,
+  `pin_via`, and EasyEDA's `board_outline`, `hole_to_hole`) are on 3 boards and 1 board.
+  Revisit if boards come with them.
+- Pad–hole spacing cannot be checked from a DSN: it carries no pad drills. It needs the
+  `.kicad_pcb` importer (a later phase).
+

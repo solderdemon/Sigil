@@ -30,10 +30,10 @@
 //!   (the centre line of the thinner item does not reach the other's copper) where that
 //!   graze is the only link between two parts of a net;
 //! * warnings: vias that join fewer than two layers, tracks of a net meeting at an acute
-//!   angle (acid traps) outside pads, pads with too few thermal spokes ([`crate::thermal`]).
+//!   angle (acid traps) outside pads, at an end or where a track ends in the middle of another, pads with too few thermal spokes ([`crate::thermal`]).
 //!
-//! TODO(phase 1): hole-to-hole for pad drills (DSN carries no pad drills), typed (smd_smd)
-//! clearances, acute angles at T-junctions in the middle of a track.
+//! TODO(phase 1): hole-to-hole for pad drills (DSN carries no pad drills). Typed (`smd_smd`)
+//! clearances stay out on purpose: they are pad-to-pad, i.e. placement (see ADR-0007, update).
 
 use crate::{
     board::{Board, LayerId, NetId, PadShape, Track, Via},
@@ -667,6 +667,63 @@ fn acute_angle_issues(board: &Board, issues: &mut Vec<Issue>) {
                 measured: (angle.to_degrees() * 1000.0).round() as Nm,
                 required: 90_000,
             });
+        }
+    }
+    t_junction_angles(board, issues);
+}
+
+/// A track that ends in the middle of another track of its net (not at one of its ends,
+/// which [`acute_angle_issues`] handles) leaves a wedge on each side of the branch; the
+/// narrower one is the angle. A branch at right angles is the only one without a trap.
+fn t_junction_angles(board: &Board, issues: &mut Vec<Issue>) {
+    use std::collections::HashMap;
+    let mut groups: HashMap<(LayerId, NetId), Vec<&Track>> = HashMap::new();
+    for t in board.tracks.iter().filter(|t| t.start != t.end) {
+        groups.entry((t.layer, t.net)).or_default().push(t);
+    }
+    let near = |a: Point, b: Point| ((a.x - b.x) as f64).hypot((a.y - b.y) as f64) <= TOUCH_TOL;
+    for ((layer, net), tracks) in groups {
+        for branch in &tracks {
+            for (p, far) in [(branch.start, branch.end), (branch.end, branch.start)] {
+                let mut worst: Option<f64> = None;
+                for main in &tracks {
+                    if std::ptr::eq(*branch, *main)
+                        || near(p, main.start)
+                        || near(p, main.end)
+                        || point_seg(p, main.start, main.end) > TOUCH_TOL
+                    {
+                        continue;
+                    }
+                    let u = ((far.x - p.x) as f64, (far.y - p.y) as f64);
+                    let v = (
+                        (main.end.x - main.start.x) as f64,
+                        (main.end.y - main.start.y) as f64,
+                    );
+                    let angle = (u.0 * v.1 - u.1 * v.0)
+                        .abs()
+                        .atan2((u.0 * v.0 + u.1 * v.1).abs());
+                    // `atan2` of |cross| and |dot| is the narrower of the two wedges.
+                    if angle < 89.9f64.to_radians() && worst.is_none_or(|w| angle < w) {
+                        worst = Some(angle);
+                    }
+                }
+                let Some(angle) = worst else { continue };
+                let in_pad = board.pads.iter().any(|pad| {
+                    pad.net == Some(net)
+                        && pad.layers.contains(&layer)
+                        && pad.shape.distance(pad.at, p) <= TOUCH_TOL
+                });
+                if !in_pad {
+                    issues.push(Issue {
+                        kind: IssueKind::AcuteAngle,
+                        layer: Some(layer),
+                        net: Some(net),
+                        at: p,
+                        measured: (angle.to_degrees() * 1000.0).round() as Nm,
+                        required: 90_000,
+                    });
+                }
+            }
         }
     }
 }
@@ -1340,6 +1397,43 @@ mod tests {
         let r = check(&b);
         assert_eq!(kinds(&r), vec![IssueKind::AcuteAngle], "{r:#?}");
         assert_eq!(r.issues[0].measured, 45_000);
+        assert!(r.is_clean());
+    }
+
+    #[test]
+    fn acute_angle_where_a_track_ends_in_the_middle_of_another() {
+        let mut b = board();
+        b.tracks = vec![track(2, 6.0, 6.0, 0)];
+        // Net A runs along y = 2 from x = 2 to 10 ...
+        b.tracks.push(Track {
+            end: Point::new(mm(10.0), mm(2.0)),
+            ..track(1, 2.0, 2.0, 0)
+        });
+        // ... and a branch ends on it at x = 6, at 45°, and another at 90°.
+        b.tracks.push(Track {
+            start: Point::new(mm(6.0), mm(2.0)),
+            end: Point::new(mm(4.0), mm(4.0)),
+            ..track(1, 0.0, 0.0, 0)
+        });
+        b.tracks.push(Track {
+            start: Point::new(mm(8.0), mm(2.0)),
+            end: Point::new(mm(8.0), mm(4.0)),
+            ..track(1, 0.0, 0.0, 0)
+        });
+        // Pads at the far ends, so that nothing dangles.
+        for (x, y) in [(4.0, 4.0), (8.0, 4.0), (2.0, 2.0), (10.0, 2.0)] {
+            b.pads.push(Pad {
+                name: None,
+                at: Point::new(mm(x), mm(y)),
+                shape: PadShape::Circle { d: mm(1.0) },
+                layers: vec![LayerId(0)],
+                net: Some(NetId(1)),
+            });
+        }
+        let r = check(&b);
+        assert_eq!(kinds(&r), vec![IssueKind::AcuteAngle], "{r:#?}");
+        assert_eq!(r.issues[0].measured, 45_000);
+        assert_eq!(r.issues[0].at, Point::new(mm(6.0), mm(2.0)));
         assert!(r.is_clean());
     }
 
