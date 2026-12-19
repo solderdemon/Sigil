@@ -704,6 +704,39 @@ fn via_in_pad_issues(board: &Board, issues: &mut Vec<Issue>) {
     }
 }
 
+/// If `t` enters `pad` (same net and layer, one end inside the pad and the other outside)
+/// so far off-centre that its cross-section overhangs the pad more than it would from the
+/// pad's centre, returns `(end_in_pad, overhang_nm)`.
+fn pad_entry_overhang(pad: &Pad, t: &Track) -> Option<(Point, Nm)> {
+    if t.start == t.end || pad.net != Some(t.net) || !pad.layers.contains(&t.layer) {
+        return None;
+    }
+    let ds = pad.shape.distance(pad.at, t.start);
+    let de = pad.shape.distance(pad.at, t.end);
+    let p_in = match (ds <= TOUCH_TOL, de <= TOUCH_TOL) {
+        (true, false) => t.start,
+        (false, true) => t.end,
+        _ => return None,
+    };
+    let dx = (t.end.x - t.start.x) as f64;
+    let dy = (t.end.y - t.start.y) as f64;
+    let len = dx.hypot(dy);
+    // Half the track width, perpendicular to it.
+    let half = t.width as f64 / 2.0;
+    let (nx, ny) = (-dy / len * half, dx / len * half);
+    let overhang_at = |p: Point| {
+        let side = |s: f64| {
+            let (x, y) = (p.x as f64 + s * nx, p.y as f64 + s * ny);
+            pad.shape
+                .distance(pad.at, Point::new(x.round() as Nm, y.round() as Nm))
+        };
+        side(1.0).max(side(-1.0))
+    };
+    let overhang = overhang_at(p_in);
+    // A track wider than the pad overhangs it even when centred: that much is fine.
+    (overhang > overhang_at(pad.at) + TOUCH_TOL).then(|| (p_in, overhang.round() as Nm))
+}
+
 /// Tracks that end in a pad of their net so far off-centre that their copper overhangs the
 /// pad there: the cross-section of the track at that end (perpendicular to it, as wide as
 /// the track) is not all on the pad's copper. Exact for every pad shape and direction, so an
@@ -711,40 +744,14 @@ fn via_in_pad_issues(board: &Board, issues: &mut Vec<Issue>) {
 /// A track wider than the pad may overhang it as much as it would from the pad's centre.
 fn pad_entry_issues(board: &Board, issues: &mut Vec<Issue>) {
     for t in board.tracks.iter().filter(|t| t.start != t.end) {
-        let dx = (t.end.x - t.start.x) as f64;
-        let dy = (t.end.y - t.start.y) as f64;
-        let len = dx.hypot(dy);
-        // Half the track width, perpendicular to it.
-        let half = t.width as f64 / 2.0;
-        let (nx, ny) = (-dy / len * half, dx / len * half);
         for pad in &board.pads {
-            if pad.net != Some(t.net) || !pad.layers.contains(&t.layer) {
-                continue;
-            }
-            let ds = pad.shape.distance(pad.at, t.start);
-            let de = pad.shape.distance(pad.at, t.end);
-            let p_in = match (ds <= TOUCH_TOL, de <= TOUCH_TOL) {
-                (true, false) => t.start,
-                (false, true) => t.end,
-                _ => continue,
-            };
-            let overhang_at = |p: Point| {
-                let side = |s: f64| {
-                    let (x, y) = (p.x as f64 + s * nx, p.y as f64 + s * ny);
-                    pad.shape
-                        .distance(pad.at, Point::new(x.round() as Nm, y.round() as Nm))
-                };
-                side(1.0).max(side(-1.0))
-            };
-            let overhang = overhang_at(p_in);
-            // A track wider than the pad overhangs it even when centred: that much is fine.
-            if overhang > overhang_at(pad.at) + TOUCH_TOL {
+            if let Some((p_in, overhang)) = pad_entry_overhang(pad, t) {
                 issues.push(Issue {
                     kind: IssueKind::PadEntry,
                     layer: Some(t.layer),
                     net: Some(t.net),
                     at: p_in,
-                    measured: overhang.round() as Nm,
+                    measured: overhang,
                     required: 0,
                 });
             }
@@ -1059,8 +1066,8 @@ impl<'a> ClearanceIndex<'a> {
         }
     }
 
-    /// Indices (into `board.pads`) of the pads of `t`'s net on its layer that `t` touches,
-    /// as the DRC's connectivity counts touching.
+    /// Indices (into `board.pads`) of the pads of `t`'s net on its layer that `t` strongly
+    /// touches (centreline reaches copper, matching [`connected_groups`] / [`IssueKind::WeakConnection`]).
     pub fn own_pads_touched(&self, t: &Track) -> Vec<usize> {
         let item = track_item(t);
         let mut out = Vec::new();
@@ -1074,13 +1081,20 @@ impl<'a> ClearanceIndex<'a> {
                 let Some(o) = &self.items[id] else { continue };
                 if o.net == Some(t.net)
                     && o.layers & item.layers != 0
-                    && distance(item.shape, o.shape) <= TOUCH_TOL
+                    && distance(item.shape, o.shape) <= TOUCH_TOL - item.radius().min(o.radius())
                 {
                     out.push(id);
                 }
             }
         }
         out
+    }
+
+    /// Does `t` avoid overhanging any pad of its net that it enters (see [`IssueKind::PadEntry`])?
+    pub fn pad_entry_ok(&self, t: &Track) -> bool {
+        self.own_pads_touched(t)
+            .into_iter()
+            .all(|id| pad_entry_overhang(&self.board.pads[id], t).is_none())
     }
 
     /// Would `t` keep its clearance from every item of another net on its layer and from

@@ -52,7 +52,6 @@ pub fn smooth(
     };
     // Fixed points per net and layer: vias and pad centres.
     let mut pins: HashMap<(NetId, LayerId), HashSet<Point>> = HashMap::new();
-    let mut pad_boxes: HashMap<(NetId, LayerId), Vec<sigil_core::Rect>> = HashMap::new();
     let mut pad_copper: HashMap<(NetId, LayerId), Vec<&sigil_core::Pad>> = HashMap::new();
     for v in vias {
         for l in v.from.0.min(v.to.0)..=v.from.0.max(v.to.0) {
@@ -63,10 +62,6 @@ pub fn smooth(
         if let Some(n) = p.net {
             for &l in &p.layers {
                 pins.entry((n, l)).or_default().insert(p.at);
-                pad_boxes
-                    .entry((n, l))
-                    .or_default()
-                    .push(p.shape.bbox(p.at));
                 pad_copper.entry((n, l)).or_default().push(p);
             }
         }
@@ -107,7 +102,6 @@ pub fn smooth(
             tracks.append(ts);
             continue;
         }
-        let boxes = pad_boxes.get(key).map_or(&[][..], |v| &v[..]);
         let copper = pad_copper.get(key).map_or(&[][..], |v| &v[..]);
         // As the DRC's acute-angle check: inside the real pad shape, not its bbox.
         let in_pad = |p: Point| {
@@ -141,11 +135,7 @@ pub fn smooth(
         };
         let existing: HashSet<Point> = deg.keys().copied().filter(|&p| on_existing(p)).collect();
         let is_fixed = |p: &Point| {
-            fixed.contains(p)
-                || deg.get(p) != Some(&2)
-                || existing.contains(p)
-                || steps.contains(p)
-                || boxes.iter().any(|b| b.contains(*p))
+            fixed.contains(p) || deg.get(p) != Some(&2) || existing.contains(p) || steps.contains(p)
         };
         let mut at: HashMap<Point, Vec<usize>> = HashMap::new();
         for (k, t) in ts.iter().enumerate() {
@@ -252,10 +242,63 @@ pub fn smooth(
         }
         // Closed loops of degree-2 points (no fixed point): left as they are.
         out.extend((0..ts.len()).filter(|&k| !used[k]).map(|k| ts[k].clone()));
+        merge_in_pads(&mut out, in_pad);
         tracks.extend(out);
     }
     stats.length_after = sigil_core::board::tracks_length(tracks);
     stats
+}
+
+/// Deduplicate overlapping collinear same-width tracks and merge collinear tracks that
+/// meet at a point inside an own pad: identical copper, fewer splits, and a straight
+/// track passing through a pad no longer looks like two tracks ending at its rim.
+fn merge_in_pads(tracks: &mut Vec<Track>, in_pad: impl Fn(Point) -> bool) {
+    // Drop exact duplicates first (e.g. two chains leaving a pad along the same stub).
+    let mut seen: HashSet<(Point, Point, Nm)> = HashSet::new();
+    tracks.retain(|t| {
+        let (a, b) = if (t.start.x, t.start.y) <= (t.end.x, t.end.y) {
+            (t.start, t.end)
+        } else {
+            (t.end, t.start)
+        };
+        seen.insert((a, b, t.width))
+    });
+    let mut i = 0;
+    while i < tracks.len() {
+        let mut merged = false;
+        for j in (i + 1)..tracks.len() {
+            if tracks[i].width != tracks[j].width {
+                continue;
+            }
+            let (a0, a1) = (tracks[i].start, tracks[i].end);
+            let (b0, b1) = (tracks[j].start, tracks[j].end);
+            let pair = if a1 == b0 && in_pad(a1) {
+                Some((a0, a1, b1))
+            } else if a1 == b1 && in_pad(a1) {
+                Some((a0, a1, b0))
+            } else if a0 == b0 && in_pad(a0) {
+                Some((a1, a0, b1))
+            } else if a0 == b1 && in_pad(a0) {
+                Some((a1, a0, b0))
+            } else {
+                None
+            };
+            if let Some((u, p, v)) = pair
+                && u != v
+                && cross(u, p, v) == 0
+                && dir(u, p) == dir(p, v)
+            {
+                tracks[i].start = u;
+                tracks[i].end = v;
+                tracks.remove(j);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            i += 1;
+        }
+    }
 }
 
 /// Cut `t` at every point of `cut` strictly inside it.
@@ -352,12 +395,33 @@ impl Ends {
 }
 
 fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point], ends: &Ends) -> Vec<Point> {
-    let fits = |a: Point, b: Point| {
-        index.track_fits(&Track {
-            start: a,
-            end: b,
-            ..proto.clone()
-        })
+    let seg = |a: Point, b: Point| Track {
+        start: a,
+        end: b,
+        ..proto.clone()
+    };
+    let fits = |a: Point, b: Point| index.track_fits(&seg(a, b));
+    let bad_entries = |poly: &[Point]| -> usize {
+        poly.windows(2)
+            .filter(|w| !index.pad_entry_ok(&seg(w[0], w[1])))
+            .count()
+    };
+    let touched = |poly: &[Point]| -> Vec<usize> {
+        let mut v: Vec<usize> = poly
+            .windows(2)
+            .flat_map(|w| index.own_pads_touched(&seg(w[0], w[1])))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let keeps_pads = |old: &[Point], new: &[Point]| -> bool {
+        let before = touched(old);
+        if before.is_empty() {
+            return true;
+        }
+        let after = touched(new);
+        before.iter().all(|p| after.binary_search(p).is_ok())
     };
     let n = pts.len() - 1;
     // Prefix lengths along the chain.
@@ -374,9 +438,16 @@ fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point], ends: &Ends) ->
             if pts[i] == pts[j] {
                 continue;
             }
+            let old_bad = bad_entries(&pts[i..=j]);
             for cand in octilinear(pts[i], pts[j]) {
                 let l: f64 = cand.windows(2).map(|w| len(w[0], w[1])).sum();
-                if l >= acc[j] - acc[i] - 1.0 {
+                let new_bad = bad_entries(&cand);
+                if new_bad > old_bad {
+                    continue;
+                }
+                let shorter = l < acc[j] - acc[i] - 1.0;
+                let cleaner = new_bad < old_bad && l <= acc[j] - acc[i] + 1.0;
+                if !shorter && !cleaner {
                     continue;
                 }
                 let joints = (out.len() < 2 || not_acute(out[out.len() - 2], pts[i], cand[1]))
@@ -387,7 +458,10 @@ fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point], ends: &Ends) ->
                             .end
                             .iter()
                             .all(|&q| not_acute(q, pts[n], cand[cand.len() - 2])));
-                if joints && cand.windows(2).all(|w| fits(w[0], w[1])) {
+                if joints
+                    && cand.windows(2).all(|w| fits(w[0], w[1]))
+                    && keeps_pads(&pts[i..=j], &cand)
+                {
                     taken = Some((j, cand));
                     break 'far;
                 }
@@ -414,12 +488,17 @@ fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point], ends: &Ends) ->
         if axis(u) && axis(w) && u.0 * w.0 + u.1 * w.1 == 0 {
             let max =
                 ((a.x - v.x).abs() + (a.y - v.y).abs()).min((b.x - v.x).abs() + (b.y - v.y).abs());
+            let old_bad = bad_entries(&[a, v, b]);
             for d in [max, max / 2, max / 4] {
                 if d <= 0 {
                     break;
                 }
                 let p = Point::new(v.x + u.0 * d, v.y + u.1 * d);
                 let q = Point::new(v.x + w.0 * d, v.y + w.1 * d);
+                let local = merge_collinear(&[a, p, q, b]);
+                if bad_entries(&local) > old_bad {
+                    continue;
+                }
                 let mut cand = pts.clone();
                 cand.splice(k..=k, [p, q]);
                 let cand = merge_collinear(&cand);
@@ -427,10 +506,77 @@ fn rewrite(index: &ClearanceIndex, proto: &Track, pts: &[Point], ends: &Ends) ->
                 let hi = (k + 3).min(cand.len());
                 let joints =
                     cand[lo..hi].windows(3).all(|w| not_acute(w[0], w[1], w[2])) && ends.ok(&cand);
-                if joints && fits(p, q) {
+                if joints && fits(p, q) && keeps_pads(&[a, v, b], &local) {
                     pts = cand;
                     break;
                 }
+            }
+        }
+        k += 1;
+    }
+    // If a 135° bend still sits at the rim of a pad (overhanging on the 45° leg), slide
+    // the bend slightly inward (same length) or outward past the rim so the track exits
+    // the pad cleanly.
+    let mut k = 1;
+    while k + 1 < pts.len() {
+        let (a, v, b) = (pts[k - 1], pts[k], pts[k + 1]);
+        let old_bad = bad_entries(&[a, v, b]);
+        if old_bad > 0 {
+            let axis = |p: Point, q: Point| p.x == q.x || p.y == q.y;
+            let diag = |p: Point, q: Point| (p.x - q.x).abs() == (p.y - q.y).abs() && p != q;
+            let try_slide = |straight_first: bool| -> Option<Vec<Point>> {
+                let (s_end, d_end) = if straight_first { (a, b) } else { (b, a) };
+                let us = dir(v, s_end);
+                let ud = dir(v, d_end);
+                let len_s = (s_end.x - v.x).abs().max((s_end.y - v.y).abs());
+                let len_d = (d_end.x - v.x).abs();
+                for step in [100_000, 200_000, 300_000, 400_000] {
+                    // Slide inward (along v → s_end) or outward (past v along s_end → v).
+                    let candidates: [Option<(Point, Point)>; 2] = [
+                        (step < len_s).then(|| {
+                            (
+                                Point::new(v.x + us.0 * step, v.y + us.1 * step),
+                                Point::new(d_end.x + us.0 * step, d_end.y + us.1 * step),
+                            )
+                        }),
+                        (step < len_d).then(|| {
+                            let vp = Point::new(v.x - us.0 * step, v.y - us.1 * step);
+                            let rem = len_d - step;
+                            (vp, Point::new(vp.x + ud.0 * rem, vp.y + ud.1 * rem))
+                        }),
+                    ];
+                    for (vp, bp) in candidates.into_iter().flatten() {
+                        let repl = if straight_first { [vp, bp] } else { [bp, vp] };
+                        let local = merge_collinear(&[a, repl[0], repl[1], b]);
+                        if bad_entries(&local) >= old_bad {
+                            continue;
+                        }
+                        let mut cand = pts.clone();
+                        cand.splice(k..=k, repl);
+                        let cand = merge_collinear(&cand);
+                        let lo = k.saturating_sub(2);
+                        let hi = (k + 4).min(cand.len());
+                        let joints = cand[lo..hi].windows(3).all(|w| not_acute(w[0], w[1], w[2]))
+                            && ends.ok(&cand);
+                        if joints
+                            && local.windows(2).all(|w| fits(w[0], w[1]))
+                            && keeps_pads(&[a, v, b], &local)
+                        {
+                            return Some(cand);
+                        }
+                    }
+                }
+                None
+            };
+            let improved = if axis(a, v) && diag(v, b) {
+                try_slide(true)
+            } else if diag(a, v) && axis(v, b) {
+                try_slide(false)
+            } else {
+                None
+            };
+            if let Some(cand) = improved {
+                pts = cand;
             }
         }
         k += 1;
@@ -543,5 +689,76 @@ mod tests {
         let b = board(vec![pad(2.0, 2.0, 1), pad(6.0, 2.3, 1), pad(10.0, 10.0, 1)]);
         let (tracks, _) = smoothed(&b, polyline(&[(2.0, 2.0), (10.0, 2.0), (10.0, 10.0)]));
         assert!(tracks.iter().all(|t| t.start != t.end));
+    }
+
+    #[test]
+    fn bend_at_pad_rim_is_smoothed_without_pad_entry() {
+        // A 1.6 mm circular pad at (2, 2); track leaves centre to (2.75, 2) near the rim
+        // and turns 90° north, overhanging the pad before smoothing.
+        let mut p = pad(2.0, 2.0, 1);
+        p.shape = PadShape::Circle { d: mm(1.6) };
+        let b = board(vec![p, pad(2.75, 10.0, 1)]);
+        let raw = polyline(&[(2.0, 2.0), (2.75, 2.0), (2.75, 10.0)]);
+        let mut before = b.clone();
+        before.tracks.clone_from(&raw);
+        assert!(
+            drc::check(&before)
+                .issues
+                .iter()
+                .any(|i| i.kind == drc::IssueKind::PadEntry)
+        );
+        let (tracks, _) = smoothed(&b, raw);
+        let mut after = b.clone();
+        after.tracks = tracks;
+        let r = drc::check(&after);
+        assert_eq!(r.warnings(), 0, "{r:?}");
+    }
+
+    #[test]
+    fn oblique_bend_at_pad_rim_slides_clear() {
+        // A 2.4 × 1.6 mm pad at (6, 6); track goes straight west to the exact rim (4.8, 6)
+        // then 45° NW to (3.2, 7.6), while another net blocks the 45°-first shortcut.
+        let mut p = pad(6.0, 6.0, 1);
+        p.shape = PadShape::RoundRect {
+            w: mm(2.4),
+            h: mm(1.6),
+            r: mm(0.25),
+        };
+        let b = board(vec![p, pad(3.2, 7.6, 1), pad(5.0, 7.6, 2)]);
+        let raw = polyline(&[(6.0, 6.0), (4.8, 6.0), (3.2, 7.6)]);
+        let mut before = b.clone();
+        before.tracks.clone_from(&raw);
+        assert!(
+            drc::check(&before)
+                .issues
+                .iter()
+                .any(|i| i.kind == drc::IssueKind::PadEntry)
+        );
+        let (tracks, _) = smoothed(&b, raw);
+        let mut after = b.clone();
+        after.tracks = tracks;
+        let r = drc::check(&after);
+        assert_eq!(r.warnings(), 0, "{r:?}");
+    }
+
+    #[test]
+    fn merges_collinear_tracks_through_pad_t_junction() {
+        // Vertical track passing near the right rim of a 1.6 × 2.4 mm pad, split at a
+        // T-junction with a horizontal stub from the pad centre.
+        let mut p = pad(6.0, 6.0, 1);
+        p.shape = PadShape::RoundRect {
+            w: mm(1.6),
+            h: mm(2.4),
+            r: mm(0.8),
+        };
+        let b = board(vec![p, pad(6.75, 2.0, 1), pad(6.75, 10.0, 1)]);
+        let mut raw = polyline(&[(6.75, 2.0), (6.75, 6.0), (6.75, 10.0)]);
+        raw.extend(polyline(&[(6.0, 6.0), (6.75, 6.0)]));
+        let (tracks, _) = smoothed(&b, raw);
+        let mut after = b.clone();
+        after.tracks = tracks;
+        let r = drc::check(&after);
+        assert!(r.is_clean(), "{r:?}");
+        assert_eq!(r.warnings(), 0, "{r:?}");
     }
 }

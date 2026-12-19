@@ -72,6 +72,7 @@ against (via count, total length, DRC).
 | 2026-12-19 | 0.1 no clean-up rounds for nothing | **95/95** | **0 / 0 / 0 err / 0 warn** | 129 | 9 639 mm | 17.0 s | — | ADR-0013, update; z80 and m68k (91 vias, 27 037 mm, 50 s) as before, as they gain in every round |
 | 2026-12-19 | 0.1 bound across layers | **95/95** | **0 / 0 / 0 err / 0 warn** | 129 | 9 639 mm | 16.8 s | — | ADR-0015, update; byte-identical on z80, m68k (47 s) and 34 boards. m68k with planes inside 156 → 111 s |
 | 2026-12-19 | 0.1 pad drills, exact pad entry | **95/95** | **0 / 0 / 0 err / 32 warn** | 129 | 9 639 mm | 17.6 s | — | ADR-0007, update; same routes as the version before (17.1 s in the same session). All warnings are `PadEntry`, 16 with the old test. m68k the same, 42 → 73 |
+| 2026-12-19 | 0.1 clean pad entries in `smooth` | **95/95** | **0 / 0 / 0 err / 0 warn** | 129 | **9 599 mm** | 17.3 s | — | `smooth` unfixes degree-2 rim bends, guards `PadEntry`, slides 135° rim bends, and merges collinear segments inside pads: z80 32 → **0** `PadEntry` (8 splits); m68k 91 vias, 26 994 mm, 73 → **5** `PadEntry` (6 splits), 55.1 s |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

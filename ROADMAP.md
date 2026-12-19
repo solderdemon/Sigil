@@ -73,7 +73,8 @@ Order matters: each step unblocks the next.
    - [x] DRC: typed (`smd_smd`) clearances: left out on purpose, they are pad-to-pad (placement); see ADR-0007, update
    - [x] DRC + router: pad-hole spacing with the pad drills of `.kicad_pcb` (a DSN has none); ADR-0007, update
    - [ ] Pad drills: offsets and slot shapes (now: a circle of the larger side at the pad centre)
-   - [ ] Router: fewer `PadEntry` warnings (z80 32, m68k 73): end tracks where their full width is on the pad
+   - [x] Router: fewer `PadEntry` warnings (z80 32 → 0, m68k 73 → 5): unfix bends inside pads in `smooth`,
+         guard pad entries on shortcuts/chamfers, slide oblique rim bends, and merge collinear segments inside pads
    - [x] DFM: via in pad (`ViaInPad`) and off-centre / corner track entry into pads (`PadEntry`) as
          DRC warnings (ADR-0007, update); teardrops cannot be exported in SES and wait for native `.kicad_pcb`
    - [x] Per-stage timings of a route: `sigil bench` → `seconds.stages` (start, negotiation, salvage, cleanup, pushing, finish);
@@ -155,8 +156,7 @@ Order matters: each step unblocks the next.
          `quality::best`, attempts in parallel threads in the CLI
    - [x] Restarts in the WASM API (sequential) and the desktop app
    - [x] Post-pass: merge collinear segments, remove staircases (ADR-0005)
-   - [ ] Post-pass: move vias and chain ends, shove neighbours; merge collinear segments
-         across points inside pads
+   - [ ] Post-pass: move vias and chain ends, shove neighbours (collinear segments across points inside pads: done)
    - [x] Quality metrics + gate: `sigil_core::quality`, `sigil bench --reference … --strict`
          (bends, splits, diagonal length, ratios and a score against Freerouting)
    - [ ] Every iteration reroutes many nets → this is where the GPU pays off
@@ -833,3 +833,11 @@ Order matters: each step unblocks the next.
   on the pad's copper in place of the projected silhouette, which missed oblique entries near corners (ADR-0007, update).
   z80, m68k and two unrouted `.kicad_pcb` boards route the same as before, 0 violations / 0 open / 0 errors; only the number of
   `PadEntry` warnings changes (z80 16 → 32, m68k 42 → 73). Not done: the router does not avoid them yet; drill offsets.
+- 2026-12-19 — Fewer `PadEntry` warnings in `smooth` (`sigil-core` + `sigil-router`): `ClearanceIndex::pad_entry_ok`
+  exposes the exact DRC check (and `own_pads_touched` now requires a strong touch so shortcuts never degrade a pad join
+  to a graze). In `smooth.rs`, degree-2 vertices inside pads are no longer fixed (so bends right at a pad rim are
+  smoothed away instead of leaving an overhanging segment), shortcuts and chamfers guard against introducing `PadEntry`
+  warnings (and take equal-length octilinear alternatives that reduce them), remaining 135° rim bends slide inward or
+  outward off the rim, and `merge_in_pads` deduplicates identical stubs and merges collinear segments across points inside
+  pads. Results (0 violations, 0 unconnected, 0 errors, 0 `AcuteAngle`): z80 **32 → 0 `PadEntry`** (129 vias, 9 639 →
+  9 599 mm, 8 splits, 17.3 s); m68k **73 → 5 `PadEntry`** (91 vias, 27 037 → 26 994 mm, 6 splits, 55.1 s).
