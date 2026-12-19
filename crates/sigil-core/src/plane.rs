@@ -564,6 +564,7 @@ mod tests {
             },
             layers: vec![LayerId(0)],
             net: Some(NetId(net)),
+            drill: None,
         };
         b.rules.plane_clearance = mm(0.5);
         b.pads = vec![pad(10.0, 5.0, 1)];

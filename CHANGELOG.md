@@ -10,7 +10,10 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   front/back rotated footprints and pads (`circle`, `rect`, `oval`, `roundrect`, `np_thru_hole`), pre-routed `segment`s, `arc`s and `via`s
   (with net-less copper kept as obstacles), copper pour `zone`s, and keep-out / no-pour rule areas.
 - DRC (`drcJson`, `sigil drc`, TypeScript `DrcReport`): `via_in_pad` (via drill overlapping a small SMD pad of the same net) and
-  `pad_entry` (off-centre track overhanging a pad's approach silhouette) DFM warnings; `is_clean` does not change.
+  `pad_entry` (a track whose copper overhangs the pad it ends in; `measured` is the overhang, `required` 0) DFM warnings;
+  `is_clean` does not change.
+- Pad drills: optional `drill` (nm) on a pad in the board JSON, read from `.kicad_pcb`. Where given, `hole_spacing` errors also cover
+  via drills too close to pad holes, and the router keeps vias away from them. Rust: `Pad::drill`, `Pad::hole_reach`.
 - Desktop: multi-attempt restarts (`1`/`2`/`4`/`8` in the UI, parallel on CPU without oversubscribing cores), plus a layer panel,
   cursor-centred wheel zoom, drag pan, real pad shapes, board boundary polygons and translucent plane fills.
 - CLI: `--attempts` splits available CPU cores across parallel jobs and per-attempt `--threads` without oversubscribing.

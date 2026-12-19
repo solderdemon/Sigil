@@ -469,11 +469,9 @@ fn main() -> Result<()> {
                             to_mm(i.measured),
                             to_mm(i.required)
                         ),
-                        IssueKind::PadEntry => format!(
-                            ", offset {:.4} mm > {:.4} mm",
-                            to_mm(i.measured),
-                            to_mm(i.required)
-                        ),
+                        IssueKind::PadEntry => {
+                            format!(", overhangs the pad by {:.4} mm", to_mm(i.measured))
+                        }
                         _ => String::new(),
                     },
                 );

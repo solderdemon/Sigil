@@ -117,14 +117,27 @@ fn via_bans(
     }
     // The same for the holes of through-hole pads. Other nets keep off the copper, which
     // is farther; a via of the pad's own net is of no use there, the pad is on every
-    // layer. A DSN does not say how big the hole is: at most the pad without its ring.
+    // layer. Where the input gives the pad's drill (`.kicad_pcb`), the hole is exact;
+    // a DSN does not say, so then it is at most the pad without its ring.
     let hole_gap = r.hole_to_hole + size.drill / 2 - r.min_annular_ring;
     let through = |p: &&Pad| grid.nl > 1 && p.layers.len() == grid.nl as usize;
     for pad in board.pads.iter().filter(through) {
         // Strictly closer than 1 nm: on the copper itself.
-        for c in grid.cells_near_pad(pad, hole_gap.max(1), 0) {
+        let near_copper = if pad.drill.is_some() {
+            1
+        } else {
+            hole_gap.max(1)
+        };
+        for c in grid.cells_near_pad(pad, near_copper, 0) {
             for l in 0..grid.nl {
                 via[(c + l * plane) as usize] = MULTI;
+            }
+        }
+        if let Some(reach) = pad.hole_reach(size.drill, r.hole_to_hole) {
+            for c in grid.cells_within(pad.at, reach, 0) {
+                for l in 0..grid.nl {
+                    via[(c + l * plane) as usize] = MULTI;
+                }
             }
         }
     }

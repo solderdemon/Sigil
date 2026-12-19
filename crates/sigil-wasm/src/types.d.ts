@@ -23,6 +23,8 @@ export interface Pad {
   shape: PadShape;
   layers: number[];
   net: number | null;
+  /** Diameter (nm) of the hole of a through-hole pad, if known (`.kicad_pcb`, not DSN). */
+  drill?: number;
 }
 
 export interface Track { start: Point; end: Point; width: number; layer: number; net: number; }

@@ -183,6 +183,7 @@ mod tests {
                 },
                 layers: vec![LayerId(l)],
                 net: Some(NetId(1)),
+                drill: None,
             });
         }
         let p = |x: f64| Point::new(mm(x), mm(10.0));

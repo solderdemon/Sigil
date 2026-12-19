@@ -750,6 +750,7 @@ fn make_pad(
         shape,
         layers,
         net: None,
+        drill: None,
     }
 }
 

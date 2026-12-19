@@ -39,8 +39,14 @@ fn kicad_10_pads_on_the_back_are_where_kicad_has_them() {
             .map(|l| b.layers[l.0 as usize].name.as_str())
             .collect();
         match f[5] {
-            "all" => assert_eq!(layers.len(), 4, "{line}"),
-            one => assert_eq!(layers, [one], "{line}"),
+            "all" => {
+                assert_eq!(layers.len(), 4, "{line}");
+                assert_eq!(pad.drill, Some(mm(1.0)), "{line}");
+            }
+            one => {
+                assert_eq!(layers, [one], "{line}");
+                assert_eq!(pad.drill, None, "{line}");
+            }
         }
         seen += 1;
     }

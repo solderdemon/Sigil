@@ -132,6 +132,22 @@ pub struct Pad {
     /// Layers the pad exists on. SMD = one layer, THT = all copper layers.
     pub layers: Vec<LayerId>,
     pub net: Option<NetId>,
+    /// Diameter of the plated hole of a through-hole pad (the larger side of a slot), if
+    /// the input says. A Specctra DSN does not; `.kicad_pcb` does. `None` on SMD pads and
+    /// wherever unknown: then the router assumes the largest hole the pad's ring allows.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub drill: Option<Nm>,
+}
+
+impl Pad {
+    /// Centre distance below which a via with a `via_drill` hole is closer than
+    /// `hole_to_hole` to this pad's hole; `None` if the pad's drill is unknown.
+    pub fn hole_reach(&self, via_drill: Nm, hole_to_hole: Nm) -> Option<Nm> {
+        self.drill.map(|d| (d + via_drill) / 2 + hole_to_hole)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

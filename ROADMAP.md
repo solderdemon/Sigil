@@ -71,7 +71,9 @@ Order matters: each step unblocks the next.
    - [x] KiCad as the judge: `scripts/kicad_check.py` (DSN export → route → SES import → KiCad DRC)
    - [x] DRC: acute angles at T-junctions in the middle of a track (ADR-0007, update)
    - [x] DRC: typed (`smd_smd`) clearances: left out on purpose, they are pad-to-pad (placement); see ADR-0007, update
-   - [ ] DRC: pad-hole spacing: impossible from a DSN (no pad drills); needs the `.kicad_pcb` importer
+   - [x] DRC + router: pad-hole spacing with the pad drills of `.kicad_pcb` (a DSN has none); ADR-0007, update
+   - [ ] Pad drills: offsets and slot shapes (now: a circle of the larger side at the pad centre)
+   - [ ] Router: fewer `PadEntry` warnings (z80 32, m68k 73): end tracks where their full width is on the pad
    - [x] DFM: via in pad (`ViaInPad`) and off-centre / corner track entry into pads (`PadEntry`) as
          DRC warnings (ADR-0007, update); teardrops cannot be exported in SES and wait for native `.kicad_pcb`
    - [x] Per-stage timings of a route: `sigil bench` → `seconds.stages` (start, negotiation, salvage, cleanup, pushing, finish);
@@ -826,3 +828,8 @@ Order matters: each step unblocks the next.
   keep-out / `copperpour not_allowed` rule areas (punching subtracted windows in `Plane::holes`); also added
   `\"` / `\\` string escaping to `sexpr` and wired `.kicad_pcb` into the desktop app. Verified against real KiCad 10
   output (`back-side.kicad_pcb` vs `back-side.pads.txt`: all 48 front/back rotated pads and 4 inline nets match).
+- 2026-12-19 — Pad drills (`Pad::drill`, from `.kicad_pcb`): the DRC checks via drills against pad holes (`HoleSpacing`) and the
+  router keeps exactly `hole_to_hole` from them; without a drill (DSN) all is as before. `PadEntry` is now an exact test
+  on the pad's copper in place of the projected silhouette, which missed oblique entries near corners (ADR-0007, update).
+  z80, m68k and two unrouted `.kicad_pcb` boards route the same as before, 0 violations / 0 open / 0 errors; only the number of
+  `PadEntry` warnings changes (z80 16 → 32, m68k 42 → 73). Not done: the router does not avoid them yet; drill offsets.

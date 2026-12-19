@@ -593,11 +593,19 @@ impl View<'_> {
                 net: v.net,
             })
         };
-        // The hole in a pad is at most as big as its ring allows: a DSN does not say.
+        // The hole in a pad: exact where the input gives the drill, any net; else at most as
+        // big as its ring allows (a DSN does not say), for pads of the via's own net.
         let hole = r.hole_to_hole + v.drill / 2 - r.min_annular_ring;
         let from_pad = hole.max(v.diameter / 2) as f64;
-        let on_pad =
-            |p: &sigil_core::Pad| p.net == Some(v.net) && p.shape.distance(p.at, v.at) < from_pad;
+        let on_pad = |p: &sigil_core::Pad| match p.hole_reach(v.drill, r.hole_to_hole) {
+            Some(reach) => {
+                let d = ((p.at.x - v.at.x) as f64).hypot((p.at.y - v.at.y) as f64);
+                d < reach as f64
+                    || (p.net == Some(v.net)
+                        && p.shape.distance(p.at, v.at) < (v.diameter / 2) as f64)
+            }
+            None => p.net == Some(v.net) && p.shape.distance(p.at, v.at) < from_pad,
+        };
         let too_close = |o: &Via| {
             let d = ((o.at.x - v.at.x) as f64).hypot((o.at.y - v.at.y) as f64);
             d < ((o.drill + v.drill) / 2 + r.hole_to_hole) as f64
@@ -763,6 +771,7 @@ mod tests {
                 },
                 layers: vec![LayerId(0)],
                 net: Some(NetId(1)),
+                drill: None,
             })
             .to_vec();
         b.planes = vec![Plane {

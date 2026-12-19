@@ -24,6 +24,7 @@ fn pad(x: f64, y: f64, net: u32, layer: u8) -> Pad {
         },
         layers: vec![LayerId(layer)],
         net: Some(NetId(net)),
+        drill: None,
     }
 }
 
@@ -445,6 +446,7 @@ fn wide_tracks_and_vias_keep_clear_of_pads() {
         shape: PadShape::Circle { d: mm(1.6) },
         layers,
         net: Some(NetId(net)),
+        drill: None,
     };
     let both = || vec![LayerId(0), LayerId(1)];
     b.pads = vec![
@@ -1029,6 +1031,36 @@ fn vias_keep_off_the_holes_of_their_own_pads() {
     let least = r.hole_to_hole + r.via_drill / 2 - r.min_annular_ring;
     for v in &res.vias {
         assert!(through.shape.distance(through.at, v.at) >= least as f64);
+    }
+}
+
+/// With the pad's drill known (`.kicad_pcb`), vias keep exactly `hole_to_hole` from the hole,
+/// which leaves them more room than the guess from the pad's ring.
+#[test]
+fn vias_keep_off_known_pad_holes() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "A")];
+    let through = Pad {
+        layers: vec![LayerId(0), LayerId(1)],
+        drill: Some(mm(0.4)),
+        ..pad(10.0, 10.0, 1, 0)
+    };
+    b.pads = vec![through.clone(), pad(2.0, 10.0, 1, 0)];
+    b.keepouts = vec![keepout((8.6, 8.8), (-1.0, 21.0), vec![LayerId(0)])];
+    b.keepouts[0].vias = false;
+    let res = route(&b, RouteOptions::default());
+    assert_eq!(res.failed, vec![]);
+    assert_drc_clean(&b, &res);
+    assert!(!res.vias.is_empty());
+    let r = &b.rules;
+    let reach = through.hole_reach(r.via_drill, r.hole_to_hole).unwrap();
+    for v in &res.vias {
+        let d = ((v.at.x - through.at.x) as f64).hypot((v.at.y - through.at.y) as f64);
+        assert!(
+            d >= reach as f64,
+            "via at {:?} is {d} nm from the hole",
+            v.at
+        );
     }
 }
 

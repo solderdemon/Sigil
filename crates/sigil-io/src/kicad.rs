@@ -673,6 +673,11 @@ fn parse_footprint(
             shape,
             layers,
             net,
+            drill: if pad_type == "thru_hole" {
+                pad.child("drill").and_then(drill_diameter)
+            } else {
+                None
+            },
         });
     }
 
@@ -699,6 +704,19 @@ fn parse_footprint(
         to_board,
         edge_cuts,
     );
+}
+
+/// `(drill D)`, `(drill D (offset …))` or `(drill oval W H)`: the hole's diameter, the larger
+/// side of a slot (conservative for hole spacing).
+/// TODO(phase 2): drill offsets and slot shapes; the hole is taken to be at the pad centre.
+fn drill_diameter(node: &Sexpr) -> Option<Nm> {
+    let (first, second) = if node.atom(0) == Some("oval") {
+        (num(node, 1), num(node, 2))
+    } else {
+        (num(node, 0), None)
+    };
+    let d = first?.max(second.unwrap_or(0.0));
+    (d > 0.0).then(|| mm(d))
 }
 
 fn pad_shape(kind: &str, w_mm: f64, h_mm: f64, rratio: f64, angle_deg: f64) -> PadShape {
@@ -1169,6 +1187,8 @@ mod tests {
             .unwrap();
         assert_eq!(j1_1.layers, vec![LayerId(0), LayerId(1), LayerId(2)]);
         assert_eq!(j1_1.shape, PadShape::Circle { d: mm(1.7) });
+        assert_eq!(j1_1.drill, Some(mm(1.0)));
+        assert_eq!(r1_1.drill, None);
 
         // Pre-routed segment + via.
         assert_eq!(b.tracks.len(), 1);
@@ -1186,6 +1206,16 @@ mod tests {
         let track_ko = b.keepouts.iter().find(|k| !k.cutout).unwrap();
         assert!(track_ko.tracks && !track_ko.vias);
         assert_eq!(track_ko.layers, vec![LayerId(0), LayerId(2)]);
+    }
+
+    #[test]
+    fn drills_round_slotted_and_offset() {
+        let drill = |s: &str| drill_diameter(&sexpr::parse(s).unwrap());
+        assert_eq!(drill("(drill 0.8)"), Some(mm(0.8)));
+        assert_eq!(drill("(drill 1.0 (offset 0 0.5))"), Some(mm(1.0)));
+        assert_eq!(drill("(drill oval 1.2 0.6)"), Some(mm(1.2)));
+        assert_eq!(drill("(drill oval 0.9)"), Some(mm(0.9)));
+        assert_eq!(drill("(drill 0)"), None);
     }
 
     #[test]

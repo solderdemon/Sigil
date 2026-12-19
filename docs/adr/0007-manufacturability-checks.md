@@ -62,3 +62,16 @@ post-pass). Freerouting's z80 result passes all the new checks.
 - Teardrops cannot be represented in Specctra SES (wires and vias only) and wait for native
   `.kicad_pcb` output.
 
+## Update 2026-12-19: pad holes from `.kicad_pcb`, exact `PadEntry`
+- `Pad::drill` (optional) is the hole of a through-hole pad. The `.kicad_pcb` importer fills it;
+  a DSN cannot. `HoleSpacing` (error) now also covers a via drill against a pad hole, any nets,
+  where the drill is known. Of a slot the larger side counts, as a circle at the pad centre:
+  conservative, except for holes with an offset (TODO).
+- The router keeps vias exactly `hole_to_hole` from known holes. Where the drill is unknown it
+  still assumes the largest hole the minimum ring allows (ADR-0017), so DSN boards route as before.
+- `PadEntry` no longer uses the pad's projected silhouette, which missed oblique entries near a
+  corner. It now takes the cross-section of the track at its end in the pad and measures how far
+  that sticks out of the pad's real copper. A track wider than the pad is reported only if it
+  sticks out more than it would from the pad's centre. Same routes, more warnings: z80 16 → 32,
+  m68k 42 → 73, Freerouting's z80 1 → 4. The router does not avoid them yet.
+

@@ -496,6 +496,7 @@ mod tests {
                 },
                 layers: vec![LayerId(0)],
                 net: Some(NetId(net)),
+                drill: None,
             });
         }
         let g = RoutingGrid::from_board(&b, mm(0.1)).unwrap();

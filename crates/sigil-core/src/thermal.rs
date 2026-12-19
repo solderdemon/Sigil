@@ -194,6 +194,7 @@ mod tests {
                 shape: PadShape::Rect { w: side, h: side },
                 layers: vec![LayerId(0)],
                 net: Some(NetId(1)),
+                drill: None,
             })
             .to_vec();
         b.planes = vec![Plane {

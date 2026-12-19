@@ -25,20 +25,22 @@
 //!
 //! * errors (they make [`DrcReport::is_clean`] false): copper too close to the board edge
 //!   or to a keep-out area (or inside it),
-//!   via drills too close together, via rings too thin, track ends that touch nothing of
+//!   via drills too close together or to the holes of through-hole pads (where the input
+//!   gives pad drills), via rings too thin, track ends that touch nothing of
 //!   their net (antenna stubs), and *weak connections* — same-net copper that only grazes
 //!   (the centre line of the thinner item does not reach the other's copper) where that
 //!   graze is the only link between two parts of a net;
 //! * warnings: vias that join fewer than two layers, tracks of a net meeting at an acute
 //!   angle (acid traps) outside pads, at an end or where a track ends in the middle of another,
 //!   pads with too few thermal spokes ([`crate::thermal`]), via drills overlapping small SMD pads
-//!   of their own net, and tracks entering pads off-centre (overhanging the pad edge/corner).
+//!   of their own net, and tracks whose copper overhangs the pad they end in.
 //!
-//! TODO(phase 1): hole-to-hole for pad drills (DSN carries no pad drills). Typed (`smd_smd`)
-//! clearances stay out on purpose: they are pad-to-pad, i.e. placement (see ADR-0007, update).
+//! Pad drills come from `.kicad_pcb` only; a DSN carries none, so pad-hole spacing is not
+//! checked on DSN boards. Typed (`smd_smd`) clearances stay out on purpose: they are
+//! pad-to-pad, i.e. placement (see ADR-0007, update).
 
 use crate::{
-    board::{Board, LayerId, NetId, PadShape, Track, Via},
+    board::{Board, LayerId, NetId, Pad, PadShape, Track, Via},
     geom::{Point, Rect, point_segment_distance as point_seg, segment_distance as seg_seg},
     plane::Fill,
     thermal::{Live, MIN_SPOKES, thermals},
@@ -85,7 +87,8 @@ pub enum IssueKind {
     /// Track or via copper closer than `edge_clearance` to the board edge or a cut-out,
     /// or outside the board.
     EdgeClearance,
-    /// Two via drills closer than `hole_to_hole` (wall to wall), any nets.
+    /// A via drill closer than `hole_to_hole` (wall to wall) to another via drill or to the
+    /// hole of a through-hole pad (when its drill is known), any nets.
     HoleSpacing,
     /// Track or via in a keep-out area, or closer to it than the default clearance.
     Keepout,
@@ -104,7 +107,8 @@ pub enum IssueKind {
     StarvedThermal,
     /// A via drill overlapping a small SMD pad of its own net (warning: solder wicking).
     ViaInPad,
-    /// A track entering a pad off-centre / near a corner (warning).
+    /// A track ending in a pad of its net whose copper overhangs the pad there (warning).
+    /// `measured` is the overhang, `required` 0.
     PadEntry,
 }
 
@@ -636,6 +640,35 @@ fn via_issues(board: &Board, issues: &mut Vec<Issue>) {
             }
         }
     }
+    // Via drills against the plated holes of through-hole pads, where the input has them.
+    let mut holes: Vec<(&Pad, Nm)> = board
+        .pads
+        .iter()
+        .filter_map(|p| p.drill.map(|d| (p, d)))
+        .collect();
+    holes.sort_by_key(|(p, _)| p.at.x);
+    let max_hole = holes.iter().map(|h| h.1).max().unwrap_or(0);
+    for v in &board.vias {
+        let reach = (max_hole + v.drill) / 2 + rules.hole_to_hole;
+        let first = holes.partition_point(|(p, _)| p.at.x < v.at.x - reach);
+        for &(p, d) in holes[first..]
+            .iter()
+            .take_while(|(p, _)| p.at.x <= v.at.x + reach)
+        {
+            let dist = ((p.at.x - v.at.x) as f64).hypot((p.at.y - v.at.y) as f64);
+            let gap = dist - (d + v.drill) as f64 / 2.0;
+            if gap < rules.hole_to_hole as f64 - GAP_TOL {
+                issues.push(Issue {
+                    kind: IssueKind::HoleSpacing,
+                    layer: None,
+                    net: Some(v.net),
+                    at: Point::new((p.at.x + v.at.x) / 2, (p.at.y + v.at.y) / 2),
+                    measured: gap.floor() as Nm,
+                    required: rules.hole_to_hole,
+                });
+            }
+        }
+    }
 }
 
 /// Vias whose drill overlaps a small SMD pad of the same net (wicks solder during reflow).
@@ -671,15 +704,19 @@ fn via_in_pad_issues(board: &Board, issues: &mut Vec<Issue>) {
     }
 }
 
-/// Tracks that enter a pad of their net off-centre so that the track overhangs the pad's
-/// edge/corner along its approach direction.
+/// Tracks that end in a pad of their net so far off-centre that their copper overhangs the
+/// pad there: the cross-section of the track at that end (perpendicular to it, as wide as
+/// the track) is not all on the pad's copper. Exact for every pad shape and direction, so an
+/// oblique entry whose end is well inside the pad is fine, and one near a corner is not.
+/// A track wider than the pad may overhang it as much as it would from the pad's centre.
 fn pad_entry_issues(board: &Board, issues: &mut Vec<Issue>) {
     for t in board.tracks.iter().filter(|t| t.start != t.end) {
         let dx = (t.end.x - t.start.x) as f64;
         let dy = (t.end.y - t.start.y) as f64;
         let len = dx.hypot(dy);
-        let nx = (dy / len).abs();
-        let ny = (dx / len).abs();
+        // Half the track width, perpendicular to it.
+        let half = t.width as f64 / 2.0;
+        let (nx, ny) = (-dy / len * half, dx / len * half);
         for pad in &board.pads {
             if pad.net != Some(t.net) || !pad.layers.contains(&t.layer) {
                 continue;
@@ -691,25 +728,24 @@ fn pad_entry_issues(board: &Board, issues: &mut Vec<Issue>) {
                 (false, true) => t.end,
                 _ => continue,
             };
-            let (w, h, r) = match pad.shape {
-                PadShape::Rect { w, h } => (w as f64, h as f64, 0.0),
-                PadShape::RoundRect { w, h, r } => (w as f64, h as f64, r as f64),
-                PadShape::Circle { d } => (d as f64, d as f64, d as f64 / 2.0),
+            let overhang_at = |p: Point| {
+                let side = |s: f64| {
+                    let (x, y) = (p.x as f64 + s * nx, p.y as f64 + s * ny);
+                    pad.shape
+                        .distance(pad.at, Point::new(x.round() as Nm, y.round() as Nm))
+                };
+                side(1.0).max(side(-1.0))
             };
-            // Half-width of the pad projected perpendicular to the track direction.
-            let half_perp = (w / 2.0 - r) * nx + (h / 2.0 - r) * ny + r;
-            let limit = (half_perp - t.width as f64 / 2.0).max(0.0);
-            let offset = ((pad.at.x - t.start.x) as f64 * dy - (pad.at.y - t.start.y) as f64 * dx)
-                .abs()
-                / len;
-            if offset > limit + TOUCH_TOL {
+            let overhang = overhang_at(p_in);
+            // A track wider than the pad overhangs it even when centred: that much is fine.
+            if overhang > overhang_at(pad.at) + TOUCH_TOL {
                 issues.push(Issue {
                     kind: IssueKind::PadEntry,
                     layer: Some(t.layer),
                     net: Some(t.net),
                     at: p_in,
-                    measured: offset.round() as Nm,
-                    required: limit.round() as Nm,
+                    measured: overhang.round() as Nm,
+                    required: 0,
                 });
             }
         }
@@ -1186,6 +1222,7 @@ mod tests {
                 },
                 layers: vec![LayerId(0)],
                 net: Some(NetId(net)),
+                drill: None,
             });
         }
         b
@@ -1315,6 +1352,7 @@ mod tests {
             shape: oval,
             layers: vec![LayerId(0)],
             net: Some(NetId(1)),
+            drill: None,
         }];
         // Track centre line x + y = 22.2: 0.04 mm from the bbox corner (11.2, 10.8) after
         // half the width, but 0.37 mm from the round end (centre (10.4, 10), radius 0.8).
@@ -1483,6 +1521,7 @@ mod tests {
             shape: PadShape::Circle { d: mm(1.0) },
             layers: vec![LayerId(0)],
             net: Some(NetId(1)),
+            drill: None,
         });
         let r = check(&b);
         assert_eq!(kinds(&r), vec![IssueKind::AcuteAngle], "{r:#?}");
@@ -1518,6 +1557,7 @@ mod tests {
                 shape: PadShape::Circle { d: mm(1.0) },
                 layers: vec![LayerId(0)],
                 net: Some(NetId(1)),
+                drill: None,
             });
         }
         let r = check(&b);
@@ -1622,6 +1662,84 @@ mod tests {
         });
         let r = check(&b);
         assert!(!kinds(&r).contains(&IssueKind::PadEntry), "{r:#?}");
+    }
+
+    /// A 45° entry into a long rectangular pad: fine with the end well inside, an overhang
+    /// near the corner. The old projected-silhouette test passed both.
+    #[test]
+    fn oblique_pad_entry_near_a_corner_overhangs() {
+        let mut b = board();
+        b.pads[0].shape = PadShape::Rect {
+            w: mm(1.6),
+            h: mm(0.6),
+        };
+        let entry = |x: f64, y: f64| Track {
+            start: Point::new(mm(x), mm(y)),
+            end: Point::new(mm(x + 2.0), mm(y + 2.0)),
+            width: mm(0.2),
+            layer: LayerId(0),
+            net: NetId(1),
+        };
+        // Cross-section ends (0.63, 0.27) and (0.77, 0.13) from the centre: on the pad.
+        b.tracks = vec![entry(2.7, 2.2)];
+        assert!(!kinds(&check(&b)).contains(&IssueKind::PadEntry));
+        // (0.68, 0.32): 0.02 mm beyond the long edge.
+        b.tracks = vec![entry(2.75, 2.25)];
+        let r = check(&b);
+        let issue = r.issues.iter().find(|i| i.kind == IssueKind::PadEntry);
+        let issue = issue.unwrap_or_else(|| panic!("{r:#?}"));
+        assert!((issue.measured - mm(0.0207)).abs() < 1_000, "{issue:?}");
+        assert_eq!(issue.at, Point::new(mm(2.75), mm(2.25)));
+    }
+
+    /// A track wider than its pad cannot help overhanging it: only off-centre is reported.
+    #[test]
+    fn track_wider_than_its_pad_may_enter_centred() {
+        let mut b = board();
+        b.pads[0].shape = PadShape::Rect {
+            w: mm(1.0),
+            h: mm(0.3),
+        };
+        let entry = |y: f64| Track {
+            start: Point::new(mm(2.0), mm(y)),
+            end: Point::new(mm(5.0), mm(y)),
+            width: mm(0.5),
+            layer: LayerId(0),
+            net: NetId(1),
+        };
+        b.tracks = vec![entry(2.0)];
+        assert!(!kinds(&check(&b)).contains(&IssueKind::PadEntry));
+        b.tracks = vec![entry(2.1)];
+        assert!(kinds(&check(&b)).contains(&IssueKind::PadEntry));
+    }
+
+    /// Pad drills (from `.kicad_pcb`) count for hole spacing, also against the pad's own net;
+    /// without a drill (DSN) nothing is checked.
+    #[test]
+    fn via_too_close_to_a_pad_hole() {
+        let mut b = board();
+        b.pads[3] = Pad {
+            name: None,
+            at: Point::new(mm(10.0), mm(6.0)),
+            shape: PadShape::Circle { d: mm(1.6) },
+            layers: vec![LayerId(0), LayerId(1)],
+            net: Some(NetId(2)),
+            drill: Some(mm(1.0)),
+        };
+        // Wall to wall: 0.85 - (1.0 + 0.3) / 2 = 0.2 mm < 0.25.
+        b.vias = vec![via(10.85, 6.0, 2)];
+        let r = check(&b);
+        let issue = r.issues.iter().find(|i| i.kind == IssueKind::HoleSpacing);
+        let issue = issue.unwrap_or_else(|| panic!("{r:#?}"));
+        assert!((issue.measured - mm(0.2)).abs() <= 1, "{issue:?}");
+        assert!(!r.is_clean());
+        // 1.0 mm away: 0.35 mm, fine.
+        b.vias[0].at = Point::new(mm(11.0), mm(6.0));
+        assert!(!kinds(&check(&b)).contains(&IssueKind::HoleSpacing));
+        // Unknown drill: not checked.
+        b.pads[3].drill = None;
+        b.vias[0].at = Point::new(mm(10.85), mm(6.0));
+        assert!(!kinds(&check(&b)).contains(&IssueKind::HoleSpacing));
     }
 
     #[test]
