@@ -43,8 +43,10 @@ Order matters: each step unblocks the next.
    - [x] EasyEDA: sessions in its own unit, 10 mil, and with its names of vias (`Board::easyeda`)
    - [x] Clean-up that goes on without a gain: on to the last round (ADR-0013, update)
    - [ ] EasyEDA: check a session with an import there (needs the project, not only its DSN)
-   - [ ] Issue289 FHT-8086 (EasyEDA, 6 layers): 57 of 637 connections stay open (were 71–77). Lack of
-         room, not of ways out (ADR-0018): nets would have to cross the full rows only once
+   - [x] Issue289 FHT-8086 (EasyEDA, 6 layers): 57 of 637 connections stay open (were 71–77). Accepted as
+         a limit: lack of room, not of ways out (ADR-0018). At y = 88 mm 89 nets must cross a line with room
+         for 102 tracks on six layers, Sigil gets ~80 through (11 are second crossings of one net). Freerouting
+         2.4.1 had 273 open. Possible general gain, not board-specific: fewer second crossings of one net
    - [x] Vias keep off the holes of through-hole pads of their own net (KiCad `hole_to_hole`):
          no drills in the DSN, so the hole is taken to be as big as the pad allows
    - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
@@ -774,3 +776,5 @@ Order matters: each step unblocks the next.
 - 2026-12-19 — Planes on m68k-030-cpu checked again in KiCad after the later changes (negotiating again, clean-up, distance bound): 8 seeds
   (0–3 with via cost 30/60, 4–7 default), all 499 connections made, 0 errors, 0 warnings, 87–108 vias, 150–190 s with four runs at
   once. The old "2 of 16 seeds leave a pad cut off" no longer shows; only 8 of the 16 seeds were run, so a rare failure is not excluded.
+- 2026-12-19 — Issue289 FHT-8086 re-run (seed 0, 372 s): still 57 of 637 open, 26 nets failed, 396 vias, DRC clean. Marked as a limit of
+  the board's capacity (ADR-0018) rather than tuned further: a run takes 6 minutes and a fix for one board would be fitting.
