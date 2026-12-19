@@ -1,6 +1,6 @@
 # ADR-0015: A net's next search continues the last one
 
-Date: 2026-12-15 · Status: accepted
+Date: 2026-12-15 · Status: accepted · Updated: 2026-12-19 (below)
 
 ## Context
 Three dev boards took nearly half of the time of all 112. Measured on them:
@@ -40,3 +40,19 @@ Faster, with the same copper as before:
 - Coarser heap keys: about 3 % at best, slower when too coarse.
 - `--stall-iterations 20` and larger batches on Issue103: 57–147 s with 26–37 open connections
   instead of 28. That is one board and one seed; the defaults stay.
+
+## Update 2026-12-19: the bound knows the layers in between
+m68k-030-cpu with planes on both inner layers took 156 s, of them about 110 s in the clean-up. A profile says: A* searches, not the check of every
+change against the planes (about 2 % of the samples of busy threads). Even with the first point below, the searches that join pieces in the clean-up
+visited 144 000 cells on average, without the planes 60 000, and a third of all cells were on the closed inner layers,
+where a via only passes.
+
+- The bound counts every layer change to get to a layer with a target, not one, and knows that a closed layer takes no tracks.
+  On an empty grid it is the exact cost; a test checks that against Dijkstra.
+- A via goes on through closed layers at once instead of through the heap.
+
+The copper is byte-identical on 18 dev boards (seed 1), 16 holdout boards (seed 0), m68k and the board with planes. That one: 156 → 111 s, 2293 →
+1688 G cycles. PocketBone-BGA400 79 → 48 G cycles; z80, m68k and four more dev boards 1–10 % fewer.
+
+The exact bound alone made two-layer boards up to 7 % slower, as it is more work per cell. Keeping the ways from a layer in a
+form that the two-layer case computes with SIMD, and picking the boxes that are left instead of working them out again, won that back.

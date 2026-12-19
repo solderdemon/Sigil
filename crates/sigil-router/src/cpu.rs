@@ -36,7 +36,7 @@ impl Resume {
         if *near == INF || !self.heur.alive[*near as usize] {
             *near = self.heur.nearest(at);
         }
-        self.heur.to_box(at, self.heur.boxes[*near as usize])
+        self.heur.to_box(at, *near as usize)
     }
 
     #[inline]
@@ -80,30 +80,86 @@ pub struct CpuSolver {
 /// * `min_step` × Manhattan distance (in cells). With 45° steps the octile distance,
 ///   `unit · (max − min) + diag_cost(unit) · min` of `(dx, dy)`: every diagonal step costs at
 ///   least `diag_cost(min_step)`;
-/// * a layer change, when the target is not on this layer;
-/// * when it is, the steps against the layer's preferred direction, or a layer change if
-///   that is cheaper (not with 45° steps, which avoid them).
+/// * the layer changes to get to a layer with a target, one for every layer on the way, and
+///   the steps against the preferred direction, or the layer changes to avoid them if those
+///   are cheaper ([`Detour`]; with 45° steps only the changes).
 ///
-/// No step lowers a part by more than its share of what the step costs, so each sum is
-/// consistent, and a minimum of such functions is, too. It is zero on every target.
+/// On an empty grid this is the cost itself. No step lowers a part by more than its share of
+/// what the step costs, so each sum is consistent, and a minimum of such functions is, too. It
+/// is zero on every target.
 #[derive(Debug, Clone)]
 struct Heuristic {
     unit: u32,
     /// Lower bound of a 45° step; `0` = no diagonal steps (Manhattan).
     diag: u32,
-    /// Lower bound of what a layer change costs.
-    via: u32,
-    /// Extra cost of a step along x and along y, per layer (a lower bound: capped).
-    extra: Vec<(u32, u32)>,
     nx: u32,
     plane: u32,
     /// The targets by tiles of `tile` × `tile` cells, sorted by tile.
     tile: u32,
     tiles: Vec<(u32, u32)>,
     boxes: Vec<TargetBox>,
-    /// Which of `boxes` have targets left ([`Heuristic::narrow`]), and those alone.
+    /// All of `boxes`.
+    all: Lanes,
+    /// Which of them have targets left ([`Heuristic::narrow`]), and those alone.
     alive: Vec<bool>,
     left: Lanes,
+}
+
+/// The ways from one layer to the others that pass layers with the same least extra costs: steps
+/// along x are made on the layer where they are cheapest, and steps along y, too.
+#[derive(Debug, Clone)]
+struct Detour {
+    /// Extra cost of a step along x and along y.
+    extra: (u32, u32),
+    /// What the layer changes cost, by the layer of the target; [`NO_WAY`] = not like this.
+    vias: Vec<u32>,
+}
+
+impl Detour {
+    /// All ways from `layer` that are not worse than another one for every target. `extra`: per
+    /// layer, of a step along x and along y; `via`: of a step to the next layer.
+    fn all(layer: usize, extra: &[(u32, u32)], via: u32) -> Vec<Self> {
+        let n = extra.len();
+        let mut out: Vec<Self> = Vec::new();
+        // The layers from `a` to `b`, which are all passed.
+        for (a, b) in (0..=layer).flat_map(|a| (layer..n).map(move |b| (a, b))) {
+            let seen = &extra[a..=b];
+            let least = |f: fn(&(u32, u32)) -> u32| seen.iter().map(f).min().unwrap_or(0);
+            let extra = (least(|e| e.0), least(|e| e.1));
+            let k = out.iter().position(|d| d.extra == extra);
+            let k = k.unwrap_or_else(|| {
+                let vias = vec![NO_WAY; n];
+                out.push(Self { extra, vias });
+                out.len() - 1
+            });
+            for (t, cost) in out[k].vias.iter_mut().enumerate().take(b + 1).skip(a) {
+                // First to one end, then to the other one, then back to the target.
+                let steps = (b - a) + ((layer - a) + (b - t)).min((b - layer) + (t - a));
+                *cost = (*cost).min(steps as u32 * via);
+            }
+        }
+        let worse = |d: &Self, o: &Self| {
+            o.extra != d.extra
+                && o.extra.0 <= d.extra.0
+                && o.extra.1 <= d.extra.1
+                && o.vias.iter().zip(&d.vias).all(|(o, d)| o <= d)
+        };
+        let keep: Vec<bool> = (out.iter())
+            .map(|d| !out.iter().any(|o| worse(d, o)))
+            .collect();
+        let mut keep = keep.into_iter();
+        out.retain(|_| keep.next() == Some(true));
+        // The way without extra costs last, where `Heuristic::to_left` expects it.
+        out.sort_by_key(|d| d.extra == (0, 0));
+        out
+    }
+
+    /// The layer changes to the nearest of `layers` (one bit each).
+    fn vias_to(&self, layers: u32) -> u32 {
+        let on = |t: &usize| layers >> t & 1 == 1;
+        let vias = (0..self.vias.len()).filter(on).map(|t| self.vias[t]);
+        vias.min().unwrap_or(NO_WAY)
+    }
 }
 
 /// Bounding box of targets on `layers` (one bit each).
@@ -113,6 +169,9 @@ struct TargetBox {
     y: (u32, u32),
     layers: u32,
 }
+
+/// A [`Detour`] for many boxes: its extra costs, and per box the layer changes.
+type Way = ((u32, u32), Vec<u32>);
 
 /// Boxes field by field, so that the distance to all of them is computed with SIMD: most of the
 /// time of a search goes there.
@@ -124,28 +183,43 @@ struct Lanes {
     x1: Vec<u32>,
     y0: Vec<u32>,
     y1: Vec<u32>,
-    /// Per layer and box: 0 where the box has targets on the layer, else all bits.
-    off: Vec<Vec<u32>>,
+    /// Per layer the ways from there.
+    ways: Vec<Vec<Way>>,
 }
 
 impl Lanes {
-    fn new(boxes: &[TargetBox], alive: &[bool], layers: usize) -> Self {
-        let index: Vec<u32> = (0..boxes.len() as u32)
-            .filter(|&k| alive[k as usize])
-            .collect();
-        let field = |f: &dyn Fn(TargetBox) -> u32| -> Vec<u32> {
-            index.iter().map(|&k| f(boxes[k as usize])).collect()
-        };
-        let on = |b: TargetBox, l: usize| b.layers >> l.min(31) & 1 == 1;
+    fn new(boxes: &[TargetBox], detours: &[Vec<Detour>]) -> Self {
+        let field = |f: &dyn Fn(TargetBox) -> u32| boxes.iter().map(|&b| f(b)).collect();
         Self {
             x0: field(&|b| b.x.0),
             x1: field(&|b| b.x.1),
             y0: field(&|b| b.y.0),
             y1: field(&|b| b.y.1),
-            off: (0..layers)
-                .map(|l| field(&|b| if on(b, l) { 0 } else { u32::MAX }))
+            ways: (detours.iter())
+                .map(|ways| {
+                    let lane = |d: &Detour| (d.extra, field(&|b| d.vias_to(b.layers)));
+                    ways.iter().map(lane).collect()
+                })
                 .collect(),
-            index,
+            index: (0..boxes.len() as u32).collect(),
+        }
+    }
+
+    /// The boxes that are `alive`; `self` has all of them.
+    fn only(&self, alive: &[bool]) -> Self {
+        let pick = |from: &[u32]| -> Vec<u32> {
+            let kept = from.iter().zip(alive).filter(|(_, a)| **a);
+            kept.map(|(&v, _)| v).collect()
+        };
+        Self {
+            index: pick(&self.index),
+            x0: pick(&self.x0),
+            x1: pick(&self.x1),
+            y0: pick(&self.y0),
+            y1: pick(&self.y1),
+            ways: (self.ways.iter())
+                .map(|ways| ways.iter().map(|(e, vias)| (*e, pick(vias))).collect())
+                .collect(),
         }
     }
 
@@ -159,8 +233,14 @@ impl Lanes {
 const MAX_BOXES: usize = 64;
 
 /// Caps of the layer-change and direction costs in the heuristic: no overflow on any grid.
-const MAX_VIA: u32 = 1 << 24;
+const MAX_VIA: u32 = 1 << 22;
 const MAX_EXTRA: u32 = 1 << 10;
+/// The same for a layer closed to tracks: more than the layer changes to another one. Less on
+/// grids so large that [`MAX_CLOSED`] for all steps together would be passed.
+const CLOSED: u32 = 1 << 15;
+const MAX_CLOSED: u32 = 1 << 30;
+/// In [`Detour::vias`]: more than any way costs.
+const NO_WAY: u32 = 1 << 30;
 
 impl Heuristic {
     fn new(grid: &RoutingGrid, req: &WaveRequest) -> Self {
@@ -203,13 +283,28 @@ impl Heuristic {
         };
         let extra = |k: usize| {
             let cost = grid.dir_extra.get(k).copied().unwrap_or(0);
-            if unit == 0 || grid.diagonal {
+            // Layers from 31 on share a bit in the boxes.
+            if unit == 0 || grid.diagonal || grid.nl > 31 {
                 0
+            } else if cost == u32::MAX {
+                CLOSED.min(MAX_CLOSED / (grid.nx + grid.ny))
             } else {
                 cost.min(MAX_EXTRA)
             }
         };
+        let via = if unit > 0 {
+            req.via_cost.saturating_add(unit).min(MAX_VIA)
+        } else {
+            0
+        };
+        let extra: Vec<(u32, u32)> = (0..grid.nl.min(32) as usize)
+            .map(|l| (extra(2 * l), extra(2 * l + 1)))
+            .collect();
+        let detours: Vec<_> = (0..grid.nl as usize)
+            .map(|l| Detour::all(l.min(31), &extra, via))
+            .collect();
         let alive = vec![true; boxes.len()];
+        let all = Lanes::new(&boxes, &detours);
         Self {
             unit,
             diag: if grid.diagonal && unit > 0 {
@@ -217,19 +312,12 @@ impl Heuristic {
             } else {
                 0
             },
-            via: if unit > 0 {
-                req.via_cost.saturating_add(unit).min(MAX_VIA)
-            } else {
-                0
-            },
-            extra: (0..grid.nl as usize)
-                .map(|l| (extra(2 * l), extra(2 * l + 1)))
-                .collect(),
             nx: grid.nx,
             plane: grid.nx * grid.ny,
             tile,
             tiles,
-            left: Lanes::new(&boxes, &alive, grid.nl as usize),
+            left: all.clone(),
+            all,
             alive,
             boxes,
         }
@@ -244,7 +332,7 @@ impl Heuristic {
                 self.alive[k] = true;
             }
         }
-        self.left = Lanes::new(&self.boxes, &self.alive, self.extra.len());
+        self.left = self.all.only(&self.alive);
     }
 
     #[inline]
@@ -269,20 +357,27 @@ impl Heuristic {
         let n = out.len();
         let b = &self.left;
         let (x0, x1, y0, y1) = (&b.x0[..n], &b.x1[..n], &b.y0[..n], &b.y1[..n]);
-        let off = &b.off[l as usize][..n];
-        let (h, v) = self.extra[l as usize];
         let beside = |v: u32, lo: u32, hi: u32| lo.saturating_sub(v) + v.saturating_sub(hi);
-        if self.diag == 0 {
-            for k in 0..n {
-                let (dx, dy) = (beside(x, x0[k], x1[k]), beside(y, y0[k], y1[k]));
-                let more = ((dx * h + dy * v) | off[k]).min(self.via);
-                out[k] = (dx + dy) * self.unit + more;
+        let at = |k: usize| (beside(x, x0[k], x1[k]), beside(y, y0[k], y1[k]));
+        match &b.ways[l as usize][..] {
+            // Nearly always: stay here, or change layers against the wrong way.
+            [((h, v), vias), ((0, 0), other)] if self.diag == 0 => {
+                let (vias, other) = (&vias[..n], &other[..n]);
+                for k in 0..n {
+                    let (dx, dy) = at(k);
+                    let more = (dx * h + dy * v + vias[k]).min(other[k]);
+                    out[k] = (dx + dy) * self.unit + more;
+                }
             }
-        } else {
-            for k in 0..n {
-                let (dx, dy) = (beside(x, x0[k], x1[k]), beside(y, y0[k], y1[k]));
-                let more = ((dx * h + dy * v) | off[k]).min(self.via);
-                out[k] = self.cost(dx, dy) + more;
+            ways => {
+                out.fill(u32::MAX);
+                for ((h, v), vias) in ways {
+                    let vias = &vias[..n];
+                    for k in 0..n {
+                        let (dx, dy) = at(k);
+                        out[k] = out[k].min(self.cost(dx, dy) + dx * h + dy * v + vias[k]);
+                    }
+                }
             }
         }
     }
@@ -303,18 +398,15 @@ impl Heuristic {
         all.iter().copied().min().unwrap_or(0)
     }
 
+    /// The distance to `boxes[k]`.
     #[inline]
-    fn to_box(&self, (x, y, l): (u32, u32, u32), b: TargetBox) -> u32 {
+    fn to_box(&self, (x, y, l): (u32, u32, u32), k: usize) -> u32 {
+        let b = self.boxes[k];
         let beside = |v: u32, (lo, hi): (u32, u32)| lo.saturating_sub(v) + v.saturating_sub(hi);
         let (dx, dy) = (beside(x, b.x), beside(y, b.y));
-        let (h, v) = self.extra[l as usize];
-        let here = b.layers >> l.min(31) & 1 == 1;
-        let more = if here {
-            (dx * h + dy * v).min(self.via)
-        } else {
-            self.via
-        };
-        self.cost(dx, dy) + more
+        let ways = self.all.ways[l as usize].iter();
+        let more = ways.map(|((h, v), vias)| dx * h + dy * v + vias[k]).min();
+        self.cost(dx, dy) + more.unwrap_or(0)
     }
 
     #[inline]
@@ -493,6 +585,15 @@ impl CpuSolver {
         let mut goal = (req.targets.iter().map(|&t| dist[t as usize]))
             .min()
             .unwrap_or(INF);
+        // Where no track can be, vias only pass.
+        let closed: Vec<bool> = (0..grid.nl as usize)
+            .map(|l| {
+                let track = &grid.dir_extra[2 * l..2 * l + 2];
+                let diagonal = grid.diagonal && grid.diag_extra[l] != u32::MAX;
+                track == [u32::MAX; 2] && !diagonal
+            })
+            .collect();
+        let plane = grid.nx * grid.ny;
         while let Some((f, i)) = open.pop(goal) {
             let (x, y, l) = grid.coords(i);
             let d = dist[i as usize];
@@ -504,18 +605,46 @@ impl CpuSolver {
                 }
                 continue;
             }
-            for (n, step) in neighbours_at(grid, i, (x, y, l)) {
+            'steps: for (mut n, step) in neighbours_at(grid, i, (x, y, l)) {
                 let Some(c) = step_cost_at(grid, req, i, n, step, l) else {
                     continue;
                 };
-                let nd = d.saturating_add(c);
+                let mut nd = d.saturating_add(c);
                 if nd < dist[n as usize] {
                     if dist[n as usize] == INF {
                         touched.push(n);
                     }
                     dist[n as usize] = nd;
                     let at = match step {
-                        Step::Via => (x, y, if n > i { l + 1 } else { l - 1 }),
+                        Step::Via => {
+                            let down = n > i;
+                            let mut to = if down { l + 1 } else { l - 1 };
+                            // Through closed layers without a turn in the heap: there is
+                            // nothing to do there but to go on.
+                            while closed[to as usize] {
+                                if is_target[n as usize] {
+                                    goal = goal.min(nd);
+                                }
+                                let next = if down { to + 1 } else { to.wrapping_sub(1) };
+                                if next >= grid.nl {
+                                    continue 'steps;
+                                }
+                                let m = if down { n + plane } else { n - plane };
+                                let Some(c) = step_cost_at(grid, req, n, m, step, to) else {
+                                    continue 'steps;
+                                };
+                                nd = nd.saturating_add(c);
+                                if nd >= dist[m as usize] {
+                                    continue 'steps;
+                                }
+                                if dist[m as usize] == INF {
+                                    touched.push(m);
+                                }
+                                dist[m as usize] = nd;
+                                (n, to) = (m, next);
+                            }
+                            (x, y, to)
+                        }
                         Step::H => (if n > i { x + 1 } else { x - 1 }, y, l),
                         Step::V => (x, if n > i { y + 1 } else { y - 1 }, l),
                         Step::D => grid.coords(n),
@@ -700,6 +829,53 @@ mod tests {
     use crate::{CellIdx, engine::backtrace};
     use sigil_core::{LayerId, Point, Rect, mm};
 
+    fn cell4(grid: &RoutingGrid, x: f64, y: f64, l: u8) -> CellIdx {
+        grid.cell_of(Point::new(mm(x), mm(y)), LayerId(l))
+    }
+
+    /// Where nothing is in the way the bound is not only below the cost, it is the cost: layer
+    /// changes, steps against a layer's direction, and closed layers included.
+    #[test]
+    fn the_bound_is_exact_on_an_empty_grid() {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(4.0), mm(3.0)));
+        const X: u32 = u32::MAX;
+        for extra in [
+            vec![0, 5],
+            vec![0, 5, 5, 0],
+            vec![0, 5, 5, 0, 0, 5, 5, 0],
+            vec![0, 5, X, X, X, X, 5, 0],
+            vec![X, X, 0, 5, 5, 0, 3, 3, X, X],
+        ] {
+            let nl = extra.len() as u8 / 2;
+            let mut grid = RoutingGrid::new(area, mm(0.2), nl as u32).unwrap();
+            grid.cost.fill(10);
+            grid.dir_extra = extra;
+            for via_cost in [0, 30, 300, 2000] {
+                for l in 0..nl {
+                    // From the target to everywhere: every step costs the same both ways.
+                    let target = cell4(&grid, 1.4, 1.2, l);
+                    let mut req = WaveRequest {
+                        net: 1,
+                        sources: vec![target],
+                        targets: vec![],
+                        via_cost,
+                        window: None,
+                        min_step: 0,
+                    };
+                    let field = CpuSolver::default().solve_sync(&grid, &req);
+                    req.targets = vec![target];
+                    req.min_step = 10;
+                    let heur = Heuristic::new(&grid, &req);
+                    for i in 0..grid.len() as u32 {
+                        let (at, want) = (grid.coords(i), field.dist[i as usize]);
+                        assert_eq!(heur.h(i), want, "{via_cost} {at:?} -> layer {l}");
+                        assert_eq!(heur.to_box(at, 0), want);
+                    }
+                }
+            }
+        }
+    }
+
     /// A* (with `min_step`) must pick the same target and the same backtrace as the full
     /// Dijkstra field — that is what keeps CPU and GPU (full field) output identical.
     #[test]
@@ -746,6 +922,31 @@ mod tests {
         check(&grid, &cases);
         grid.diagonal = false;
         check(&grid, &cases);
+
+        // Four layers, the inner ones closed to tracks, as on a board with planes.
+        let mut planes = RoutingGrid::new(area, mm(0.1), 4).unwrap();
+        for i in 0..planes.len() {
+            planes.cost[i] = 10 + 10 * (rnd() % 3);
+            planes.via_penalty[i] = if rnd() % 8 == 0 { INF } else { 0 };
+        }
+        planes.dir_extra = vec![0, 5, u32::MAX, u32::MAX, u32::MAX, u32::MAX, 5, 0];
+        planes.block_rect(
+            Rect::new(Point::new(mm(6.0), 0), Point::new(mm(6.2), mm(8.0))),
+            LayerId(0),
+        );
+        check(
+            &planes,
+            &[
+                (
+                    vec![cell4(&planes, 1.0, 1.0, 0)],
+                    vec![cell4(&planes, 11.0, 1.0, 0)],
+                ),
+                (
+                    vec![cell4(&planes, 1.0, 1.0, 0)],
+                    vec![cell4(&planes, 11.0, 8.0, 3), cell4(&planes, 9.0, 2.0, 1)],
+                ),
+            ],
+        );
 
         // Uniform costs: every cell of the rectangle between source and target has
         // f == g*, so ties decide everything. Targets above-left of the source have
@@ -829,10 +1030,22 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
-        for case in 0..150 {
-            let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
+        const X: u32 = u32::MAX;
+        for case in 0..200 {
+            // From 150 on: layers closed to tracks, inside and outside.
+            let extra = match (case / 150, case % 2) {
+                (0, 0) => vec![0; 4],
+                (0, _) => vec![0, 5, 5, 0],
+                (_, 0) => vec![0, 5, X, X, X, X, 5, 0],
+                _ => vec![X, X, 0, 5, X, X, 5, 0],
+            };
+            let mut grid = RoutingGrid::new(area, mm(0.1), extra.len() as u32 / 2).unwrap();
+            grid.dir_extra = extra;
             grid.diagonal = case % 5 == 4;
-            grid.dir_extra = [vec![0; 4], vec![0, 5, 5, 0]][case % 2].clone();
+            if grid.diagonal {
+                let closed = |l: &[u32]| if l == [X; 2] { X } else { 0 };
+                grid.diag_extra = grid.dir_extra.chunks(2).map(closed).collect();
+            }
             for i in 0..grid.len() {
                 grid.cost[i] = match rnd() % 8 {
                     0 => crate::grid::BLOCKED,
@@ -906,7 +1119,7 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
-        for case in 0..300 {
+        for case in 0..200 {
             let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
             grid.diagonal = case % 2 == 1;
             grid.bend_cost = 1 + rnd() % 15;

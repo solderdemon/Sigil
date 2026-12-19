@@ -766,4 +766,8 @@ Order matters: each step unblocks the next.
 - 2026-12-19 — The clean-up goes on to its last round when a round gains no via (ADR-0013, update). Same vias on 17 dev and 16 holdout
   boards, 4–8 % less time on the dev boards; m68k-030-cpu with planes needs 14–23 passes instead of up to 30. z80 and m68k unchanged: they
   gain in every round. m68k-030-cpu with planes is still slow (6–8 minutes on two threads, four runs at once): the first two rounds
-  take most of it, probably as every change is checked against the planes; not profiled. Next: that check.
+  take most of it, probably as every change is checked against the planes; not profiled. (It is not that check, see below.)
+- 2026-12-19 — Profiled m68k-030-cpu with planes: the check against the planes is about 2 % of the work, the A* searches are nearly all the rest. The distance
+  bound now counts all layer changes and knows closed layers, and vias pass closed layers without the heap (ADR-0015, update):
+  156 → 111 s, same copper there and on 34 boards. Learned: profile before naming a cause in this log.
+  Next: long joins in the clean-up (a few nets with searches of 0.5–1.8 M cells) and idle threads.

@@ -20,6 +20,7 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   classes name other vias than the first one route differently.
 
 ### Changed
+- Faster on boards with inner layers closed to tracks (planes), with the same results: 30 % less time on one such board (ADR-0015).
 - The clean-up skips rounds of moves that no longer gain anything (ADR-0013): less time on some boards, the same number of vias
   on the test boards.
 - Boards that do not converge are negotiated again, up to three times, for fewer open connections and more time (ADR-0012).
