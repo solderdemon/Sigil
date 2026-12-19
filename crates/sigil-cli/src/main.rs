@@ -38,8 +38,9 @@ enum Cmd {
     /// Route a board and write the result.
     Route {
         input: PathBuf,
-        /// Output file: `.ses` (Specctra session, import into KiCad) or `.json` (Sigil).
-        /// Default: <input>.ses for DSN input, <input>.routed.json otherwise.
+        /// Output file: `.ses` (Specctra session), `.kicad_pcb` (when routing a `.kicad_pcb`),
+        /// or `.json` (Sigil). Default: `<input>.ses` for DSN, `<input>.routed.kicad_pcb` for
+        /// KiCad, `<input>.routed.json` otherwise.
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[command(flatten)]
@@ -367,11 +368,23 @@ fn main() -> Result<()> {
                 eprintln!("unrouted nets: {}", names.join(" "));
             }
             let is_dsn = input.extension().is_some_and(|e| e == "dsn");
+            let is_kicad = input.extension().is_some_and(|e| e == "kicad_pcb");
             let out = output.unwrap_or_else(|| {
-                input.with_extension(if is_dsn { "ses" } else { "routed.json" })
+                if is_dsn {
+                    input.with_extension("ses")
+                } else if is_kicad {
+                    input.with_extension("routed.kicad_pcb")
+                } else {
+                    input.with_extension("routed.json")
+                }
             });
             let text = if out.extension().is_some_and(|e| e == "ses") {
                 sigil_io::specctra::to_ses(&board)
+            } else if out.extension().is_some_and(|e| e == "kicad_pcb") {
+                anyhow::ensure!(is_kicad, "writing .kicad_pcb requires a .kicad_pcb input");
+                let src = std::fs::read_to_string(&input)
+                    .with_context(|| format!("reading {}", input.display()))?;
+                sigil_io::kicad::write_pcb(&src, &board, &res.tracks, &res.vias)?
             } else {
                 sigil_io::json::to_string(&board)?
             };

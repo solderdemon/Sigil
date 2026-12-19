@@ -1,14 +1,14 @@
-//! Native KiCad `.kicad_pcb` importer (KiCad 6–10 S-expression format).
+//! Native KiCad `.kicad_pcb` importer and exporter (KiCad 6–10 S-expression format).
 //!
 //! Coordinates in `.kicad_pcb` are in millimetres, Y-down — matching `sigil-core`'s
 //! orientation directly (`mm(x)` → integer nanometres).
 //!
 //! Reads copper layers, nets, legacy net classes, `Edge.Cuts` outline and interior
-//! cutouts, footprints → pads, pre-routed `segment`s and `via`s, copper pour `zone`s
-//! (`Plane`), and rule-area keep-outs (`Keepout`).
+//! cutouts, footprints → pads (with drills), pre-routed `segment`s and `via`s, copper
+//! pour `zone`s (`Plane`), and rule-area keep-outs (`Keepout`). [`write_pcb`] writes
+//! newly routed `segment`s and `via`s back into the original `.kicad_pcb` text.
 //!
-//! TODO(phase 2): write routed `segment` / `via` back into `.kicad_pcb`, pad drills for
-//! pad-hole spacing, and `.kicad_pro` design rules.
+//! TODO(phase 2): drill offsets/slots and `.kicad_pro` design rules.
 
 use std::collections::HashMap;
 
@@ -1070,6 +1070,159 @@ fn points_bbox(pts: &[Point]) -> Option<Rect> {
     Some(r)
 }
 
+/// Write routed `tracks` and `vias` into an existing `.kicad_pcb` source string, inserting
+/// them right before the closing `)` of `(kicad_pcb …)` so footprints, zones, rules,
+/// graphics, and pre-existing copper stay untouched.
+///
+/// Matches the input file's net encoding: numeric `(net <id>)` for KiCad 6–9 files that
+/// carry a top-level `(net <id> "<name>")` table, and inline `(net "<name>")` for KiCad 10
+/// files without one.
+pub fn write_pcb(
+    src: &str,
+    board: &Board,
+    tracks: &[Track],
+    vias: &[Via],
+) -> Result<String, IoError> {
+    use std::fmt::Write;
+
+    let root = sexpr::parse(src)?;
+    if root.head() != Some("kicad_pcb") {
+        return Err(bad("expected top-level (kicad_pcb ...)"));
+    }
+    let close = src
+        .rfind(')')
+        .ok_or_else(|| bad("missing closing ')' in .kicad_pcb"))?;
+
+    let mut has_net_table = false;
+    let mut name_to_id: HashMap<String, u32> = HashMap::new();
+    for n in root.children("net") {
+        has_net_table = true;
+        if let (Some(id), Some(name)) = (n.atom(0).and_then(|s| s.parse::<u32>().ok()), n.atom(1))
+            && !name.is_empty()
+        {
+            name_to_id.insert(name.to_string(), id);
+        }
+    }
+
+    let format_net = |id: NetId| -> String {
+        let name = board.net(id).map_or("", |n| n.name.as_str());
+        if has_net_table {
+            let raw = name_to_id.get(name).copied().unwrap_or(id.0);
+            format!("(net {raw})")
+        } else {
+            format!("(net {})", quote_kicad(name))
+        }
+    };
+    let layer_name = |l: LayerId| -> &str {
+        board
+            .layers
+            .get(l.0 as usize)
+            .map_or("F.Cu", |layer| layer.name.as_str())
+    };
+
+    let mut out = String::with_capacity(src.len() + (tracks.len() + vias.len()) * 160);
+    out.push_str(&src[..close]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for (idx, t) in tracks.iter().enumerate() {
+        if t.start == t.end {
+            continue;
+        }
+        let uuid = deterministic_uuid(
+            (idx as u64) << 1,
+            t.start.x,
+            t.start.y,
+            t.end.x ^ ((t.layer.0 as i64) << 32),
+            t.end.y ^ ((t.net.0 as i64) << 32),
+        );
+        let _ = write!(
+            out,
+            "\t(segment\n\t\t(start {} {})\n\t\t(end {} {})\n\t\t(width {})\n\t\t(layer {})\n\t\t{}\n\t\t(uuid \"{uuid}\")\n\t)\n",
+            fmt_mm(t.start.x),
+            fmt_mm(t.start.y),
+            fmt_mm(t.end.x),
+            fmt_mm(t.end.y),
+            fmt_mm(t.width),
+            quote_kicad(layer_name(t.layer)),
+            format_net(t.net),
+        );
+    }
+    for (idx, v) in vias.iter().enumerate() {
+        let uuid = deterministic_uuid(
+            ((idx as u64) << 1) | 1,
+            v.at.x,
+            v.at.y,
+            v.diameter ^ ((v.from.0 as i64) << 32),
+            v.drill ^ ((v.to.0 as i64) << 32) ^ ((v.net.0 as i64) << 40),
+        );
+        let _ = write!(
+            out,
+            "\t(via\n\t\t(at {} {})\n\t\t(size {})\n\t\t(drill {})\n\t\t(layers {} {})\n\t\t{}\n\t\t(uuid \"{uuid}\")\n\t)\n",
+            fmt_mm(v.at.x),
+            fmt_mm(v.at.y),
+            fmt_mm(v.diameter),
+            fmt_mm(v.drill),
+            quote_kicad(layer_name(v.from)),
+            quote_kicad(layer_name(v.to)),
+            format_net(v.net),
+        );
+    }
+    out.push_str(&src[close..]);
+    Ok(out)
+}
+
+fn fmt_mm(v: Nm) -> String {
+    let sign = if v < 0 { "-" } else { "" };
+    let a = v.unsigned_abs();
+    let whole = a / 1_000_000;
+    let frac = a % 1_000_000;
+    if frac == 0 {
+        format!("{sign}{whole}")
+    } else {
+        let s = format!("{frac:06}");
+        let s = s.trim_end_matches('0');
+        format!("{sign}{whole}.{s}")
+    }
+}
+
+fn quote_kicad(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn deterministic_uuid(seed: u64, a: i64, b: i64, c: i64, d: i64) -> String {
+    fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let hi = mix(seed ^ mix(a as u64).rotate_left(13) ^ mix(b as u64).rotate_left(29));
+    let lo = mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15)
+        ^ mix(c as u64).rotate_left(17)
+        ^ mix(d as u64).rotate_left(41));
+    // RFC 4122 version 4, variant 1.
+    let hi = (hi & !0x0000_0000_0000_f000) | 0x0000_0000_0000_4000;
+    let lo = (lo & !0xc000_0000_0000_0000) | 0x8000_0000_0000_0000;
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        (hi >> 32) as u32,
+        ((hi >> 16) & 0xffff) as u16,
+        (hi & 0xffff) as u16,
+        (lo >> 48) as u16,
+        lo & 0x0000_ffff_ffff_ffff,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1241,5 +1394,88 @@ mod tests {
         assert_eq!(b.outline.max.x, mm(20.0));
         assert_eq!(b.outline.max.y, mm(15.0));
         assert!(b.outline.min.y <= mm(0.1));
+    }
+
+    #[test]
+    fn write_pcb_roundtrips_kicad_6_9_numeric_nets() {
+        let board = from_str(SAMPLE_PCB).unwrap();
+        let new_tracks = vec![
+            Track {
+                start: Point::new(mm(15.0), mm(11.0)),
+                end: Point::new(mm(30.0), mm(15.0)),
+                width: mm(0.25),
+                layer: LayerId(2),
+                net: NetId(1),
+            },
+            // Zero-length track must be skipped.
+            Track {
+                start: Point::new(mm(1.0), mm(1.0)),
+                end: Point::new(mm(1.0), mm(1.0)),
+                width: mm(0.25),
+                layer: LayerId(0),
+                net: NetId(1),
+            },
+        ];
+        let new_vias = vec![Via {
+            at: Point::new(mm(20.5), mm(12.25)),
+            diameter: mm(0.8),
+            drill: mm(0.4),
+            from: LayerId(0),
+            to: LayerId(2),
+            net: NetId(2),
+        }];
+        let out = write_pcb(SAMPLE_PCB, &board, &new_tracks, &new_vias).unwrap();
+        assert!(out.contains("(net 1)"), "numeric net id expected:\n{out}");
+        assert!(out.contains("(net 2)"), "numeric net id expected:\n{out}");
+
+        let reloaded = from_str(&out).unwrap();
+        // Original had 1 pre-routed track and 1 pre-routed via; we added 1 track + 1 via.
+        assert_eq!(reloaded.tracks.len(), 2);
+        assert_eq!(reloaded.vias.len(), 2);
+        assert_eq!(reloaded.tracks[1], new_tracks[0]);
+        assert_eq!(reloaded.vias[1], new_vias[0]);
+    }
+
+    #[test]
+    fn write_pcb_roundtrips_kicad_10_inline_nets() {
+        let src = r#"(kicad_pcb
+	(version 20260206)
+	(layers
+		(0 "F.Cu" signal)
+		(2 "B.Cu" signal)
+		(25 "Edge.Cuts" user)
+	)
+	(gr_rect (start 0 0) (end 20 20) (layer "Edge.Cuts"))
+	(footprint "R" (layer "F.Cu") (at 5 5)
+		(pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "/SIG\"A\""))
+		(pad "2" thru_hole circle (at 10 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net "/SIG\"A\""))
+	)
+)
+"#;
+        let board = from_str(src).unwrap();
+        let net = board.nets[0].id;
+        let new_tracks = vec![Track {
+            start: Point::new(mm(5.0), mm(5.0)),
+            end: Point::new(mm(15.0), mm(5.0)),
+            width: mm(0.2),
+            layer: LayerId(0),
+            net,
+        }];
+        let new_vias = vec![Via {
+            at: Point::new(mm(10.0), mm(5.0)),
+            diameter: mm(0.6),
+            drill: mm(0.3),
+            from: LayerId(0),
+            to: LayerId(1),
+            net,
+        }];
+        let out = write_pcb(src, &board, &new_tracks, &new_vias).unwrap();
+        assert!(
+            out.contains(r#"(net "/SIG\"A\"")"#),
+            "escaped inline net name expected:\n{out}"
+        );
+        let reloaded = from_str(&out).unwrap();
+        assert_eq!(reloaded.tracks, new_tracks);
+        assert_eq!(reloaded.vias, new_vias);
     }
 }

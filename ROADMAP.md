@@ -207,7 +207,7 @@ Order matters: each step unblocks the next.
 ## Phase 2 — Native KiCad
 
 - [x] `.kicad_pcb` import (reuse the S-expr parser): footprints, pads, zones, keep-outs, net classes
-- [ ] Write routed `segment` / `via` back into `.kicad_pcb` (no DSN/SES round-trip needed)
+- [x] Write routed `segment` / `via` back into `.kicad_pcb` (no DSN/SES round-trip needed)
 - [x] Respect pre-routed copper and complete partly routed nets (ADR-0008)
 - [ ] Routing of selected nets; rip-up of existing copper that is not locked
 - [ ] Blind/buried vias, micro-vias
@@ -841,3 +841,10 @@ Order matters: each step unblocks the next.
   outward off the rim, and `merge_in_pads` deduplicates identical stubs and merges collinear segments across points inside
   pads. Results (0 violations, 0 unconnected, 0 errors, 0 `AcuteAngle`): z80 **32 → 0 `PadEntry`** (129 vias, 9 639 →
   9 599 mm, 8 splits, 17.3 s); m68k **73 → 5 `PadEntry`** (91 vias, 27 037 → 26 994 mm, 6 splits, 55.1 s).
+- 2026-12-19 — Native KiCad `.kicad_pcb` exporter (`sigil_io::kicad::write_pcb`, Phase 2): writes newly routed
+  `segment` and `via` nodes right before the closing `)` of the original `.kicad_pcb`, preserving footprints, zones,
+  rules, graphics, and pre-existing copper untouched; matches KiCad 6–9 numeric `(net <id>)` or KiCad 10 inline
+  `(net "<name>")` encoding with exact integer-nm mm formatting and deterministic UUIDs. Wired into `sigil route`
+  (default `<input>.routed.kicad_pcb` for `.kicad_pcb` inputs). Verified with round-trip unit tests and end-to-end
+  against KiCad 10.0.8 `kicad-cli pcb drc --refill-zones` on `solderdemon_6502-handheld.kicad_pcb` (116/116 nets,
+  0 unconnected, 0 clearance/edge/keepout/hole errors, 0 warnings in 3.0 s with `--push-passes 0 --edge-clearance-mm 0.5`).
