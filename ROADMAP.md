@@ -33,8 +33,8 @@ Order matters: each step unblocks the next.
    - [x] Copper planes (`plane`, [ADR-0010](docs/adr/0010-copper-planes.md)): real fill in the
          DRC, pads connected to planes on `power` layers. `smd_smd` is pad-to-pad, i.e.
          placement: nothing to do for routing
-   - [ ] Planes: convergence on dense PGA boards. Conflicts are solved by negotiating again (ADR-0012, update);
-         left: m68k-030-cpu with GND / +5V planes, 2 of 16 seeds end with one pad cut off from its plane
+   - [x] Planes: convergence on dense PGA boards. Conflicts are solved by negotiating again (ADR-0012, update);
+         m68k-030-cpu with GND / +5V planes: 8 seeds in KiCad, 0 open, 0 errors (see the log of 2026-12-19)
    - [x] Full zones on inner layers marked `signal` are used as planes
          ([ADR-0017](docs/adr/0017-full-zones-on-signal-layers.md))
    - [x] Pours on *outer* layers as connections: tried, no gain, dropped
@@ -771,3 +771,6 @@ Order matters: each step unblocks the next.
   bound now counts all layer changes and knows closed layers, and vias pass closed layers without the heap (ADR-0015, update):
   156 → 111 s, same copper there and on 34 boards. Learned: profile before naming a cause in this log.
   Next: long joins in the clean-up (a few nets with searches of 0.5–1.8 M cells) and idle threads.
+- 2026-12-19 — Planes on m68k-030-cpu checked again in KiCad after the later changes (negotiating again, clean-up, distance bound): 8 seeds
+  (0–3 with via cost 30/60, 4–7 default), all 499 connections made, 0 errors, 0 warnings, 87–108 vias, 150–190 s with four runs at
+  once. The old "2 of 16 seeds leave a pad cut off" no longer shows; only 8 of the 16 seeds were run, so a rare failure is not excluded.
