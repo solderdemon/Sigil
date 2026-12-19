@@ -150,7 +150,7 @@ Order matters: each step unblocks the next.
    - [x] Via counts swing ±15 % with any change of tie-breaking: restarts with seeded net
          orders (`--seed`, `--attempts N`, `sigil_router::optimize`), best by
          `quality::best`, attempts in parallel threads in the CLI
-   - [ ] Restarts in the WASM API (sequential) and the desktop app
+   - [x] Restarts in the WASM API (sequential) and the desktop app
    - [x] Post-pass: merge collinear segments, remove staircases (ADR-0005)
    - [ ] Post-pass: move vias and chain ends, shove neighbours; merge collinear segments
          across points inside pads
@@ -806,3 +806,7 @@ Order matters: each step unblocks the next.
   `Threads::run` also executes one task on the calling thread instead of spawning an extra OS thread.
   `z80.dsn -a 2` on 10 cores: **74.9 s → 34.3 s** (2.2× faster), identical copper (attempt 0: 129 vias / 9 638.7 mm;
   attempt 1: 126 vias / 9 534.3 mm, DRC 0/0/0/0).
+- 2026-12-19 — Restarts in the desktop app (`sigil-desktop`): `route_board` accepts `attempts` (1/2/4/8 in the UI),
+  runs `optimize::variants` in parallel on the CPU (splitting cores across attempts and per-attempt threads without
+  oversubscribing) or sequentially on the GPU, reports completed/total attempts with shared rate-limiting, respects
+  Stop between attempts, and keeps the best result via `optimize::best`. Covered by unit tests in `sigil-desktop`.

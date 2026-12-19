@@ -194,6 +194,7 @@ $("route").addEventListener("click", async () => {
   const show = () => {
     const parts = [stopping ? "Stopping…" : update ? `${STAGES[update.stage] ?? update.stage}, pass ${update.pass + 1}` : "Starting…"];
     if (update) {
+      if (update.attempts > 1) parts.unshift(`${update.completed}/${update.attempts} done`);
       if (update.open) parts.push(`${update.open} open`);
       if (update.conflicts) parts.push(`${update.conflicts} nets in conflict`);
       parts.push(`${update.vias} vias`);
@@ -216,10 +217,16 @@ $("route").addEventListener("click", async () => {
   show();
   let message;
   try {
-    const r = await invoke("route_board", { boardJson: opened, backend: $("backend").value, onProgress });
+    const r = await invoke("route_board", {
+      boardJson: opened,
+      backend: $("backend").value,
+      attempts: Number($("attempts").value),
+      onProgress,
+    });
     board = JSON.parse(r.boardJson);
     $("save").disabled = false;
-    message = `${r.stopped ? "Stopped: " : ""}${r.routed}/${r.routed + r.failed} nets · ${r.tracks} tracks · ${r.vias} vias · ${r.backend.toUpperCase()} ${(r.millis / 1000).toFixed(1)} s`;
+    const bestOf = r.attempts > 1 ? ` · best of ${r.attempts}` : "";
+    message = `${r.stopped ? "Stopped: " : ""}${r.routed}/${r.routed + r.failed} nets · ${r.tracks} tracks · ${r.vias} vias${bestOf} · ${r.backend.toUpperCase()} ${(r.millis / 1000).toFixed(1)} s`;
     scheduleDraw();
   } catch (err) {
     $("save").disabled = saveWas;
@@ -241,6 +248,7 @@ function setRouting(on) {
   $("progress").value = 0;
   $("file").disabled = on;
   $("backend").disabled = on;
+  $("attempts").disabled = on;
   if (on) $("save").disabled = true;
 }
 
