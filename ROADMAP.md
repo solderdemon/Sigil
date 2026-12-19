@@ -42,7 +42,8 @@ Order matters: each step unblocks the next.
    - [x] EasyEDA files (`(PCB`, lengths in 10 mil although they say mil)
    - [x] EasyEDA: sessions in its own unit, 10 mil, and with its names of vias (`Board::easyeda`)
    - [x] Clean-up that goes on without a gain: on to the last round (ADR-0013, update)
-   - [ ] EasyEDA: check a session with an import there (needs the project, not only its DSN)
+   - [x] EasyEDA: check a session with an import there (EasyEDA Pro, rosco_m68k: imported without an error, the routing
+         appeared; EasyEDA's own DRC not looked at)
    - [x] Issue289 FHT-8086 (EasyEDA, 6 layers): 57 of 637 connections stay open (were 71–77). Accepted as
          a limit: lack of room, not of ways out (ADR-0018). At y = 88 mm 89 nets must cross a line with room
          for 102 tracks on six layers, Sigil gets ~80 through (11 are second crossings of one net). Freerouting
@@ -778,3 +779,8 @@ Order matters: each step unblocks the next.
   once. The old "2 of 16 seeds leave a pad cut off" no longer shows; only 8 of the 16 seeds were run, so a rare failure is not excluded.
 - 2026-12-19 — Issue289 FHT-8086 re-run (seed 0, 372 s): still 57 of 637 open, 26 nets failed, 396 vias, DRC clean. Marked as a limit of
   the board's capacity (ADR-0018) rather than tuned further: a run takes 6 minutes and a fix for one board would be fitting.
+- 2026-12-19 — A session imported into EasyEDA Pro for the first time (File → Import → Auto Router (SES); the entry is grey unless the PCB editor
+  is the active tab). rosco_m68k exported from EasyEDA Pro: Sigil closed the 2 open nets (5 unconnected → 0, 0 vias, 0.75 s), the import gave no
+  error and the tracks showed up on the board, by the user's look: not measured. Our DRC shows the same 41 violations (20 shorts) with and
+  without the session: they are in the board's own wiring, not new. Not done: EasyEDA's DRC after the import; a board with vias to see their
+  names and size there.
