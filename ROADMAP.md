@@ -72,8 +72,10 @@ Order matters: each step unblocks the next.
    - [ ] DRC: pad-hole spacing (DSN has no pad drills), typed (`smd_smd`) clearances,
          acute angles at T-junctions in the middle of a track
    - [ ] DFM: teardrops, track entry into pads (off-centre / at corners), via in pad
-   - [ ] Per-stage timings inside the router (grid build, search, footprints, emit)
-   - [ ] Criterion micro-benches for the solver
+   - [x] Per-stage timings of a route: `sigil bench` → `seconds.stages` (start, negotiation, salvage, cleanup, pushing, finish);
+         taken from the progress reports, so the router has no clock. Grid build is inside `start`, emit inside `finish`
+   - [x] Criterion micro-benches for the CPU solver (`cargo bench -p sigil-router`): full field, A*, windowed, with and without
+         a bend cost, on a synthetic grid
 3. **Model correctness for real boards** (z80 must be *routable*, not just parseable)
    - [x] Polygon outline rasterisation (edge margin is approximate); pads with rotation; THT pads on all layers
    - [x] Net-class track width/clearance in claim + emitted geometry
@@ -784,3 +786,8 @@ Order matters: each step unblocks the next.
   error and the tracks showed up on the board, by the user's look: not measured. Our DRC shows the same 41 violations (20 shorts) with and
   without the session: they are in the board's own wiring, not new. Not done: EasyEDA's DRC after the import; a board with vias to see their
   names and size there.
+- 2026-12-19 — Measurement: `sigil bench` reports where the route time went, from the progress reports (ADR-0019: the clock stays out of the
+  router), and `cargo bench -p sigil-router` has micro-benches of the CPU solver. z80 (17.6 s): pushing 15.9 s, negotiation 1.2 s, clean-up 0.3 s,
+  start 0.09 s, finish 0.04 s, so the time of one attempt (open item above) is almost all in the pushing passes. Result byte-identical to
+  before. Solver on 300×200×4 cells: full field 10.7 ms (bend cost 20.8), A* 5.2 ms (22.4), window 5.4 ms (18.3). Learned: the bend cost
+  is 2–4× the time; "start" cannot split the grid build from the first batch without a clock inside the router.

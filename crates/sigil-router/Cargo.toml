@@ -12,4 +12,9 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+criterion.workspace = true
 pollster.workspace = true
+
+[[bench]]
+name = "solver"
+harness = false

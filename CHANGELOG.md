@@ -5,6 +5,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- `sigil bench`: `seconds.stages` says where the route time went (start, negotiation, salvage, cleanup, pushing, finish). Micro-benches of the
+  CPU solver: `cargo bench -p sigil-router`.
 - Sessions for boards from EasyEDA are written in its own unit (10 mil) and with its names of vias. Board JSON: optional
   `easyeda` on such boards, which `boardToSes` needs. Rust: `Board::easyeda`.
 - Desktop: progress while routing, and a Stop button that keeps what is routed so far. Routing again starts from the board as it was opened.

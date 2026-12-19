@@ -1,9 +1,11 @@
 //! `sigil` — scriptable entry point. Everything the desktop app can do should be doable here.
 
 use std::{
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     ops::ControlFlow,
     path::PathBuf,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -19,7 +21,7 @@ use sigil_core::{
 };
 use sigil_io::Format;
 use sigil_router::{
-    CpuSolver, RouteOptions, RouteResult, Router, SweepSolver, WavefrontSolver,
+    CpuSolver, RouteOptions, RouteResult, Router, Stage, SweepSolver, WavefrontSolver,
     optimize::{self, Attempt},
     parallel,
 };
@@ -502,6 +504,7 @@ fn main() -> Result<()> {
                 report,
                 drc_s,
                 attempts,
+                stages,
             } = route_best(board, &args)?;
             let route_s = t.elapsed().as_secs_f64() - drc_s;
             let backend = args.backend;
@@ -513,6 +516,8 @@ fn main() -> Result<()> {
                     "route": route_s,
                     "drc": drc_s,
                     "total": total.elapsed().as_secs_f64(),
+                    // Where the route time went: see `StageTimes`.
+                    "stages": stages,
                 },
                 "router": {
                     "nets_routed": res.routed.len(),
@@ -678,28 +683,87 @@ impl sigil_router::parallel::Executor for Threads {
     }
 }
 
+/// Where the time of one route went, measured from the progress reports (ADR-0019: the clock
+/// is the front-end's). The time between two reports belongs to the stage of the later one,
+/// as a report comes after the work it counts.
+#[derive(Default)]
+struct StageTimes {
+    /// Until the first report: the grid, the nets' terminals and the first batch.
+    start: f64,
+    /// Seconds per stage, in the order of [`Stage`].
+    stages: [f64; 4],
+    /// After the last report: emitting, smoothing and spokes.
+    finish: f64,
+}
+
+impl StageTimes {
+    fn index(stage: Stage) -> usize {
+        match stage {
+            Stage::Negotiation => 0,
+            Stage::Salvage => 1,
+            Stage::Cleanup => 2,
+            Stage::Pushing => 3,
+        }
+    }
+
+    fn json(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        m.insert("start".into(), json!(round3(self.start)));
+        for stage in [
+            Stage::Negotiation,
+            Stage::Salvage,
+            Stage::Cleanup,
+            Stage::Pushing,
+        ] {
+            m.insert(
+                stage.name().into(),
+                json!(round3(self.stages[Self::index(stage)])),
+            );
+        }
+        m.insert("finish".into(), json!(round3(self.finish)));
+        Value::Object(m)
+    }
+}
+
 fn route(
     board: &Board,
     backend: Backend,
     options: RouteOptions,
     threads: usize,
     deadline: Option<Instant>,
-) -> Result<RouteResult> {
+) -> Result<(RouteResult, StageTimes)> {
     fn run<S: WavefrontSolver>(
-        mut router: Router<S>,
+        router: Router<S>,
         board: &Board,
         deadline: Option<Instant>,
-    ) -> Result<RouteResult> {
-        if let Some(end) = deadline {
-            router = router.with_watch(Box::new(move |_| {
-                if Instant::now() < end {
+    ) -> Result<(RouteResult, StageTimes)> {
+        let times = Rc::new(RefCell::new(StageTimes::default()));
+        let begin = Instant::now();
+        let last = Rc::new(Cell::new(begin));
+        let first = Rc::new(Cell::new(true));
+        let router = router.with_watch({
+            let (times, last) = (times.clone(), last.clone());
+            Box::new(move |p| {
+                let now = Instant::now();
+                let spent = now.duration_since(last.replace(now)).as_secs_f64();
+                let mut t = times.borrow_mut();
+                if first.replace(false) {
+                    t.start = spent;
+                } else {
+                    t.stages[StageTimes::index(p.stage)] += spent;
+                }
+                if deadline.is_none_or(|end| now < end) {
                     ControlFlow::Continue(())
                 } else {
                     ControlFlow::Break(())
                 }
-            }));
-        }
-        Ok(pollster::block_on(router.route(board))?)
+            })
+        });
+        let mut router = router;
+        let res = pollster::block_on(router.route(board))?;
+        let mut t = times.take();
+        t.finish = last.get().elapsed().as_secs_f64();
+        Ok((res, t))
     }
     match backend {
         Backend::Auto | Backend::Cpu => {
@@ -734,6 +798,8 @@ struct Routed {
     /// DRC runs count as routing time: they are part of choosing the best).
     drc_s: f64,
     attempts: Vec<Value>,
+    /// Seconds per stage of the winning attempt.
+    stages: Value,
 }
 
 /// Route `board` with `args`; with `--attempts N > 1`, N independent attempts
@@ -768,7 +834,7 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
         }
         let options = variants[i].clone();
         let t = Instant::now();
-        let res = route(&board, backend, options.clone(), threads, deadline)?;
+        let (res, stage_times) = route(&board, backend, options.clone(), threads, deadline)?;
         let route_s = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let a = Attempt::new(board.clone(), options, res);
@@ -791,6 +857,7 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
             "via_cost": o.via_cost,
             "bend_cost": o.bend_cost,
             "seconds": round3(route_s),
+            "stages": stage_times.json(),
             "vias": m.vias,
             "length_mm": round3(to_mm(m.length)),
             "bends": m.bends,
@@ -818,6 +885,7 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
         res: win.result,
         report: win.report,
         drc_s: drc_s[best],
+        stages: attempts[best]["stages"].clone(),
         attempts,
     })
 }
