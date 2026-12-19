@@ -998,4 +998,48 @@ mod tests {
         assert_eq!(plan_concurrency(10, 4, Some(2), None, true, false), (2, 1));
         assert_eq!(plan_concurrency(10, 4, None, None, false, false), (1, 1));
     }
+
+    #[test]
+    fn kicad_pcb_loads_and_routes_cleanly() {
+        let src = r#"
+(kicad_pcb (version 20240108) (generator "pcbnew")
+  (layers
+    (0 "F.Cu" signal)
+    (1 "In1.Cu" power)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user)
+  )
+  (net 0 "")
+  (net 1 "SIG1")
+  (net 2 "SIG2")
+  (net 3 "GND")
+  (gr_rect (start 0 0) (end 24 16) (layer "Edge.Cuts"))
+  (footprint "R" (layer "F.Cu") (at 5 5)
+    (property "Reference" "R1")
+    (pad "1" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+    (pad "2" smd rect (at 0 4) (size 1.0 1.0) (layers "F.Cu") (net 2 "SIG2"))
+    (pad "3" smd rect (at 0 8) (size 1.0 1.0) (layers "F.Cu") (net 3 "GND"))
+  )
+  (footprint "R" (layer "F.Cu") (at 19 5)
+    (property "Reference" "R2")
+    (pad "1" smd rect (at 0 4) (size 1.0 1.0) (layers "F.Cu") (net 1 "SIG1"))
+    (pad "2" smd rect (at 0 0) (size 1.0 1.0) (layers "F.Cu") (net 2 "SIG2"))
+    (pad "3" thru_hole circle (at 0 8) (size 1.6 1.6) (drill 0.8) (layers "*.Cu") (net 3 "GND"))
+  )
+  (zone (net 3) (net_name "GND") (layer "In1.Cu")
+    (polygon (pts (xy 1 1) (xy 23 1) (xy 23 15) (xy 1 15)))
+  )
+  (zone (net 0) (net_name "") (layer "F.Cu")
+    (keepout (tracks not_allowed) (vias allowed) (copperpour allowed))
+    (polygon (pts (xy 11 4) (xy 13 4) (xy 13 10) (xy 11 10)))
+  )
+)
+"#;
+        let mut board = sigil_io::load(Format::KicadPcb, src).unwrap();
+        let (res, _) = route(&board, Backend::Cpu, RouteOptions::default(), 2, None).unwrap();
+        assert_eq!(res.failed.len(), 0);
+        res.apply(&mut board);
+        let report = drc::check(&board);
+        assert!(report.is_clean(), "{report:#?}");
+    }
 }

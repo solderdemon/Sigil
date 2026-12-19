@@ -144,13 +144,37 @@ impl Parser<'_> {
         while let Some(c) = self.peek() {
             if c == self.quote && matches!(out.last(), None | Some(b'-')) {
                 self.bump();
-                let begin = self.i;
-                while self.peek().is_some_and(|c| c != self.quote) {
-                    self.bump();
-                }
-                out.extend_from_slice(&self.s[begin..self.i]);
-                if self.bump().is_none() {
-                    return Err(self.err("unterminated string"));
+                loop {
+                    match self.peek() {
+                        None => return Err(self.err("unterminated string")),
+                        Some(b) if b == self.quote => {
+                            self.bump();
+                            break;
+                        }
+                        Some(b'\\') => {
+                            self.bump();
+                            match self.peek() {
+                                Some(esc) if esc == self.quote || esc == b'\\' => {
+                                    out.push(esc);
+                                    self.bump();
+                                }
+                                Some(b'n') => {
+                                    out.push(b'\n');
+                                    self.bump();
+                                }
+                                Some(b't') => {
+                                    out.push(b'\t');
+                                    self.bump();
+                                }
+                                Some(_) => out.push(b'\\'),
+                                None => return Err(self.err("unterminated string")),
+                            }
+                        }
+                        Some(b) => {
+                            out.push(b);
+                            self.bump();
+                        }
+                    }
                 }
             } else if c.is_ascii_whitespace() || c == b'(' || c == b')' {
                 break;
@@ -188,5 +212,11 @@ mod tests {
             t.atoms().collect::<Vec<_>>(),
             ["J3-X1-3", "a b-c 1", "J1-x y", "", "5\"", "U 1"]
         );
+    }
+
+    #[test]
+    fn escaped_quotes_in_kicad_strings() {
+        let t = parse(r#"(property "Value" "10\" cable\\a\nb")"#).unwrap();
+        assert_eq!(t.atoms().collect::<Vec<_>>(), ["Value", "10\" cable\\a\nb"]);
     }
 }

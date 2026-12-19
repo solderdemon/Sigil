@@ -226,11 +226,14 @@ fn route_blocking(
     })
 }
 
-/// Parse a board file's text (by extension: `dsn` or `json`) into Sigil JSON.
+/// Parse a board file's text (by extension: `dsn`, `kicad_pcb`, or `json`) into Sigil JSON.
 #[tauri::command]
 fn import_board(file_name: String, text: String) -> Result<String, String> {
-    let board = if file_name.to_ascii_lowercase().ends_with(".dsn") {
+    let lower = file_name.to_ascii_lowercase();
+    let board = if lower.ends_with(".dsn") {
         sigil_io::specctra::dsn_from_str(&text)
+    } else if lower.ends_with(".kicad_pcb") {
+        sigil_io::kicad::from_str(&text)
     } else {
         sigil_io::json::from_str(&text)
     }
