@@ -5,6 +5,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Sessions for boards from EasyEDA are written in its own unit (10 mil) and with its names of vias. Board JSON: optional
+  `easyeda` on such boards, which `boardToSes` needs. Rust: `Board::easyeda`.
 - Desktop: progress while routing, and a Stop button that keeps what is routed so far. Routing again starts from the board as it was opened.
 - `routeJson` takes a third argument `on_progress`, called often with a `RouteProgress` as JSON; when it returns `false`, the route
   ends early with what is there by then (ADR-0019). New options: `pushPasses`, `seed`, `attempts`, `timeLimitMs`.
@@ -18,6 +20,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   classes name other vias than the first one route differently.
 
 ### Changed
+- Boards that do not converge are negotiated again, up to three times, for fewer open connections and more time (ADR-0012).
+  Rust: `RouteOptions::renegotiations`, CLI: `--renegotiations`; `0` gives the old result. Boards that converge route as before.
 - `routeJson` rejects options of a wrong type and unknown backends; they were ignored before.
 - Inner layers that zones fill are used as planes also when the DSN marks them `signal`
   (ADR-0017): their nets are connected to them, and other tracks mostly keep off. More vias and

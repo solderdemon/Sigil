@@ -196,6 +196,15 @@ impl<S: WavefrontSolver> Router<S> {
             &mut out,
         )
         .await?;
+        self.negotiate_again(
+            &mut grid,
+            board,
+            &mut nets,
+            &mut cong,
+            &mut workers,
+            &mut out,
+        )
+        .await?;
         self.settle_planes(
             &mut grid,
             board,
@@ -218,6 +227,43 @@ impl<S: WavefrontSolver> Router<S> {
         out.sweep = self.solver.sweep_stats();
         out.stopped = self.stopped;
         Ok(out)
+    }
+
+    /// Connections that were given up to conflicts leave gaps, and the costs remember where it
+    /// was tight: negotiate again from there, while that connects more.
+    #[allow(clippy::too_many_arguments)]
+    async fn negotiate_again(
+        &mut self,
+        grid: &mut RoutingGrid,
+        board: &Board,
+        nets: &mut [NetState],
+        cong: &mut Congestion,
+        workers: &mut [Worker],
+        out: &mut RouteResult,
+    ) -> Result<(), RouteError> {
+        let open = |nets: &[NetState]| nets.iter().map(NetState::missing).sum::<usize>();
+        let mut left = open(nets);
+        for round in 0..self.options.renegotiations {
+            if self.stopped || out.conflicts == 0 {
+                break;
+            }
+            let (before, conflicts) = (nets.to_vec(), out.conflicts);
+            // Cheap conflicts again, so that everybody can move. With the price it ended at,
+            // the nets stay where they are.
+            cong.present = self.options.present_factor;
+            cong.refresh_all(grid);
+            self.negotiate(grid, board, nets, cong, workers, out)
+                .await?;
+            let now = open(nets);
+            info!(round, left, now, "negotiated again");
+            if now >= left {
+                restore(grid, board, cong, nets, before);
+                out.conflicts = conflicts;
+                break;
+            }
+            left = now;
+        }
+        Ok(())
     }
 
     /// The clean-up, and then the planes again, for what was cut off before it.

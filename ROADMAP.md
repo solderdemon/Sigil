@@ -33,21 +33,23 @@ Order matters: each step unblocks the next.
    - [x] Copper planes (`plane`, [ADR-0010](docs/adr/0010-copper-planes.md)): real fill in the
          DRC, pads connected to planes on `power` layers. `smd_smd` is pad-to-pad, i.e.
          placement: nothing to do for routing
-   - [ ] Planes: convergence on
-         dense PGA boards (about half of the seeds leave cut-off pads or conflicts)
+   - [ ] Planes: convergence on dense PGA boards. Conflicts are solved by negotiating again (ADR-0012, update);
+         left: m68k-030-cpu with GND / +5V planes, 2 of 16 seeds end with one pad cut off from its plane
    - [x] Full zones on inner layers marked `signal` are used as planes
          ([ADR-0017](docs/adr/0017-full-zones-on-signal-layers.md))
    - [x] Pours on *outer* layers as connections: tried, no gain, dropped
          ([ADR-0017](docs/adr/0017-full-zones-on-signal-layers.md))
    - [x] EasyEDA files (`(PCB`, lengths in 10 mil although they say mil)
-   - [ ] EasyEDA: sessions in its own unit (`to_ses` writes µm), checked with an import there
-   - [ ] Issue289 FHT-8086 (EasyEDA, 6 layers): 70–80 of 637 connections stay open, ~50 s. Lack of
+   - [x] EasyEDA: sessions in its own unit, 10 mil, and with its names of vias (`Board::easyeda`)
+   - [ ] EasyEDA: check a session with an import there (needs the project, not only its DSN)
+   - [ ] Issue289 FHT-8086 (EasyEDA, 6 layers): 57 of 637 connections stay open (were 71–77). Lack of
          room, not of ways out (ADR-0018): nets would have to cross the full rows only once
    - [x] Vias keep off the holes of through-hole pads of their own net (KiCad `hole_to_hole`):
          no drills in the DSN, so the hole is taken to be as big as the pad allows
    - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
          stay bounding boxes — needed for a DRC that agrees with KiCad
-   - [ ] Pads on the back side: implemented (mirror + layer flip) but no test board has any
+   - [x] Pads on the back side: where KiCad has them, for flipped parts at six angles
+         (`scripts/gen_back_side_test.py`)
    - [x] Board → SES (`wires` + `vias` in the session format KiCad imports)
    - [x] The SES imports into KiCad 10 (z80, m68k; KiCad's DRC: see the log, 2026-12-15)
    - [x] Tests: z80 + m68k load; Freerouting's z80 SES lands on our pads (>97%); SES round-trip
@@ -753,3 +755,10 @@ Order matters: each step unblocks the next.
 - 2026-12-18 — Desktop: progress and a Stop button, over a Tauri channel, at most ten updates a second. Every route starts from the board as
   it was opened, as tracks on the board are kept: a second route after a stop would have been stuck with the half-done copper.
   Driven by a script in the real window on z80: stopped after 4 s it is complete with 175 vias, 0.2 s after the click.
+- 2026-12-19 — The open items of "Specctra in / out". Pads on the back were right all along; a board made with KiCad's own Python
+  proves it now. Sessions for EasyEDA are in its unit and with its via names, but nobody has imported one there yet. Boards that
+  do not converge are negotiated again from where they ended, with cheap conflicts (ADR-0012, update): FHT-8086 71 and 77 → 57
+  open, 150 random crowded boards 104 → 51, third-party boards hardly (most of their open connections are in the files).
+  Seen on m68k-030-cpu with planes: after 7 minutes on two threads (stopped in pass 19–22) the pushing passes had removed 5–11 of about
+  700 vias, nearly all in the first eight; moves without a gain keep it going. Next: end the clean-up when a round of passes removes
+  nothing; pads cut off from planes.

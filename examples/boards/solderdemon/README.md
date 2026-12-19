@@ -68,6 +68,7 @@ against (via count, total length, DRC).
 | 2026-12-18 | 0.1 stitches come last | **95/95** | **0 / 0 / 0 err / 0 warn** | 127 | 9 516 mm | 12.9 s | — | byte-identical on z80 and m68k (no pours), time not measured again. 18 boards with their pours in KiCad, 3 seeds: 2773 → 2524 vias |
 | 2026-12-18 | 0.1 slack falls slowly | **95/95** | **0 / 0 / 0 err / 0 warn** | 129 | 9 639 mm | 20.3 s | — | ADR-0013, update; mean over 6 seeds 129 → 120 vias. m68k default 91 vias, 27 037 mm, 59.9 s; mean over 3 seeds 103 → 94. 18 boards in KiCad: 1681 → 1556 vias |
 | 2026-12-18 | 0.1 distance bound with SIMD | **95/95** | **0 / 0 / 0 err / 0 warn** | 129 | 9 639 mm | 17.7 s | — | byte-identical on z80, m68k and 18 KiCad boards. m68k 59 → 54 s |
+| 2026-12-19 | 0.1 negotiate again | **95/95** | **0 / 0 / 0 err / 0 warn** | 129 | 9 639 mm | 17.2 s | — | ADR-0012, update; z80 and m68k (91 vias, 27 037 mm, 48 s) converge, so nothing changes. Issue289 FHT-8086, 2 seeds: 71 and 77 → 57 open connections |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

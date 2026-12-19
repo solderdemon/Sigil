@@ -40,3 +40,21 @@ causes in common:
   outlines, of which we read the first (Issue034).
 - A necked-down piece and the net's wide track can meet at 45° (a DRC warning): smoothing
   does not merge tracks of different width.
+
+## Update 2026-12-19: negotiate again
+When connections were given up to conflicts, the negotiation runs again from the salvaged routing: the
+history stays, `present` starts low again. At most `renegotiations` (3) times, and only while fewer
+connections are missing; otherwise the routing from before is put back. Boards that converge are not
+affected.
+
+- FHT-8086, 2 seeds, without the clean-up: 71 and 77 → 57 and 57 open. With `present` left where it ended the
+  nets hardly move: 63 after four rounds.
+- m68k-030-cpu with GND and +5V planes: 2 of seeds 0–7 were incomplete after a conflict, both are complete now.
+- 31 third-party boards with open connections, 2 seeds, without the clean-up: dev 639 → 637 open, holdout
+  1401 → 1400; 3 better, none worse. Most of what is open there is in the files. 150 random crowded boards, with
+  the clean-up: 104 → 51 open, 43 better, none worse.
+- "Not worse" holds for the negotiation. The clean-up connects some pieces by chance, so the end can still
+  differ by one either way.
+- Cost: up to four negotiations on boards that cannot be solved (FHT-8086: about 4× the time before the clean-up).
+- Tried and dropped: the same second try with a low `present` for pads that are cut off from a plane
+  (`settle_planes`). It helped neither of the two seeds that end that way.

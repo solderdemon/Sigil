@@ -105,3 +105,88 @@ fn freerouting_result_is_drc_clean() {
     let open = sigil_core::drc::check(&z80());
     assert!(open.unconnected > 95, "{}", open.unconnected);
 }
+
+/// Flipped footprints at all kinds of angles, against the places KiCad gives their pads
+/// (`scripts/gen_back_side_test.py`).
+#[test]
+fn pads_on_the_back_are_where_kicad_has_them() {
+    let b = specctra::dsn_from_str(include_str!("data/back-side.dsn")).unwrap();
+    let mut seen = 0;
+    for line in include_str!("data/back-side.pads.txt").lines().skip(1) {
+        let f: Vec<&str> = line.split(' ').collect();
+        let pad = b.pads.iter().find(|p| p.name.as_deref() == Some(f[0]));
+        let pad = pad.unwrap_or_else(|| panic!("no pad {}", f[0]));
+        let bb = pad.shape.bbox(pad.at);
+        let ours = [pad.at.x, pad.at.y, bb.width(), bb.height()];
+        for (i, v) in ours.into_iter().enumerate() {
+            let kicad: i64 = f[i + 1].parse().unwrap();
+            assert!((v - kicad).abs() <= 1_000, "{line}: {ours:?}");
+        }
+        let layers: Vec<&str> = pad
+            .layers
+            .iter()
+            .map(|l| b.layers[l.0 as usize].name.as_str())
+            .collect();
+        match f[5] {
+            "all" => assert_eq!(layers.len(), 4, "{line}"),
+            one => assert_eq!(layers, [one], "{line}"),
+        }
+        seen += 1;
+    }
+    assert_eq!(seen, b.pads.len());
+}
+
+/// EasyEDA reads sessions in the unit of its designs, 10 mil, and knows vias by their names.
+#[test]
+fn easyeda_session_keeps_unit_and_via_names() {
+    use sigil_core::{NetId, Track, Via};
+    let dsn = r#"(PCB ''
+      (resolution mil 1000)
+      (structure
+        (boundary (path signal 0 0 0 0 -300 300 -300 300 0 0 0))
+        (via via0 via1)
+        (rule (clear 0.6)) (rule (width 1))
+        (layer 1 (type signal)) (layer 2 (type signal)))
+      (placement (component u1 (place u1 0 0 front 0)))
+      (library
+        (image u1 (pin p 1 10 -10) (pin p 2 100 -10))
+        (padstack p (shape (circle 1 6)))
+        (padstack via0 (shape (circle 1 2.4)) (shape (circle 2 2.4)))
+        (padstack via1 (shape (circle 1 4)) (shape (circle 2 4))))
+      (network (net A (pins u1-1 u1-2))))"#;
+    let mut b = specctra::dsn_from_str(dsn).unwrap();
+    let unit = 254_000;
+    let net = NetId(1);
+    b.tracks.push(Track {
+        start: Point::new(10 * unit, 10 * unit),
+        end: Point::new(100 * unit, 10 * unit),
+        width: unit,
+        layer: sigil_core::LayerId(1),
+        net,
+    });
+    for (x, diameter) in [(10, 24 * unit / 10), (100, 4 * unit)] {
+        b.vias.push(Via {
+            at: Point::new(x * unit, 10 * unit),
+            diameter,
+            drill: diameter / 2,
+            from: sigil_core::LayerId(0),
+            to: sigil_core::LayerId(1),
+            net,
+        });
+    }
+    // The front-ends pass boards on as JSON.
+    let json = sigil_io::json::to_string(&b).unwrap();
+    let out = specctra::to_ses(&sigil_io::json::from_str(&json).unwrap());
+    assert!(out.contains("(resolution mil 1000)"), "{out}");
+    assert!(
+        out.contains("(wire (path 2 1000 10000 -10000 100000 -10000))"),
+        "{out}"
+    );
+    assert!(out.contains("(via \"via0\" 10000 -10000)"), "{out}");
+    assert!(out.contains("(via \"via1\" 100000 -10000)"), "{out}");
+    assert!(out.contains("(shape (circle 1 2400 0 0))"), "{out}");
+
+    let mut back = specctra::dsn_from_str(dsn).unwrap();
+    specctra::apply_ses(&mut back, &out).unwrap();
+    assert_eq!((&back.tracks, &back.vias), (&b.tracks, &b.vias));
+}

@@ -182,6 +182,9 @@ struct RouteArgs {
     /// Via clean-up passes after convergence (0 = off).
     #[arg(long, default_value_t = RouteOptions::default().cleanup_passes)]
     cleanup_passes: u32,
+    /// Times to negotiate again when connections were given up to conflicts (0 = off)
+    #[arg(long, default_value_t = RouteOptions::default().renegotiations)]
+    renegotiations: u32,
     /// Passes of moves that push other nets aside: to place connections that were given up
     /// and in the clean-up (0 = off).
     #[arg(long, default_value_t = RouteOptions::default().push_passes)]
@@ -281,6 +284,7 @@ impl RouteArgs {
             add_spokes: !self.no_add_spokes,
             max_iterations: self.max_iterations,
             stall_iterations: self.stall_iterations,
+            renegotiations: self.renegotiations,
             wrong_way_cost: self.wrong_way_cost,
             cleanup_passes: self.cleanup_passes,
             push_passes: self.push_passes,

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::{
     geom::{Point, Rect},
     keepout::Keepout,
@@ -192,6 +194,21 @@ pub struct Board {
     pub vias: Vec<Via>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub rules: DesignRules,
+    /// Set if the board came from EasyEDA, which wants its session written differently.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub easyeda: Option<EasyEda>,
+}
+
+/// What a session for EasyEDA needs besides the routing: lengths are in units of 10 mil, and
+/// vias are called what they are called in the design.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub struct EasyEda {
+    /// The round padstacks of the design that are vias, by name.
+    pub vias: BTreeMap<String, ViaSize>,
 }
 
 impl Board {

@@ -34,6 +34,10 @@ pub struct RouteOptions {
     /// Stop earlier when the number of nets in conflict has had no new low for this many
     /// iterations.
     pub stall_iterations: u32,
+    /// How often to negotiate again, from the routing and the costs of the last time, when
+    /// connections had to be given up to conflicts; ends when that connects no more.
+    /// Boards that converge are not affected.
+    pub renegotiations: u32,
     /// Initial weight of present congestion.
     pub present_factor: f32,
     /// Multiplier applied to `present_factor` after every iteration.
@@ -128,6 +132,7 @@ impl Default for RouteOptions {
             add_spokes: true,
             max_iterations: 200,
             stall_iterations: 40,
+            renegotiations: 3,
             present_factor: 0.5,
             present_growth: 1.5,
             present_max: 300.0,

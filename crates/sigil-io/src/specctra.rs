@@ -13,8 +13,8 @@
 use std::collections::HashMap;
 
 use sigil_core::{
-    Board, DesignRules, Keepout, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape, Plane,
-    Point, Rect, Track, Via, ViaSize,
+    Board, DesignRules, EasyEda, Keepout, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape,
+    Plane, Point, Rect, Track, Via, ViaSize,
 };
 
 use crate::{
@@ -40,6 +40,10 @@ fn unit_nm(unit: &str) -> Option<f64> {
         _ => return None,
     })
 }
+
+/// EasyEDA says `mil` in its files but counts in its own unit, 10 mil: a via is "2.4" wide, a
+/// board "325". It reads sessions the same way.
+const EASYEDA_UNITS_PER_MIL: f64 = 10.0;
 
 fn num(s: Option<&str>) -> Result<f64, IoError> {
     let s = s.ok_or_else(|| bad("missing number"))?;
@@ -174,10 +178,8 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         .unwrap_or("um");
     let mut nm = unit_nm(unit).ok_or_else(|| bad(format!("unknown unit {unit}")))?;
     if easyeda && unit.eq_ignore_ascii_case("mil") {
-        // It says mil but counts in its own unit, 10 mil: a via is "2.4" wide, a board "325".
-        // TODO(phase 1): EasyEDA reads a session in that unit, too; `to_ses` writes µm.
         tracing::info!("EasyEDA file: lengths are in units of 10 mil");
-        nm *= 10.0;
+        nm *= EASYEDA_UNITS_PER_MIL;
     }
     let frame = Frame { nm };
 
@@ -318,6 +320,17 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         }
     }
     board.rules = rules;
+    if easyeda {
+        let names = structure.children("via").flat_map(|v| v.atoms());
+        let vias = names.filter_map(|name| {
+            let &(diameter, drill) = ctx.vias.get(name)?;
+            let drill = drill.unwrap_or(diameter / 2);
+            Some((name.to_string(), ViaSize { diameter, drill }))
+        });
+        board.easyeda = Some(EasyEda {
+            vias: vias.collect(),
+        });
+    }
 
     // Placement → pads.
     let mut pad_by_name: HashMap<String, usize> = HashMap::new();
@@ -885,7 +898,11 @@ pub fn apply_ses(board: &mut Board, src: &str) -> Result<usize, IoError> {
         .child("resolution")
         .ok_or_else(|| bad("missing (resolution)"))?;
     let per_unit = num(res.atom(1))?;
-    let nm = unit_nm(res.atom(0).unwrap_or("um")).ok_or_else(|| bad("unknown unit"))?;
+    let unit = res.atom(0).unwrap_or("um");
+    let mut nm = unit_nm(unit).ok_or_else(|| bad("unknown unit"))?;
+    if board.easyeda.is_some() && unit.eq_ignore_ascii_case("mil") {
+        nm *= EASYEDA_UNITS_PER_MIL;
+    }
     let frame = Frame { nm: nm / per_unit };
     let ctx = Ctx {
         frame,
@@ -916,12 +933,15 @@ pub fn apply_ses(board: &mut Board, src: &str) -> Result<usize, IoError> {
 }
 
 /// Write the board's tracks and vias as a Specctra session KiCad can import
-/// (Pcbnew: File → Import → Specctra Session).
+/// (Pcbnew: File → Import → Specctra Session). For a board from EasyEDA: in the unit and with
+/// the names of vias of its DSN, as Freerouting does.
 pub fn to_ses(board: &Board) -> String {
     use std::fmt::Write;
-    // (resolution um 10): 1 unit = 0.1 µm = 100 nm.
-    const NM_PER_UNIT: f64 = 100.0;
-    let c = |v: Nm| (v as f64 / NM_PER_UNIT).round() as i64;
+    let (resolution, nm_per_unit) = match board.easyeda {
+        Some(_) => ("mil 1000", 25_400.0 * EASYEDA_UNITS_PER_MIL / 1000.0),
+        None => ("um 10", 100.0),
+    };
+    let c = |v: Nm| (v as f64 / nm_per_unit).round() as i64;
     let q = |s: &str| format!("\"{}\"", s.replace('"', ""));
     let layer_name = |l: LayerId| {
         board
@@ -932,6 +952,11 @@ pub fn to_ses(board: &Board) -> String {
     };
     let r = &board.rules;
     let via_name = |(diameter, drill): (Nm, Nm)| {
+        let known = board.easyeda.iter().flat_map(|e| &e.vias);
+        let size = ViaSize { diameter, drill };
+        if let Some((name, _)) = known.into_iter().find(|&(_, &v)| v == size) {
+            return name.clone();
+        }
         format!(
             "Via[0-{}]_{}:{}_um",
             board.layers.len().saturating_sub(1),
@@ -951,7 +976,7 @@ pub fn to_ses(board: &Board) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
-        "(session {}\n  (base_design {})\n  (routes\n    (resolution um 10)",
+        "(session {}\n  (base_design {})\n  (routes\n    (resolution {resolution})",
         q(name),
         q(name)
     );

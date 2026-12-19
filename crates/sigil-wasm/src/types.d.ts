@@ -78,6 +78,8 @@ export interface Board {
   tracks?: Track[];
   vias?: Via[];
   rules?: DesignRules;
+  /** Set for boards from EasyEDA: keep it, `boardToSes` needs it. Vias by name in the design. */
+  easyeda?: { vias: Record<string, { diameter: number; drill: number }> };
 }
 
 /** Second argument of `routeJson`, as JSON. */

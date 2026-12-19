@@ -15,7 +15,7 @@ pub mod rules;
 pub mod thermal;
 pub mod units;
 
-pub use board::{Board, Layer, LayerId, LayerKind, Net, NetId, Pad, PadShape, Track, Via};
+pub use board::{Board, EasyEda, Layer, LayerId, LayerKind, Net, NetId, Pad, PadShape, Track, Via};
 pub use geom::{Point, Rect, point_in_polygon, point_segment_distance, segment_distance};
 pub use keepout::Keepout;
 pub use plane::{Fill, Plane};

@@ -80,7 +80,8 @@ centre line in someone else's track footprint and no via in someone else's via f
 If it does not converge, `salvage` takes out single connections until no conflict is left
 and searches them again with all other copper as walls; pads that cannot be reached are left
 out and the rest of their net is routed ([ADR-0012](adr/0012-incomplete-routings.md)). What is
-still missing may push other nets aside (`shove`, below).
+still missing may push other nets aside (`shove`, below). Then the whole negotiation runs again from
+there, up to `renegotiations` times, while that connects more.
 
 Via clean-up (after that): `present` is raised to the cap so foreign footprints are
 effectively walls; each net with vias (most first) is rerouted with `cleanup_via_cost` and

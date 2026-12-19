@@ -1173,6 +1173,47 @@ fn an_unsolvable_conflict_costs_one_connection() {
     assert_open(&b, options, &[failed], 1);
 }
 
+/// Crowded boards that do not converge: negotiating again never connects less, and on some of
+/// them more.
+#[test]
+fn negotiating_again_connects_more() {
+    let (mut gained, mut open_once) = (0, 0);
+    for variant in 1..=12u64 {
+        let mut b = board(1);
+        b.nets = (1..=11)
+            .map(|n| Net::new(NetId(n), format!("N{n}")))
+            .collect();
+        // One pad per field of a 5 x 5 raster, in a pseudo-random order.
+        let mut fields: Vec<u64> = (0..25).collect();
+        fields.sort_by_key(|&f| (variant * 7919 + f * 104_729).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        for (i, f) in fields.into_iter().take(22).enumerate() {
+            let (x, y) = (2.0 + 4.0 * (f % 5) as f64, 2.0 + 4.0 * (f / 5) as f64);
+            b.pads.push(pad(x, y, i as u32 / 2 + 1, 0));
+        }
+        let open = |renegotiations| {
+            let options = RouteOptions {
+                renegotiations,
+                stall_iterations: 5,
+                push_passes: 0,
+                // It happens to connect some, too, and not the same ones.
+                cleanup_passes: 0,
+                ..Default::default()
+            };
+            let res = route(&b, options);
+            let mut routed = b.clone();
+            res.apply(&mut routed);
+            let r = drc::check(&routed);
+            assert!(r.violations.is_empty() && r.errors() == 0, "{r:#?}");
+            r.unconnected
+        };
+        let (once, again) = (open(0), open(3));
+        assert!(again <= once, "board {variant}: {once} -> {again}");
+        gained += once - again;
+        open_once += once;
+    }
+    assert!(gained > 0, "{open_once} open");
+}
+
 /// 0.4 mm pitch, 0.2 mm pins, track and clearance: no room to spare, so the jogs of a row
 /// fit next to each other only in one order (ADR-0009). A net with wide tracks is necked
 /// down at its pins and only there.
