@@ -121,7 +121,12 @@ impl Fill {
         // something. `reach`: the pen moves on straight lines between samples, so these
         // keep a little more than the distance itself (as `RoutingGrid::track_keepout`).
         let mut open = vec![false; (fill.nx * fill.ny) as usize];
-        fill.add_inside(&mut open, plane.rings());
+        fill.add_inside(&mut open, std::iter::once(&plane.outline));
+        for hole in &plane.holes {
+            let mut in_hole = vec![false; open.len()];
+            fill.add_inside(&mut in_hole, std::iter::once(hole));
+            open.iter_mut().zip(in_hole).for_each(|(o, h)| *o &= !h);
+        }
         if board.boundary.len() >= 3 {
             let mut on_board = vec![false; open.len()];
             fill.add_inside(&mut on_board, std::iter::once(&board.boundary));

@@ -818,9 +818,11 @@ Order matters: each step unblocks the next.
   0 `ViaInPad`, Sigil (`--push-passes 0`) has 14 `PadEntry` / 0 `ViaInPad`. Teardrops wait for native `.kicad_pcb`
   (not representable in Specctra SES).
 - 2026-12-19 — Native KiCad `.kicad_pcb` importer (`sigil_io::kicad`, Phase 2): reads copper layers (including
-  `*.Cu` / `F&B.Cu` wildcards), nets, legacy `(net_class …)` rules, `Edge.Cuts` outline and interior cutouts
-  (`gr_line`, `gr_arc`, `gr_rect`, `gr_poly`, `gr_circle`), footprints → pads (with KiCad Y-down rotation,
-  `circle`/`rect`/`oval`/`roundrect`, and `np_thru_hole` cutouts), pre-routed `segment`s and `via`s, copper pour
-  `zone`s (`Plane` + `plane_clearance` / `thermal_gap`), and keep-out zones; also added `\"` / `\\` string escaping
-  to `sexpr` and wired `.kicad_pcb` into the desktop app (CLI already dispatched via `Format::KicadPcb`). End-to-end
-  test routes a 3-layer `.kicad_pcb` with a power plane and keep-out cleanly (0 DRC errors, 0 unconnected).
+  `*.Cu` / `F&B.Cu` / `In*.Cu` wildcards), KiCad 6–9 `(net id "name")` tables and KiCad 10 inline `(net "name")`
+  references without a top-level net table, legacy `(net_class …)` rules, `Edge.Cuts` outline and interior cutouts
+  (`gr_*` and footprint `fp_*` lines/arcs/rects/polygons/circles), footprints → pads (with KiCad Y-down rotation,
+  `circle`/`rect`/`oval`/`roundrect`, and `np_thru_hole` cutouts), pre-routed `segment`s, `arc`s and `via`s
+  (net-less copper kept as obstacles), copper pour `zone`s (`Plane` + `plane_clearance` / `thermal_gap`), and
+  keep-out / `copperpour not_allowed` rule areas (punching subtracted windows in `Plane::holes`); also added
+  `\"` / `\\` string escaping to `sexpr` and wired `.kicad_pcb` into the desktop app. Verified against real KiCad 10
+  output (`back-side.kicad_pcb` vs `back-side.pads.txt`: all 48 front/back rotated pads and 4 inline nets match).

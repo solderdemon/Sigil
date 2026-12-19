@@ -60,11 +60,12 @@ fn rotate_kicad(p: (f64, f64), deg: f64) -> (f64, f64) {
     (p.0 * c + p.1 * s, -p.0 * s + p.1 * c)
 }
 
-/// Layer lookup with KiCad wildcard expansion (`*.Cu`, `F&B.Cu`).
+/// Layer lookup with KiCad wildcard expansion (`*.Cu`, `F&B.Cu`, `In*.Cu`).
 struct LayerMap {
     by_name: HashMap<String, LayerId>,
     all_copper: Vec<LayerId>,
     outer: Vec<LayerId>,
+    inner: Vec<LayerId>,
 }
 
 impl LayerMap {
@@ -80,10 +81,16 @@ impl LayerMap {
         {
             outer.push(last.id);
         }
+        let inner = if layers.len() > 2 {
+            layers[1..layers.len() - 1].iter().map(|l| l.id).collect()
+        } else {
+            Vec::new()
+        };
         Self {
             by_name,
             all_copper,
             outer,
+            inner,
         }
     }
 
@@ -97,6 +104,7 @@ impl LayerMap {
             match name {
                 "*.Cu" => out.extend_from_slice(&self.all_copper),
                 "F&B.Cu" => out.extend_from_slice(&self.outer),
+                "In*.Cu" => out.extend_from_slice(&self.inner),
                 other => {
                     if let Some(id) = self.get(other) {
                         out.push(id);
@@ -108,6 +116,120 @@ impl LayerMap {
         out.dedup();
         out
     }
+}
+
+/// Net lookup unifying KiCad 6–9 (top-level `(net <id> "<name>")` table, numeric IDs on
+/// copper) and KiCad 10 (no top-level table; items carry `(net "<name>")` directly).
+struct NetTable {
+    has_table: bool,
+    by_id: HashMap<u32, NetId>,
+    by_name: HashMap<String, usize>,
+    next_id: u32,
+}
+
+impl NetTable {
+    fn from_root(root: &Sexpr, board: &mut Board) -> Self {
+        let mut table = Self {
+            has_table: false,
+            by_id: HashMap::new(),
+            by_name: HashMap::new(),
+            next_id: 1,
+        };
+        for n in root.children("net") {
+            table.has_table = true;
+            let Some(raw_id) = n.atom(0).and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            table.next_id = table.next_id.max(raw_id.saturating_add(1));
+            if raw_id == 0 {
+                continue;
+            }
+            let name = n.atom(1).unwrap_or("").to_string();
+            let id = NetId(raw_id);
+            let idx = board.nets.len();
+            table.by_id.insert(raw_id, id);
+            if !name.is_empty() {
+                table.by_name.insert(name.clone(), idx);
+            }
+            board.nets.push(Net::new(id, name));
+        }
+        table
+    }
+
+    fn intern_name(&mut self, name: &str, board: &mut Board) -> Option<NetId> {
+        if name.is_empty() {
+            return None;
+        }
+        if let Some(&idx) = self.by_name.get(name) {
+            return Some(board.nets[idx].id);
+        }
+        let id = NetId(self.next_id);
+        self.next_id += 1;
+        let idx = board.nets.len();
+        self.by_name.insert(name.to_string(), idx);
+        self.by_id.insert(id.0, id);
+        board.nets.push(Net::new(id, name));
+        Some(id)
+    }
+
+    fn resolve(
+        &mut self,
+        net_node: Option<&Sexpr>,
+        fallback_name: Option<&str>,
+        board: &mut Board,
+    ) -> Option<NetId> {
+        if self.has_table {
+            if let Some(tok) = net_node.and_then(|n| n.atom(0)) {
+                if let Ok(raw_id) = tok.parse::<u32>() {
+                    if raw_id == 0 {
+                        return None;
+                    }
+                    if let Some(&id) = self.by_id.get(&raw_id) {
+                        return Some(id);
+                    }
+                    let name = net_node
+                        .and_then(|n| n.atom(1))
+                        .or(fallback_name)
+                        .unwrap_or("");
+                    let id = NetId(raw_id);
+                    self.next_id = self.next_id.max(raw_id.saturating_add(1));
+                    let idx = board.nets.len();
+                    self.by_id.insert(raw_id, id);
+                    if !name.is_empty() {
+                        self.by_name.insert(name.to_string(), idx);
+                    }
+                    board.nets.push(Net::new(id, name));
+                    return Some(id);
+                }
+                return self.intern_name(tok, board);
+            }
+            fallback_name.and_then(|name| self.intern_name(name, board))
+        } else {
+            let name = net_node.and_then(|n| n.atom(0)).or(fallback_name)?;
+            self.intern_name(name, board)
+        }
+    }
+}
+
+/// Raw `Edge.Cuts` loops and open segments collected from the board and its footprints.
+#[derive(Default)]
+struct EdgeCuts {
+    loops: Vec<Vec<Point>>,
+    segments: Vec<Vec<Point>>,
+}
+
+impl EdgeCuts {
+    fn into_loops(mut self) -> Vec<Vec<Point>> {
+        self.loops.extend(chain_segments(self.segments));
+        self.loops
+    }
+}
+
+/// Rule-area cutouts that forbid copper pours (`copperpour not_allowed`) and punch windows
+/// in overlapping [`Plane`]s.
+struct PourCutout {
+    layers: Vec<LayerId>,
+    outline: Vec<Point>,
 }
 
 /// Parse a KiCad `.kicad_pcb` file into a [`Board`].
@@ -151,88 +273,44 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
     }
     let layer_map = LayerMap::from_board(&board.layers);
 
-    // 2. Nets.
-    let mut net_by_name: HashMap<String, usize> = HashMap::new();
-    for n in root.children("net") {
-        let Some(id) = n.atom(0).and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if id == 0 {
-            continue;
-        }
-        let name = n.atom(1).unwrap_or("").to_string();
-        let idx = board.nets.len();
-        net_by_name.insert(name.clone(), idx);
-        board.nets.push(Net::new(NetId(id), name));
-    }
+    // 2. Nets (KiCad 6–9 top-level table if present; KiCad 10 discovers nets inline).
+    let mut nets = NetTable::from_root(&root, &mut board);
 
-    // 3. Legacy KiCad 5/6 `(net_class ...)` rules (if present).
-    for nc in root.children("net_class") {
-        let name = nc.atom(0).unwrap_or("");
-        let clearance = nc
-            .child("clearance")
-            .and_then(|c| num(c, 0))
-            .filter(|&v| v > 0.0)
-            .map(mm);
-        let trace_width = nc
-            .child("trace_width")
-            .and_then(|c| num(c, 0))
-            .filter(|&v| v > 0.0)
-            .map(mm);
-        let via_dia = nc
-            .child("via_dia")
-            .and_then(|c| num(c, 0))
-            .filter(|&v| v > 0.0)
-            .map(mm);
-        let via_drill = nc
-            .child("via_drill")
-            .and_then(|c| num(c, 0))
-            .filter(|&v| v > 0.0)
-            .map(mm);
+    // 3. Default rules from legacy KiCad 5/6 `(net_class "Default" ...)` (before reading vias
+    //    that may omit explicit sizes); per-net class overrides are applied once all nets exist.
+    apply_default_net_class(&root, &mut board);
 
-        if name == "Default" {
-            if let Some(c) = clearance {
-                board.rules.clearance = c;
-            }
-            if let Some(w) = trace_width {
-                board.rules.track_width = w;
-            }
-            if let Some(d) = via_dia {
-                board.rules.via_diameter = d;
-            }
-            if let Some(d) = via_drill {
-                board.rules.via_drill = d;
-            }
-        } else {
-            let via = via_dia.map(|diameter| ViaSize {
-                diameter,
-                drill: via_drill.unwrap_or(board.rules.via_drill),
-            });
-            for add in nc.children("add_net") {
-                if let Some(net_name) = add.atom(0)
-                    && let Some(&idx) = net_by_name.get(net_name)
-                {
-                    let net = &mut board.nets[idx];
-                    if let Some(w) = trace_width {
-                        net.track_width = Some(w);
-                    }
-                    if let Some(c) = clearance {
-                        net.clearance = Some(c);
-                    }
-                    if let Some(v) = via {
-                        net.via = Some(v);
-                    }
-                }
-            }
-        }
-    }
+    // 4. Footprints (and legacy `module`) → pads, NPTH cutouts, footprint zones & Edge.Cuts.
+    let mut edge_cuts = EdgeCuts::default();
+    let mut pour_cutouts: Vec<PourCutout> = Vec::new();
+    let mut zone_clearances: Option<Nm> = None;
+    let mut zone_thermal_gaps: Option<Nm> = None;
 
-    // 4. Footprints (and legacy `module`) → pads & NPTH cutouts.
     for fp in root.children("footprint").chain(root.children("module")) {
-        parse_footprint(fp, &layer_map, &mut board);
+        parse_footprint(
+            fp,
+            &layer_map,
+            &mut nets,
+            &mut edge_cuts,
+            &mut pour_cutouts,
+            &mut zone_clearances,
+            &mut zone_thermal_gaps,
+            &mut board,
+        );
     }
 
-    // 5. Pre-routed copper: segments and vias.
+    // 5. Pre-routed copper: segments, arcs and vias. Net-less copper becomes a keep-out
+    //    obstacle (as in `specctra`) so the router never shorts across it.
+    let obstacle = |outline: Vec<Point>, diameter: Nm, layers: Vec<LayerId>| Keepout {
+        outline,
+        holes: Vec::new(),
+        grow: diameter / 2,
+        layers,
+        tracks: true,
+        vias: true,
+        cutout: false,
+    };
+
     for seg in root.children("segment") {
         let Some(start) = seg.child("start").and_then(pt_nm) else {
             continue;
@@ -250,21 +328,55 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
         else {
             continue;
         };
-        let Some(net_id) = seg
-            .child("net")
-            .and_then(|n| n.atom(0))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&id| id > 0)
+        if let Some(net) = nets.resolve(seg.child("net"), None, &mut board) {
+            board.tracks.push(Track {
+                start,
+                end,
+                width,
+                layer,
+                net,
+            });
+        } else {
+            board
+                .keepouts
+                .push(obstacle(vec![start, end], width, vec![layer]));
+        }
+    }
+
+    for arc in root.children("arc") {
+        let (Some(start), Some(mid), Some(end)) = (
+            arc.child("start").and_then(pt_nm),
+            arc.child("mid").and_then(pt_nm),
+            arc.child("end").and_then(pt_nm),
+        ) else {
+            continue;
+        };
+        let Some(width) = arc.child("width").and_then(|w| num(w, 0)).map(mm) else {
+            continue;
+        };
+        let Some(layer) = arc
+            .child("layer")
+            .and_then(|l| l.atom(0))
+            .and_then(|name| layer_map.get(name))
         else {
             continue;
         };
-        board.tracks.push(Track {
-            start,
-            end,
-            width,
-            layer,
-            net: NetId(net_id),
-        });
+        let pts = arc_points(start, mid, end, ARC_SEGS);
+        if let Some(net) = nets.resolve(arc.child("net"), None, &mut board) {
+            for w in pts.windows(2) {
+                if w[0] != w[1] {
+                    board.tracks.push(Track {
+                        start: w[0],
+                        end: w[1],
+                        width,
+                        layer,
+                        net,
+                    });
+                }
+            }
+        } else {
+            board.keepouts.push(obstacle(pts, width, vec![layer]));
+        }
     }
 
     for v in root.children("via") {
@@ -281,14 +393,6 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
             .and_then(|d| num(d, 0))
             .map(mm)
             .unwrap_or(board.rules.via_drill);
-        let Some(net_id) = v
-            .child("net")
-            .and_then(|n| n.atom(0))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&id| id > 0)
-        else {
-            continue;
-        };
         let layers = v
             .child("layers")
             .map(|l| layer_map.resolve_list(l))
@@ -296,23 +400,67 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
         let (Some(&from), Some(&to)) = (layers.first(), layers.last()) else {
             continue;
         };
-        board.vias.push(Via {
-            at,
-            diameter,
-            drill,
-            from,
-            to,
-            net: NetId(net_id),
-        });
+        if let Some(net) = nets.resolve(v.child("net"), None, &mut board) {
+            board.vias.push(Via {
+                at,
+                diameter,
+                drill,
+                from,
+                to,
+                net,
+            });
+        } else {
+            board.keepouts.push(obstacle(vec![at], diameter, layers));
+        }
     }
 
-    // 6. Zones → keep-outs and copper planes.
+    // 6. Zones → keep-outs, pour windows and copper planes.
     for zone in root.children("zone") {
-        parse_zone(zone, &layer_map, &mut board);
+        parse_zone(
+            zone,
+            |p| Point::new(mm(p.0), mm(p.1)),
+            &layer_map,
+            &mut nets,
+            &mut pour_cutouts,
+            &mut zone_clearances,
+            &mut zone_thermal_gaps,
+            &mut board,
+        );
+    }
+    if let Some(c) = zone_clearances {
+        board.rules.plane_clearance = c;
+    }
+    if let Some(g) = zone_thermal_gaps {
+        board.rules.thermal_gap = g;
+    }
+    for cut in &pour_cutouts {
+        let Some(cut_bb) = points_bbox(&cut.outline) else {
+            continue;
+        };
+        for plane in &mut board.planes {
+            if cut.layers.contains(&plane.layer)
+                && points_bbox(&plane.outline).is_some_and(|bb| rects_overlap(bb, cut_bb))
+            {
+                plane.holes.push(cut.outline.clone());
+            }
+        }
     }
 
-    // 7. Board outline and interior cutouts from `Edge.Cuts`.
-    let loops = parse_edge_cuts(&root);
+    // 7. Per-net `(net_class ...)` rules (after all nets have been discovered).
+    apply_custom_net_classes(&root, &nets, &mut board);
+
+    // 8. Board outline and interior cutouts from `Edge.Cuts`.
+    collect_edge_cuts(
+        &root,
+        "gr_rect",
+        "gr_poly",
+        "gr_circle",
+        "gr_line",
+        "gr_arc",
+        |p| Point::new(mm(p.0), mm(p.1)),
+        &mut edge_cuts,
+    );
+    let loops = edge_cuts.into_loops();
     if !loops.is_empty() {
         let mut ranked: Vec<(f64, Vec<Point>)> = loops
             .into_iter()
@@ -356,7 +504,82 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
     Ok(board)
 }
 
-fn parse_footprint(fp: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
+fn net_class_values(nc: &Sexpr) -> (Option<Nm>, Option<Nm>, Option<Nm>, Option<Nm>) {
+    let field = |name| {
+        nc.child(name)
+            .and_then(|c| num(c, 0))
+            .filter(|&v| v > 0.0)
+            .map(mm)
+    };
+    (
+        field("clearance"),
+        field("trace_width"),
+        field("via_dia"),
+        field("via_drill"),
+    )
+}
+
+fn apply_default_net_class(root: &Sexpr, board: &mut Board) {
+    for nc in root.children("net_class") {
+        if nc.atom(0) != Some("Default") {
+            continue;
+        }
+        let (clearance, trace_width, via_dia, via_drill) = net_class_values(nc);
+        if let Some(c) = clearance {
+            board.rules.clearance = c;
+        }
+        if let Some(w) = trace_width {
+            board.rules.track_width = w;
+        }
+        if let Some(d) = via_dia {
+            board.rules.via_diameter = d;
+        }
+        if let Some(d) = via_drill {
+            board.rules.via_drill = d;
+        }
+    }
+}
+
+fn apply_custom_net_classes(root: &Sexpr, nets: &NetTable, board: &mut Board) {
+    for nc in root.children("net_class") {
+        if nc.atom(0) == Some("Default") {
+            continue;
+        }
+        let (clearance, trace_width, via_dia, via_drill) = net_class_values(nc);
+        let via = via_dia.map(|diameter| ViaSize {
+            diameter,
+            drill: via_drill.unwrap_or(board.rules.via_drill),
+        });
+        for add in nc.children("add_net") {
+            if let Some(net_name) = add.atom(0)
+                && let Some(&idx) = nets.by_name.get(net_name)
+            {
+                let net = &mut board.nets[idx];
+                if let Some(w) = trace_width {
+                    net.track_width = Some(w);
+                }
+                if let Some(c) = clearance {
+                    net.clearance = Some(c);
+                }
+                if let Some(v) = via {
+                    net.via = Some(v);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_footprint(
+    fp: &Sexpr,
+    layer_map: &LayerMap,
+    nets: &mut NetTable,
+    edge_cuts: &mut EdgeCuts,
+    pour_cutouts: &mut Vec<PourCutout>,
+    zone_clearances: &mut Option<Nm>,
+    zone_thermal_gaps: &mut Option<Nm>,
+    board: &mut Board,
+) {
     let (fx, fy, fa) = fp
         .child("at")
         .map(|a| {
@@ -367,6 +590,10 @@ fn parse_footprint(fp: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
             )
         })
         .unwrap_or((0.0, 0.0, 0.0));
+    let to_board = |p: (f64, f64)| {
+        let (rx, ry) = rotate_kicad(p, fa);
+        Point::new(mm(fx + rx), mm(fy + ry))
+    };
 
     let reference = fp
         .children("property")
@@ -394,8 +621,7 @@ fn parse_footprint(fp: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
                 )
             })
             .unwrap_or((0.0, 0.0, 0.0));
-        let (rx, ry) = rotate_kicad((px, py), fa);
-        let at = Point::new(mm(fx + rx), mm(fy + ry));
+        let at = to_board((px, py));
 
         if pad_type == "np_thru_hole" {
             if let Some(drill) = pad
@@ -433,13 +659,7 @@ fn parse_footprint(fp: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
             .unwrap_or(0.25)
             .clamp(0.0, 0.5);
         let shape = pad_shape(shape_str, w_mm, h_mm, rratio, pa);
-
-        let net = pad
-            .child("net")
-            .and_then(|n| n.atom(0))
-            .and_then(|s| s.parse::<u32>().ok())
-            .filter(|&id| id > 0)
-            .map(NetId);
+        let net = nets.resolve(pad.child("net"), None, board);
 
         let name = if !reference.is_empty() && !num_str.is_empty() {
             Some(format!("{reference}-{num_str}"))
@@ -455,6 +675,30 @@ fn parse_footprint(fp: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
             net,
         });
     }
+
+    for zone in fp.children("zone") {
+        parse_zone(
+            zone,
+            to_board,
+            layer_map,
+            nets,
+            pour_cutouts,
+            zone_clearances,
+            zone_thermal_gaps,
+            board,
+        );
+    }
+
+    collect_edge_cuts(
+        fp,
+        "fp_rect",
+        "fp_poly",
+        "fp_circle",
+        "fp_line",
+        "fp_arc",
+        to_board,
+        edge_cuts,
+    );
 }
 
 fn pad_shape(kind: &str, w_mm: f64, h_mm: f64, rratio: f64, angle_deg: f64) -> PadShape {
@@ -513,8 +757,18 @@ fn pad_shape(kind: &str, w_mm: f64, h_mm: f64, rratio: f64, angle_deg: f64) -> P
     }
 }
 
-fn parse_zone(zone: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
-    let Some(outline) = zone.child("polygon").and_then(parse_pts) else {
+#[allow(clippy::too_many_arguments)]
+fn parse_zone(
+    zone: &Sexpr,
+    map_pt: impl Fn((f64, f64)) -> Point + Copy,
+    layer_map: &LayerMap,
+    nets: &mut NetTable,
+    pour_cutouts: &mut Vec<PourCutout>,
+    zone_clearances: &mut Option<Nm>,
+    zone_thermal_gaps: &mut Option<Nm>,
+    board: &mut Board,
+) {
+    let Some(outline) = zone.child("polygon").and_then(|p| parse_pts(p, map_pt)) else {
         return;
     };
     if outline.len() < 3 {
@@ -535,26 +789,26 @@ fn parse_zone(zone: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
     if let Some(ko) = zone.child("keepout") {
         let tracks = ko.child("tracks").and_then(|t| t.atom(0)) == Some("not_allowed");
         let vias = ko.child("vias").and_then(|v| v.atom(0)) == Some("not_allowed");
+        let no_pour = ko.child("copperpour").and_then(|p| p.atom(0)) == Some("not_allowed");
         if tracks || vias {
             board.keepouts.push(Keepout {
-                outline,
+                outline: outline.clone(),
                 holes: Vec::new(),
                 grow: 0,
-                layers,
+                layers: layers.clone(),
                 tracks,
                 vias,
                 cutout: false,
             });
         }
+        if no_pour {
+            pour_cutouts.push(PourCutout { layers, outline });
+        }
         return;
     }
 
-    let Some(net_id) = zone
-        .child("net")
-        .and_then(|n| n.atom(0))
-        .and_then(|s| s.parse::<u32>().ok())
-        .filter(|&id| id > 0)
-    else {
+    let net_name = zone.child("net_name").and_then(|n| n.atom(0));
+    let Some(net) = nets.resolve(zone.child("net"), net_name, board) else {
         return;
     };
 
@@ -563,21 +817,23 @@ fn parse_zone(zone: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
         .and_then(|cp| cp.child("clearance"))
         .and_then(|c| num(c, 0))
         .filter(|&v| v > 0.0)
+        .map(mm)
     {
-        board.rules.plane_clearance = mm(c);
+        *zone_clearances = Some(zone_clearances.map_or(c, |prev| prev.max(c)));
     }
     if let Some(g) = zone
         .child("fill")
         .and_then(|f| f.child("thermal_gap"))
         .and_then(|g| num(g, 0))
         .filter(|&v| v > 0.0)
+        .map(mm)
     {
-        board.rules.thermal_gap = mm(g);
+        *zone_thermal_gaps = Some(zone_thermal_gaps.map_or(g, |prev| prev.max(g)));
     }
 
     for layer in layers {
         board.planes.push(Plane {
-            net: NetId(net_id),
+            net,
             layer,
             outline: outline.clone(),
             holes: Vec::new(),
@@ -585,13 +841,16 @@ fn parse_zone(zone: &Sexpr, layer_map: &LayerMap, board: &mut Board) {
     }
 }
 
-fn parse_pts(container: &Sexpr) -> Option<Vec<Point>> {
+fn parse_pts(container: &Sexpr, map_pt: impl Fn((f64, f64)) -> Point) -> Option<Vec<Point>> {
     let pts = container.child("pts")?;
     let mut out = Vec::new();
     for xy in pts.children("xy") {
-        if let Some(p) = pt_nm(xy) {
-            out.push(p);
+        if let Some(p) = pt_xy(xy) {
+            out.push(map_pt(p));
         }
+    }
+    if out.len() > 1 && out.first() == out.last() {
+        out.pop();
     }
     Some(out)
 }
@@ -600,67 +859,75 @@ fn is_edge_cuts(node: &Sexpr) -> bool {
     node.child("layer").and_then(|l| l.atom(0)) == Some("Edge.Cuts")
 }
 
-/// Extract closed polygon loops from top-level `Edge.Cuts` graphics.
-fn parse_edge_cuts(root: &Sexpr) -> Vec<Vec<Point>> {
-    let mut loops = Vec::new();
-    let mut segments: Vec<Vec<Point>> = Vec::new();
-
-    for rect in root.children("gr_rect").filter(|n| is_edge_cuts(n)) {
+/// Collect `Edge.Cuts` shapes from `container` (top-level `gr_*` or footprint `fp_*`).
+#[allow(clippy::too_many_arguments)]
+fn collect_edge_cuts(
+    container: &Sexpr,
+    rect_tag: &str,
+    poly_tag: &str,
+    circle_tag: &str,
+    line_tag: &str,
+    arc_tag: &str,
+    map_pt: impl Fn((f64, f64)) -> Point + Copy,
+    out: &mut EdgeCuts,
+) {
+    for rect in container.children(rect_tag).filter(|n| is_edge_cuts(n)) {
         if let (Some(a), Some(b)) = (
-            rect.child("start").and_then(pt_nm),
-            rect.child("end").and_then(pt_nm),
+            rect.child("start").and_then(pt_xy),
+            rect.child("end").and_then(pt_xy),
         ) {
-            loops.push(vec![
-                Point::new(a.x, a.y),
-                Point::new(b.x, a.y),
-                Point::new(b.x, b.y),
-                Point::new(a.x, b.y),
+            out.loops.push(vec![
+                map_pt((a.0, a.1)),
+                map_pt((b.0, a.1)),
+                map_pt((b.0, b.1)),
+                map_pt((a.0, b.1)),
             ]);
         }
     }
 
-    for poly in root.children("gr_poly").filter(|n| is_edge_cuts(n)) {
-        if let Some(pts) = parse_pts(poly)
+    for poly in container.children(poly_tag).filter(|n| is_edge_cuts(n)) {
+        if let Some(pts) = parse_pts(poly, map_pt)
             && pts.len() >= 3
         {
-            loops.push(pts);
+            out.loops.push(pts);
         }
     }
 
-    for circle in root.children("gr_circle").filter(|n| is_edge_cuts(n)) {
+    for circle in container.children(circle_tag).filter(|n| is_edge_cuts(n)) {
         if let (Some(c), Some(e)) = (
-            circle.child("center").and_then(pt_nm),
-            circle.child("end").and_then(pt_nm),
+            circle.child("center").and_then(pt_xy).map(map_pt),
+            circle.child("end").and_then(pt_xy).map(map_pt),
         ) {
             let r = ((e.x - c.x) as f64).hypot((e.y - c.y) as f64).round() as Nm;
             if r > 0 {
-                loops.push(circle_polygon(c, r, CIRCLE_SEGS));
+                out.loops.push(circle_polygon(c, r, CIRCLE_SEGS));
             }
         }
     }
 
-    for line in root.children("gr_line").filter(|n| is_edge_cuts(n)) {
+    for line in container.children(line_tag).filter(|n| is_edge_cuts(n)) {
         if let (Some(a), Some(b)) = (
-            line.child("start").and_then(pt_nm),
-            line.child("end").and_then(pt_nm),
+            line.child("start").and_then(pt_xy).map(map_pt),
+            line.child("end").and_then(pt_xy).map(map_pt),
         ) && a != b
         {
-            segments.push(vec![a, b]);
+            out.segments.push(vec![a, b]);
         }
     }
 
-    for arc in root.children("gr_arc").filter(|n| is_edge_cuts(n)) {
+    for arc in container.children(arc_tag).filter(|n| is_edge_cuts(n)) {
         if let (Some(a), Some(m), Some(b)) = (
-            arc.child("start").and_then(pt_nm),
-            arc.child("mid").and_then(pt_nm),
-            arc.child("end").and_then(pt_nm),
+            arc.child("start").and_then(pt_xy).map(map_pt),
+            arc.child("mid").and_then(pt_xy).map(map_pt),
+            arc.child("end").and_then(pt_xy).map(map_pt),
         ) {
-            segments.push(arc_points(a, m, b, ARC_SEGS));
+            out.segments.push(arc_points(a, m, b, ARC_SEGS));
         }
     }
+}
 
-    loops.extend(chain_segments(segments));
-    loops
+fn rects_overlap(a: Rect, b: Rect) -> bool {
+    a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
 }
 
 fn circle_polygon(center: Point, radius: Nm, n: usize) -> Vec<Point> {

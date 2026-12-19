@@ -5,6 +5,15 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Native KiCad `.kicad_pcb` importer (`sigil_io::kicad`, CLI, desktop app) for KiCad 6–10: copper layers (`*.Cu`, `F&B.Cu`, `In*.Cu`),
+  KiCad 6–9 net tables and KiCad 10 inline net names, legacy `(net_class …)` rules, `Edge.Cuts` outlines and cutouts (`gr_*` and `fp_*`),
+  front/back rotated footprints and pads (`circle`, `rect`, `oval`, `roundrect`, `np_thru_hole`), pre-routed `segment`s, `arc`s and `via`s
+  (with net-less copper kept as obstacles), copper pour `zone`s, and keep-out / no-pour rule areas.
+- DRC (`drcJson`, `sigil drc`, TypeScript `DrcReport`): `via_in_pad` (via drill overlapping a small SMD pad of the same net) and
+  `pad_entry` (off-centre track overhanging a pad's approach silhouette) DFM warnings; `is_clean` does not change.
+- Desktop: multi-attempt restarts (`1`/`2`/`4`/`8` in the UI, parallel on CPU without oversubscribing cores), plus a layer panel,
+  cursor-centred wheel zoom, drag pan, real pad shapes, board boundary polygons and translucent plane fills.
+- CLI: `--attempts` splits available CPU cores across parallel jobs and per-attempt `--threads` without oversubscribing.
 - DRC (`drcJson`, `sigil drc`): `acute_angle` is also reported where a track ends in the middle of another track of its net. A warning, so
   `is_clean` does not change.
 - `sigil bench`: `seconds.stages` says where the route time went (start, negotiation, salvage, cleanup, pushing, finish). Micro-benches of the
