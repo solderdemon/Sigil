@@ -50,3 +50,15 @@ post-pass). Freerouting's z80 result passes all the new checks.
 - Pad–hole spacing cannot be checked from a DSN: it carries no pad drills. It needs the
   `.kicad_pcb` importer (a later phase).
 
+## Update 2026-12-19: DFM warnings (`ViaInPad`, `PadEntry`)
+- `ViaInPad` (warning): a via whose drill overlaps a small SMD pad of its own net
+  (narrow side < 2.5 × via diameter, matching the router's `via_in_pad_cost` threshold;
+  large thermal pads and tabs are allowed).
+- `PadEntry` (warning): a track entering a pad of its own net whose centreline is offset so
+  far from the pad centre that the track width overhangs the pad's projected silhouette along
+  the approach direction (`offset + width / 2 > half_perp`). On z80: Freerouting's SES has 1
+  `PadEntry` and 0 `ViaInPad`; Sigil's default route (`--push-passes 0`) has 14 `PadEntry`
+  and 0 `ViaInPad`.
+- Teardrops cannot be represented in Specctra SES (wires and vias only) and wait for native
+  `.kicad_pcb` output.
+

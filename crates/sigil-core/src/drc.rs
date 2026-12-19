@@ -30,7 +30,9 @@
 //!   (the centre line of the thinner item does not reach the other's copper) where that
 //!   graze is the only link between two parts of a net;
 //! * warnings: vias that join fewer than two layers, tracks of a net meeting at an acute
-//!   angle (acid traps) outside pads, at an end or where a track ends in the middle of another, pads with too few thermal spokes ([`crate::thermal`]).
+//!   angle (acid traps) outside pads, at an end or where a track ends in the middle of another,
+//!   pads with too few thermal spokes ([`crate::thermal`]), via drills overlapping small SMD pads
+//!   of their own net, and tracks entering pads off-centre (overhanging the pad edge/corner).
 //!
 //! TODO(phase 1): hole-to-hole for pad drills (DSN carries no pad drills). Typed (`smd_smd`)
 //! clearances stay out on purpose: they are pad-to-pad, i.e. placement (see ADR-0007, update).
@@ -100,6 +102,10 @@ pub enum IssueKind {
     /// A pad joined to a plane of its net by fewer thermal spokes than it should: other
     /// copper is in the way of the rest (warning; an error in KiCad).
     StarvedThermal,
+    /// A via drill overlapping a small SMD pad of its own net (warning: solder wicking).
+    ViaInPad,
+    /// A track entering a pad off-centre / near a corner (warning).
+    PadEntry,
 }
 
 impl IssueKind {
@@ -107,7 +113,11 @@ impl IssueKind {
     pub fn is_error(self) -> bool {
         !matches!(
             self,
-            IssueKind::UselessVia | IssueKind::AcuteAngle | IssueKind::StarvedThermal
+            IssueKind::UselessVia
+                | IssueKind::AcuteAngle
+                | IssueKind::StarvedThermal
+                | IssueKind::ViaInPad
+                | IssueKind::PadEntry
         )
     }
 }
@@ -461,6 +471,8 @@ pub fn check(board: &Board) -> DrcReport {
     edge_issues(board, &mut issues);
     keepout_issues(board, &mut issues);
     via_issues(board, &mut issues);
+    via_in_pad_issues(board, &mut issues);
+    pad_entry_issues(board, &mut issues);
     acute_angle_issues(board, &mut issues);
     issues.sort_by_key(|i| (i.kind, i.layer, i.at.x, i.at.y));
 
@@ -620,6 +632,84 @@ fn via_issues(board: &Board, issues: &mut Vec<Issue>) {
                     at: Point::new((a.at.x + b.at.x) / 2, (a.at.y + b.at.y) / 2),
                     measured: gap.floor() as Nm,
                     required: rules.hole_to_hole,
+                });
+            }
+        }
+    }
+}
+
+/// Vias whose drill overlaps a small SMD pad of the same net (wicks solder during reflow).
+/// Large SMD pads (thermal pads, tabs: narrow side >= 2.5 * via diameter) are allowed.
+fn via_in_pad_issues(board: &Board, issues: &mut Vec<Issue>) {
+    for v in &board.vias {
+        let (lo, hi) = (v.from.0.min(v.to.0), v.from.0.max(v.to.0));
+        let drill_r = v.drill as f64 / 2.0;
+        for pad in &board.pads {
+            if pad.net != Some(v.net) || pad.layers.len() != 1 {
+                continue;
+            }
+            let layer = pad.layers[0];
+            if layer.0 < lo || layer.0 > hi {
+                continue;
+            }
+            let bb = pad.shape.bbox(pad.at);
+            if 2 * bb.width().min(bb.height()) >= 5 * v.diameter {
+                continue;
+            }
+            let d = pad.shape.distance(pad.at, v.at);
+            if d < drill_r - GAP_TOL {
+                issues.push(Issue {
+                    kind: IssueKind::ViaInPad,
+                    layer: Some(layer),
+                    net: Some(v.net),
+                    at: v.at,
+                    measured: d.floor().max(0.0) as Nm,
+                    required: v.drill / 2,
+                });
+            }
+        }
+    }
+}
+
+/// Tracks that enter a pad of their net off-centre so that the track overhangs the pad's
+/// edge/corner along its approach direction.
+fn pad_entry_issues(board: &Board, issues: &mut Vec<Issue>) {
+    for t in board.tracks.iter().filter(|t| t.start != t.end) {
+        let dx = (t.end.x - t.start.x) as f64;
+        let dy = (t.end.y - t.start.y) as f64;
+        let len = dx.hypot(dy);
+        let nx = (dy / len).abs();
+        let ny = (dx / len).abs();
+        for pad in &board.pads {
+            if pad.net != Some(t.net) || !pad.layers.contains(&t.layer) {
+                continue;
+            }
+            let ds = pad.shape.distance(pad.at, t.start);
+            let de = pad.shape.distance(pad.at, t.end);
+            let p_in = match (ds <= TOUCH_TOL, de <= TOUCH_TOL) {
+                (true, false) => t.start,
+                (false, true) => t.end,
+                _ => continue,
+            };
+            let (w, h, r) = match pad.shape {
+                PadShape::Rect { w, h } => (w as f64, h as f64, 0.0),
+                PadShape::RoundRect { w, h, r } => (w as f64, h as f64, r as f64),
+                PadShape::Circle { d } => (d as f64, d as f64, d as f64 / 2.0),
+            };
+            // Half-width of the pad projected perpendicular to the track direction.
+            let half_perp = (w / 2.0 - r) * nx + (h / 2.0 - r) * ny + r;
+            let limit = (half_perp - t.width as f64 / 2.0).max(0.0);
+            let offset = ((pad.at.x - t.start.x) as f64 * dy - (pad.at.y - t.start.y) as f64 * dx)
+                .abs()
+                / len;
+            if offset > limit + TOUCH_TOL {
+                issues.push(Issue {
+                    kind: IssueKind::PadEntry,
+                    layer: Some(t.layer),
+                    net: Some(t.net),
+                    at: p_in,
+                    measured: offset.round() as Nm,
+                    required: limit.round() as Nm,
                 });
             }
         }
@@ -1435,6 +1525,103 @@ mod tests {
         assert_eq!(r.issues[0].measured, 45_000);
         assert_eq!(r.issues[0].at, Point::new(mm(6.0), mm(2.0)));
         assert!(r.is_clean());
+    }
+
+    #[test]
+    fn via_in_small_smd_pad_is_a_warning() {
+        let mut b = board();
+        // Net 1: small SMD pad (1.0 x 1.0 mm < 2.5 * 0.6 mm) joined via B.Cu to a THT pad.
+        b.pads[0].layers = vec![LayerId(0)];
+        b.pads[0].shape = PadShape::Rect {
+            w: mm(1.0),
+            h: mm(1.0),
+        };
+        b.pads[1].layers = vec![LayerId(0), LayerId(1)];
+        b.tracks = vec![
+            Track {
+                start: Point::new(mm(2.0), mm(2.0)),
+                end: Point::new(mm(10.0), mm(2.0)),
+                width: mm(0.2),
+                layer: LayerId(1),
+                net: NetId(1),
+            },
+            track(2, 6.0, 6.0, 0),
+        ];
+        // Via right in the small SMD pad's centre → ViaInPad warning (still clean).
+        b.vias = vec![via(2.0, 2.0, 1)];
+        let r = check(&b);
+        assert_eq!(kinds(&r), vec![IssueKind::ViaInPad], "{r:#?}");
+        assert!(r.is_clean());
+
+        // Move via outside the pad so its drill clears the pad copper → no ViaInPad.
+        b.vias[0].at = Point::new(mm(3.0), mm(2.0));
+        b.tracks.push(Track {
+            start: Point::new(mm(2.0), mm(2.0)),
+            end: Point::new(mm(3.0), mm(2.0)),
+            width: mm(0.2),
+            layer: LayerId(0),
+            net: NetId(1),
+        });
+        b.tracks[0].start = Point::new(mm(3.0), mm(2.0));
+        let r = check(&b);
+        assert!(!kinds(&r).contains(&IssueKind::ViaInPad), "{r:#?}");
+
+        // Large SMD thermal pad (2.0 x 2.0 mm >= 2.5 * 0.6 mm) allows a via inside.
+        b.pads[0].shape = PadShape::Rect {
+            w: mm(2.0),
+            h: mm(2.0),
+        };
+        b.vias[0].at = Point::new(mm(2.0), mm(2.0));
+        b.tracks[0].start = Point::new(mm(2.0), mm(2.0));
+        b.tracks.pop();
+        let r = check(&b);
+        assert!(!kinds(&r).contains(&IssueKind::ViaInPad), "{r:#?}");
+    }
+
+    #[test]
+    fn off_centre_pad_entry_is_a_warning() {
+        let mut b = board();
+        b.pads[0].shape = PadShape::Rect {
+            w: mm(1.6),
+            h: mm(0.8),
+        };
+        b.tracks = vec![track(2, 6.0, 6.0, 0)];
+        // Track enters pad 0 (centre 2.0, 2.0; height 0.8 -> half 0.4; width 0.2 -> limit 0.3)
+        // horizontally at y = 2.35: overhangs the top edge (0.35 + 0.10 > 0.40).
+        b.tracks.push(Track {
+            start: Point::new(mm(2.0), mm(2.35)),
+            end: Point::new(mm(10.0), mm(2.35)),
+            width: mm(0.2),
+            layer: LayerId(0),
+            net: NetId(1),
+        });
+        let r = check(&b);
+        assert!(kinds(&r).contains(&IssueKind::PadEntry), "{r:#?}");
+        assert!(r.is_clean());
+
+        // Centred entry (y = 2.0) is clean.
+        b.tracks[1].start.y = mm(2.0);
+        b.tracks[1].end.y = mm(2.0);
+        let r = check(&b);
+        assert!(!kinds(&r).contains(&IssueKind::PadEntry), "{r:#?}");
+
+        // Perpendicular entry into the long side (x = 2.5, half-width 0.8 -> limit 0.7) is clean.
+        b.tracks[1] = Track {
+            start: Point::new(mm(2.5), mm(2.0)),
+            end: Point::new(mm(2.5), mm(4.0)),
+            width: mm(0.2),
+            layer: LayerId(0),
+            net: NetId(1),
+        };
+        b.tracks.push(Track {
+            start: Point::new(mm(2.5), mm(4.0)),
+            end: Point::new(mm(10.0), mm(2.0)),
+            width: mm(0.2),
+            layer: LayerId(0),
+            net: NetId(1),
+        });
+        let r = check(&b);
+        assert!(!kinds(&r).contains(&IssueKind::PadEntry), "{r:#?}");
     }
 
     #[test]

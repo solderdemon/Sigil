@@ -133,7 +133,8 @@ export interface DrcReport {
   issues: {
     kind:
       | "edge_clearance" | "hole_spacing" | "keepout" | "annular_ring" | "dangling_track"
-      | "weak_connection" | "useless_via" | "acute_angle" | "starved_thermal";
+      | "weak_connection" | "useless_via" | "acute_angle" | "starved_thermal"
+      | "via_in_pad" | "pad_entry";
     layer: number | null;
     net: number | null;
     at: Point;

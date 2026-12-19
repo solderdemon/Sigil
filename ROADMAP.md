@@ -72,7 +72,8 @@ Order matters: each step unblocks the next.
    - [x] DRC: acute angles at T-junctions in the middle of a track (ADR-0007, update)
    - [x] DRC: typed (`smd_smd`) clearances: left out on purpose, they are pad-to-pad (placement); see ADR-0007, update
    - [ ] DRC: pad-hole spacing: impossible from a DSN (no pad drills); needs the `.kicad_pcb` importer
-   - [ ] DFM: teardrops, track entry into pads (off-centre / at corners), via in pad
+   - [x] DFM: via in pad (`ViaInPad`) and off-centre / corner track entry into pads (`PadEntry`) as
+         DRC warnings (ADR-0007, update); teardrops cannot be exported in SES and wait for native `.kicad_pcb`
    - [x] Per-stage timings of a route: `sigil bench` → `seconds.stages` (start, negotiation, salvage, cleanup, pushing, finish);
          taken from the progress reports, so the router has no clock. Grid build is inside `start`, emit inside `finish`
    - [x] Criterion micro-benches for the CPU solver (`cargo bench -p sigil-router`): full field, A*, windowed, with and without
@@ -810,3 +811,9 @@ Order matters: each step unblocks the next.
   runs `optimize::variants` in parallel on the CPU (splitting cores across attempts and per-attempt threads without
   oversubscribing) or sequentially on the GPU, reports completed/total attempts with shared rate-limiting, respects
   Stop between attempts, and keeps the best result via `optimize::best`. Covered by unit tests in `sigil-desktop`.
+- 2026-12-19 — DFM warnings in the DRC (`ViaInPad` and `PadEntry`, ADR-0007 update; also added to `sigil drc`
+  output and `sigil-wasm` TypeScript types). `ViaInPad` flags via drills overlapping small SMD pads of the same
+  net (narrow side < 2.5 × via diameter); `PadEntry` flags tracks entering a pad so off-centre that the track
+  overhangs the pad's silhouette (`offset + width / 2 > half_perp`). On z80: Freerouting's SES has 1 `PadEntry` /
+  0 `ViaInPad`, Sigil (`--push-passes 0`) has 14 `PadEntry` / 0 `ViaInPad`. Teardrops wait for native `.kicad_pcb`
+  (not representable in Specctra SES).

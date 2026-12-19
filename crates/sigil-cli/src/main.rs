@@ -463,8 +463,14 @@ fn main() -> Result<()> {
                         IssueKind::EdgeClearance
                         | IssueKind::Keepout
                         | IssueKind::HoleSpacing
-                        | IssueKind::AnnularRing => format!(
+                        | IssueKind::AnnularRing
+                        | IssueKind::ViaInPad => format!(
                             ", {:.4} mm < {:.4} mm",
+                            to_mm(i.measured),
+                            to_mm(i.required)
+                        ),
+                        IssueKind::PadEntry => format!(
+                            ", offset {:.4} mm > {:.4} mm",
                             to_mm(i.measured),
                             to_mm(i.required)
                         ),
