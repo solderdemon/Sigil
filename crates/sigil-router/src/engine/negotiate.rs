@@ -13,7 +13,7 @@ use super::{
     search::{Search, Win},
     workers::{Worker, sync_workers},
 };
-use crate::{CellIdx, RouteError, RoutingGrid, Stage, WavefrontSolver};
+use crate::{CellIdx, RouteError, RoutingGrid, Stage, WavefrontSolver, next_grid_epoch};
 
 /// Margin (cells) around a net's terminals when grouping nets into batches.
 pub const BATCH_MARGIN: u32 = 10;
@@ -151,7 +151,23 @@ impl<S: WavefrontSolver> Router<S> {
         let lockstep = self.solver.batched();
         let mut found = Vec::with_capacity(chunk.len());
         if lockstep {
-            found = self.route_lockstep(grid, nets, cong, chunk, out).await?;
+            let search = Search {
+                via_cost: self.options.via_cost,
+                margin: None,
+                pathfinder: true,
+            };
+            found = self
+                .route_lockstep(
+                    grid,
+                    nets,
+                    cong,
+                    chunk,
+                    search,
+                    true,
+                    next_grid_epoch(),
+                    out,
+                )
+                .await?;
         }
         for &k in chunk.iter().filter(|_| !lockstep) {
             let search = Search {

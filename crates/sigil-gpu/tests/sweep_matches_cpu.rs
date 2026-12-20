@@ -244,3 +244,272 @@ fn gpu_refuses_bend_cost() {
     gpu.batched = false;
     assert!(pollster::block_on(gpu.solve(&grid, &req)).is_err());
 }
+
+/// Goal-directed bounded sweeps on the GPU must match `WindowProblem::solve_sweep` cell
+/// for cell, and pick the exact same target and backtrace as `CpuSolver`.
+#[test]
+fn bounded_gpu_sweep_equals_cpu_and_astar() {
+    let Ok(mut gpu) = pollster::block_on(GpuSolver::new()) else {
+        eprintln!("no GPU adapter — skipping");
+        return;
+    };
+    let mut rnd = rng(0x7777_4242);
+    let mut cases = Vec::new();
+    let mut problems = Vec::new();
+
+    for case in 0..64u32 {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(7.2), mm(5.4)));
+        let nl = 1 + case % 4;
+        let mut grid = RoutingGrid::new(area, mm(0.1), nl).unwrap();
+        for c in grid.cost.iter_mut() {
+            *c = match rnd() % 11 {
+                0 => u32::MAX,
+                1 => 1_000_000,
+                2..=4 => 10 + rnd() % 40,
+                _ => 10,
+            };
+        }
+        for v in grid.via_penalty.iter_mut() {
+            *v = match rnd() % 8 {
+                0 => INF,
+                1 => 200,
+                _ => 0,
+            };
+        }
+        for e in grid.dir_extra.iter_mut() {
+            *e = [0, 5, 15, u32::MAX][(rnd() % 4) as usize];
+        }
+        grid.diagonal = case % 3 == 1;
+        grid.diag_extra
+            .iter_mut()
+            .for_each(|e| *e = [0, 4, 11, u32::MAX][(rnd() % 4) as usize]);
+        let window = (case % 4 != 0).then(|| {
+            let (a, b) = (rnd() % grid.nx, rnd() % grid.nx);
+            let (c, d) = (rnd() % grid.ny, rnd() % grid.ny);
+            (a.min(b), c.min(d), a.max(b), c.max(d))
+        });
+        // Mix bounded requests (1..40 targets, incl. source==target and all-outside-window)
+        // with occasional unbounded requests in the same batch.
+        let bounded = case % 9 != 0;
+        let n_targets = if bounded {
+            1 + (rnd() % 40) as usize
+        } else {
+            0
+        };
+        let req = WaveRequest {
+            net: 0,
+            sources: (0..1 + rnd() % 4)
+                .map(|_| rnd() % grid.len() as u32)
+                .collect(),
+            via_cost: 20 + rnd() % 300,
+            targets: (0..n_targets).map(|_| rnd() % grid.len() as u32).collect(),
+            min_step: if bounded { 10 } else { 0 },
+            window,
+        };
+        problems.push(WindowProblem::extract(&grid, &req));
+        cases.push((grid, req));
+    }
+
+    let got = pollster::block_on(gpu.solve_batch(&problems)).unwrap();
+    for (i, ((grid, req), (p, g))) in cases.iter().zip(problems.iter().zip(&got)).enumerate() {
+        let (want, rounds) = p.solve_sweep();
+        let diffs = want.iter().zip(g).filter(|(a, b)| a != b).count();
+        assert_eq!(
+            diffs, 0,
+            "bounded problem {i} ({}×{}×{}, {rounds} rounds) differs in {diffs} cells",
+            p.w, p.h, p.nl
+        );
+        if !req.targets.is_empty() {
+            let cpu = sigil_router::CpuSolver::default().solve_sync(grid, req);
+            let dist_of = |c: u32| p.local(c).map_or(INF, |idx| g[idx as usize]);
+            let best_cpu = *req
+                .targets
+                .iter()
+                .min_by_key(|&&c| (cpu.dist[c as usize], c))
+                .unwrap();
+            let best_gpu = *req
+                .targets
+                .iter()
+                .min_by_key(|&&c| (dist_of(c), c))
+                .unwrap();
+            assert_eq!(
+                (dist_of(best_gpu), best_gpu),
+                (cpu.dist[best_cpu as usize], best_cpu),
+                "target choice mismatch on problem {i}"
+            );
+            if cpu.dist[best_cpu as usize] != INF {
+                assert_eq!(
+                    p.backtrace(g, p.local(best_gpu).unwrap()),
+                    sigil_router::engine::backtrace(grid, req, &cpu, best_cpu),
+                    "backtrace mismatch on problem {i}"
+                );
+            }
+        }
+    }
+    eprintln!("bounded GPU sweep: {:?}", gpu.batch_stats);
+}
+
+/// `solve_grid_paths` (GPU base-grid + sparse delta materialisation, VRAM slot reuse,
+/// and GPU-side target selection + backtrace) must match `CpuSolver` path for path.
+#[test]
+fn gpu_grid_paths_with_deltas_and_slot_reuse_equal_cpu() {
+    use sigil_router::{CellDelta, CpuSolver, GridProblem, next_grid_epoch};
+
+    let Ok(mut gpu) = pollster::block_on(GpuSolver::new()) else {
+        eprintln!("no GPU adapter — skipping");
+        return;
+    };
+    let mut rnd = rng(0x3141_5926);
+
+    for diag in [false, true] {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(6.4), mm(4.8)));
+        let mut base = RoutingGrid::new(area, mm(0.1), 3).unwrap();
+        for c in base.cost.iter_mut() {
+            *c = match rnd() % 11 {
+                0 => u32::MAX,
+                1 => 1_000_000,
+                2..=4 => 10 + rnd() % 40,
+                _ => 10,
+            };
+        }
+        for v in base.via_penalty.iter_mut() {
+            *v = match rnd() % 8 {
+                0 => INF,
+                1 => 180,
+                _ => 0,
+            };
+        }
+        for o in base.owner.iter_mut() {
+            if rnd().is_multiple_of(20) {
+                *o = rnd() % 6;
+            }
+        }
+        base.dir_extra = vec![0, 5, u32::MAX, u32::MAX, 5, 0];
+        base.diagonal = diag;
+        base.diag_extra = vec![0, u32::MAX, 4];
+
+        let epochs = (next_grid_epoch(), next_grid_epoch());
+        // Prepare 8 slots with distinct nets, windows and sparse deltas, then run 3
+        // rounds: round 0 materialises all 8; rounds 1–2 reuse a subset of slots and
+        // replace others (`reuse_cost = false`) while changing sources and targets.
+        type SlotCfg = (u32, Option<sigil_router::solver::CellBox>, Vec<CellDelta>);
+        let mut slot_cfg: Vec<SlotCfg> = (0..8u32)
+            .map(|s| {
+                let net = s % 6;
+                let win = (s % 3 != 0).then(|| {
+                    let (a, b) = (rnd() % base.nx, rnd() % base.nx);
+                    let (c, d) = (rnd() % base.ny, rnd() % base.ny);
+                    (a.min(b), c.min(d), a.max(b), c.max(d))
+                });
+                let mut seen = std::collections::HashSet::new();
+                let mut deltas = Vec::new();
+                for _ in 0..40 {
+                    let cell = rnd() % base.len() as u32;
+                    if seen.insert(cell) {
+                        let cost = if rnd().is_multiple_of(7) {
+                            u32::MAX
+                        } else {
+                            10 + rnd() % 30
+                        };
+                        let vp = if rnd().is_multiple_of(6) { INF } else { 0 };
+                        deltas.push(CellDelta {
+                            cell,
+                            cost,
+                            via_penalty: vp,
+                        });
+                    }
+                }
+                (net, win, deltas)
+            })
+            .collect();
+
+        // Also track growing source lists on even unwindowed slots to test Voronoi
+        // distance-field continuation (`full_field` + `added_from > 0`).
+        let mut slot_sources: Vec<Vec<u32>> = (0..8u32)
+            .map(|_| {
+                (0..2 + rnd() % 3)
+                    .map(|_| rnd() % base.len() as u32)
+                    .collect()
+            })
+            .collect();
+
+        for round in 0..3u32 {
+            let active: Vec<u32> = (0..8u32)
+                .filter(|&s| round == 0 || (s + round) % 2 == 0)
+                .collect();
+            let mut probs = Vec::new();
+            for &s in &active {
+                let mut reuse_cost = round > 0;
+                if round == 2 && s == 2 {
+                    // Replace slot 2 mid-epoch with fresh deltas (`reuse_cost = false`).
+                    slot_cfg[s as usize].2.push(CellDelta {
+                        cell: rnd() % base.len() as u32,
+                        cost: 15,
+                        via_penalty: 0,
+                    });
+                    reuse_cost = false;
+                }
+                let (net, window, ref deltas) = slot_cfg[s as usize];
+                let cont = window.is_none();
+                let added_from = if reuse_cost && cont {
+                    let prev_len = slot_sources[s as usize].len();
+                    for _ in 0..1 + rnd() % 3 {
+                        slot_sources[s as usize].push(rnd() % base.len() as u32);
+                    }
+                    prev_len
+                } else {
+                    slot_sources[s as usize] = (0..2 + rnd() % 4)
+                        .map(|_| rnd() % base.len() as u32)
+                        .collect();
+                    0
+                };
+                probs.push(GridProblem {
+                    slot: s,
+                    reuse_cost,
+                    full_field: cont && round < 2,
+                    added_from,
+                    net,
+                    via_cost: 30 + (s * 15),
+                    min_step: 10,
+                    window,
+                    deltas: deltas.clone(),
+                    sources: slot_sources[s as usize].clone(),
+                    targets: (0..1 + rnd() % 20)
+                        .map(|_| rnd() % base.len() as u32)
+                        .collect(),
+                });
+            }
+
+            let got = pollster::block_on(gpu.solve_grid_paths(&base, epochs, &probs)).unwrap();
+            for (idx, p) in probs.iter().enumerate() {
+                let mut mod_grid = base.clone();
+                for d in &p.deltas {
+                    mod_grid.cost[d.cell as usize] = d.cost;
+                    mod_grid.via_penalty[d.cell as usize] = d.via_penalty;
+                }
+                let req = WaveRequest {
+                    net: p.net,
+                    sources: p.sources.clone(),
+                    via_cost: p.via_cost,
+                    targets: p.targets.clone(),
+                    min_step: p.min_step,
+                    window: p.window,
+                };
+                let cpu = CpuSolver::default().solve_sync(&mod_grid, &req);
+                let best_cpu = p
+                    .targets
+                    .iter()
+                    .copied()
+                    .min_by_key(|&c| (cpu.dist[c as usize], c))
+                    .filter(|&c| cpu.dist[c as usize] != INF)
+                    .map(|c| (c, sigil_router::engine::backtrace(&mod_grid, &req, &cpu, c)));
+                assert_eq!(
+                    got[idx], best_cpu,
+                    "diag={diag} round={round} slot={} mismatch",
+                    p.slot
+                );
+            }
+        }
+    }
+    eprintln!("grid paths GPU stats: {:?}", gpu.batch_stats);
+}

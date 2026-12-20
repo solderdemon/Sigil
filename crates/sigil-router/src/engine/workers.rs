@@ -161,6 +161,7 @@ impl<S: WavefrontSolver> Router<S> {
                             executor: None,
                             watch: None,
                             stopped: false,
+                            lanes: Vec::new(),
                         };
                         loop {
                             let i = next.fetch_add(1, Ordering::Relaxed);

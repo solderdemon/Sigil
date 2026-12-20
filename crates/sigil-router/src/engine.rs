@@ -83,6 +83,7 @@ pub use options::{RouteOptions, RouteResult};
 
 use congestion::{Congestion, PadBans};
 use geometry::emit_geometry;
+use lockstep::Lane;
 use nets::{Found, NetState, install, net_states};
 use workers::Worker;
 
@@ -101,6 +102,7 @@ pub struct Router<S: WavefrontSolver> {
     /// Told about the progress; can end the route early (ADR-0019).
     pub watch: Option<Watch>,
     stopped: bool,
+    lanes: Vec<Lane>,
 }
 
 impl<S: WavefrontSolver> Router<S> {
@@ -111,6 +113,7 @@ impl<S: WavefrontSolver> Router<S> {
             executor: None,
             watch: None,
             stopped: false,
+            lanes: Vec::new(),
         }
     }
 
@@ -186,6 +189,7 @@ impl<S: WavefrontSolver> Router<S> {
             ..Default::default()
         };
         let mut workers = self.fork_workers(&grid, &cong);
+        self.lanes.clear();
 
         self.negotiate(
             &mut grid,
@@ -223,6 +227,7 @@ impl<S: WavefrontSolver> Router<S> {
             &mut out,
         )
         .await?;
+        self.lanes.clear();
         emit(&grid, board, &nets, &self.options, &mut out);
         out.sweep = self.solver.sweep_stats();
         out.stopped = self.stopped;

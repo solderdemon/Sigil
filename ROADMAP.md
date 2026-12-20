@@ -165,13 +165,13 @@ Order matters: each step unblocks the next.
          (bends, splits, diagonal length, ratios and a score against Freerouting)
    - [ ] Every iteration reroutes many nets → this is where the GPU pays off
 5. **GPU fast path** (`sigil-gpu`)
-   - [ ] Persistent device buffers; upload only changed cost/owner ranges
-   - [ ] Per-connection bounding-box windows (expand a sub-grid, not the whole board)
+   - [x] Persistent device buffers; upload only changed cost/owner ranges (`shaders/prep.wgsl` base-grid + sparse `CellDelta` materialisation and incremental VRAM slot patching)
+   - [x] Per-connection bounding-box windows (expand a sub-grid, not the whole board)
    - [x] Goal-directed expansion on CPU: A* (`WaveRequest::min_step`, Manhattan to the
          nearest target position), output identical to the full field — z80 32 s → 3.5 s
-   - [ ] Goal-directed expansion on GPU (it still computes the whole field: z80 ≈ 195 s)
+   - [x] Goal-directed expansion on GPU (pass-synchronised `WindowBound` heuristic + row/col interval trimming in `sweep.wgsl`, cell-for-cell identical to `WindowProblem::solve_sweep`)
    - [ ] Frontier/worklist or delta-stepping instead of full-grid Bellman-Ford sweeps
-   - [ ] **Batch many connections per dispatch**: the main multiplier — design in
+   - [x] **Batch many connections per dispatch**: the main multiplier — design in
          [ADR-0002](docs/adr/0002-batched-sweep-gpu-routing.md)
      - [x] CPU prototype: Jacobi PathFinder batches (`--batch`, `--batch-overlap`),
            directional-sweep solver with windows (`--backend sweep`)
@@ -192,12 +192,13 @@ Order matters: each step unblocks the next.
      - [x] Tried: worklists of dirty lines + indirect dispatch (branch
            `experiment/sweep-worklists`) — equal on windows, 10–20 % slower on whole-grid
            searches; not merged. Kept from it: 8 storage buffers (WebGPU default limit)
-     - [ ] Bounded sweeps on the GPU (A*-like pruning: skip cells whose distance + lower
-           bound to the targets exceeds the best target found) — the kernel does far more
-           relaxations than CPU A* pops; that, not overhead, is the remaining gap
-     - [ ] Backtrace on the GPU — low priority: readback is ~5 % of GPU time
-     - [ ] Pick serial walk vs scan per line length (serial wins on short windows)
-     - [ ] Batched via clean-up; close the via gap of batching (219 vs 203 on z80)
+     - [x] Bounded sweeps on the GPU (A*-like pruning: skip cells whose distance + lower
+           bound to the targets exceeds the best target found, plus `[lo, hi]` row/column
+           interval trimming and per-round convergence freeze)
+     - [x] Backtrace on the GPU (`shaders/trace.wgsl` fused into the sweep submit)
+     - [x] Pick serial walk vs scan per line length (`walk_line_serial` for `len <= 48`)
+     - [x] Batched via clean-up and lockstep pushing (`route_lockstep` in `cleanup_fixed`,
+           `push_lockstep` in `shove::push_all`; exact 129-via parity with CPU on z80)
    - [x] CPU multi-threaded: nets of a PathFinder batch and via clean-up candidates on
          worker threads via an `Executor` from the front-end ([ADR-0006](docs/adr/0006-parallel-pathfinder-batches.md));
          default batch 16 + overlap, `auto` = CPU
@@ -866,3 +867,18 @@ Order matters: each step unblocks the next.
     search, and `smd_smd` intentionally excluded per ADR-0007). Tried widening off-grid escape footprints with `track_keepout`
     to close the ≤ 16 µm midpoint gap, but it broke `pins_without_room_to_spare_are_reached` and was reverted.
   - z80 baseline unchanged (129 vias, 9 599.4 mm, 0/0/0/0 DRC, score 0.853, 17.2 s).
+- 2026-12-20 — GPU fast path (`sigil-gpu` + `sigil-router`, Apple M5 Metal, ≤ 8 storage buffers per shader stage):
+  - Goal-directed bounded sweeps (`WindowBound` in `sigil-router::window` + `sweep.wgsl`): pass-synchronised `best_cur`/`best_next`,
+    workgroup-cached target boxes and layer `Detour` ways, exact Manhattan/octile row & column interval trimming `[lo, hi]`,
+    barrier-free `walk_line_serial` for short/trimmed lines (`len <= 48`), compact sorted target lists in `sources`, and per-round
+    convergence freeze (`start_block` / `next_round`), cell-for-cell identical to `WindowProblem::solve_sweep`.
+  - GPU base-grid + sparse `CellDelta` materialisation (`prep.wgsl`), persistent VRAM slot arena with incremental full-board slot
+    patching, and fused GPU target selection + backtrace (`trace.wgsl` via `WavefrontSolver::solve_grid_paths`), eliminating full
+    distance-field readbacks and per-expansion CPU grid uploads.
+  - Lockstep batching extended to fixed-copper via clean-up (`cleanup_fixed`, `CLEANUP_GROUP = 8`) and pushing moves (`push_lockstep`
+    with concurrent isolated `Lane`s in `shove::push_all`), keeping byte-identical routes to CPU.
+  - Benchmarks on `z80.dsn` (Apple M5 Metal): `--push-passes 0` **38.1 s → 16.2 s** (`2.35×` faster; rounds `120 416 → 26 632`,
+    submits `8 654 → 2 801`, materialised cells `2.71 B → 592 M`; 220 vias, 9 540.7 mm, DRC 0/0/0/0); window preset (`--window-margin 20
+    --connection-window --window-max-margin 100 --batch 32 --push-passes 0`) **18.3 s → 8.7 s** (`2.10×` faster, sub-10 s); full
+    30-pass default (`--strict`): **129 vias, 9 599.4 mm, DRC 0/0/0/0, score 0.853** (exact parity with CPU, 151.9 s).
+    Tried and reverted: unpruned Voronoi continuation across multi-pin tree growth (inflated rounds/submits without target pruning).

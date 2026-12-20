@@ -31,6 +31,9 @@ pub use engine::{RouteOptions, RouteResult, Router};
 pub use error::RouteError;
 pub use grid::{CellIdx, RoutingGrid};
 pub use progress::{Progress, Stage, Watch};
-pub use solver::{DistanceField, INF, WaveRequest, WavefrontSolver};
+pub use solver::{
+    CellDelta, DistanceField, GridPath, GridProblem, INF, WaveRequest, WavefrontSolver,
+    next_grid_epoch,
+};
 pub use sweep::{SweepSolver, SweepStats};
-pub use window::WindowProblem;
+pub use window::{WindowBound, WindowProblem};

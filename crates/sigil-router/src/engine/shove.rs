@@ -14,6 +14,7 @@ use super::{
     At, Router, SCALE,
     congestion::Congestion,
     geometry::{backtrace, footprints, path_length},
+    lockstep::sync_lanes,
     missing,
     nets::{Found, NetState},
     options::RouteResult,
@@ -21,7 +22,10 @@ use super::{
     search::Search,
     workers::{Worker, sync_workers},
 };
-use crate::{CellIdx, RouteError, RoutingGrid, Stage, WaveRequest, WavefrontSolver, solver::INF};
+use crate::{
+    CellIdx, RouteError, RoutingGrid, Stage, WaveRequest, WavefrontSolver, next_grid_epoch,
+    solver::INF,
+};
 
 /// Moves tried against one state (in parallel when there are workers).
 const GROUP: usize = 8;
@@ -236,16 +240,28 @@ impl<S: WavefrontSolver> Router<S> {
             min_step: SCALE as u32,
         };
         cong.lift(grid, net);
-        let found = self.search(grid, req, false, out).await;
-        let path = found.map(|(req, field)| {
-            let best = req.targets.iter().copied();
-            let best = best.min_by_key(|&c| (field.dist[c as usize], c));
-            let path = best
-                .filter(|&c| field.dist[c as usize] != INF)
-                .map(|c| backtrace(grid, &req, &field, c));
-            self.solver.recycle(field);
-            path
-        });
+        let path = if self.solver.batched() {
+            let epoch = next_grid_epoch();
+            let deltas = if cong.is_recording_delta() {
+                cong.current_deltas(grid)
+            } else {
+                Vec::new()
+            };
+            self.solve_grid_one(grid, cong, epoch, &deltas, false, &req, false, out)
+                .await
+                .map(|ans| ans.map(|(_, path)| path))
+        } else {
+            let found = self.search(grid, req, false, out).await;
+            found.map(|(req, field)| {
+                let best = req.targets.iter().copied();
+                let best = best.min_by_key(|&c| (field.dist[c as usize], c));
+                let path = best
+                    .filter(|&c| field.dist[c as usize] != INF)
+                    .map(|c| backtrace(grid, &req, &field, c));
+                self.solver.recycle(field);
+                path
+            })
+        };
         cong.put_back(grid, net);
         let Some(path) = path? else {
             return Ok(false);
@@ -258,7 +274,7 @@ impl<S: WavefrontSolver> Router<S> {
     /// Try `what` against `nets`; `grid` and `cong` are as before on return. The result is
     /// the nets to replace, or `None` if the move does not pay.
     #[allow(clippy::too_many_arguments)]
-    async fn push(
+    pub(super) async fn push(
         &mut self,
         grid: &mut RoutingGrid,
         board: &Board,
@@ -499,7 +515,12 @@ impl<S: WavefrontSolver> Router<S> {
         let mut lines = Lines::new(grid, nets);
         let mut max_missing = goal.max_missing;
         let mut log: Vec<[Vec<CellIdx>; 4]> = Vec::new();
+        let mut base_epoch = next_grid_epoch();
         let group = if self.options.batch > 1 { GROUP } else { 1 };
+        let use_lanes = self.solver.batched() && group > 1 && workers.is_empty();
+        if use_lanes {
+            sync_lanes(&mut self.lanes, group, grid, cong);
+        }
         // With: is it the second try?
         let mut todo: VecDeque<(Move, bool)> = moves.into_iter().map(|m| (m, false)).collect();
         let mut taken = 0;
@@ -516,7 +537,10 @@ impl<S: WavefrontSolver> Router<S> {
                 break;
             }
             let chunk: Vec<(Move, bool)> = todo.drain(..group.min(todo.len())).collect();
-            let results = if workers.is_empty() {
+            let results = if use_lanes && chunk.len() > 1 {
+                self.push_lockstep(grid, board, nets, cong, &chunk, goal, &log, base_epoch)
+                    .await
+            } else if workers.is_empty() {
                 let mut results = Vec::with_capacity(chunk.len());
                 for &(m, _) in &chunk {
                     let mut own = RouteResult::default();
@@ -561,9 +585,10 @@ impl<S: WavefrontSolver> Router<S> {
                     }
                     max_missing = left.map(|(_, now)| now);
                     taken += 1;
+                    base_epoch = next_grid_epoch();
                     for (k, old) in changed {
                         touched.insert(k);
-                        if !workers.is_empty() {
+                        if !workers.is_empty() || use_lanes {
                             let net = &nets[k];
                             log.push([old.fp, old.vfp, net.fp.clone(), net.vfp.clone()]);
                         }

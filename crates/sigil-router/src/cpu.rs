@@ -108,17 +108,17 @@ struct Heuristic {
 /// The ways from one layer to the others that pass layers with the same least extra costs: steps
 /// along x are made on the layer where they are cheapest, and steps along y, too.
 #[derive(Debug, Clone)]
-struct Detour {
+pub(crate) struct Detour {
     /// Extra cost of a step along x and along y.
-    extra: (u32, u32),
+    pub(crate) extra: (u32, u32),
     /// What the layer changes cost, by the layer of the target; [`NO_WAY`] = not like this.
-    vias: Vec<u32>,
+    pub(crate) vias: Vec<u32>,
 }
 
 impl Detour {
     /// All ways from `layer` that are not worse than another one for every target. `extra`: per
     /// layer, of a step along x and along y; `via`: of a step to the next layer.
-    fn all(layer: usize, extra: &[(u32, u32)], via: u32) -> Vec<Self> {
+    pub(crate) fn all(layer: usize, extra: &[(u32, u32)], via: u32) -> Vec<Self> {
         let n = extra.len();
         let mut out: Vec<Self> = Vec::new();
         // The layers from `a` to `b`, which are all passed.
@@ -155,7 +155,7 @@ impl Detour {
     }
 
     /// The layer changes to the nearest of `layers` (one bit each).
-    fn vias_to(&self, layers: u32) -> u32 {
+    pub(crate) fn vias_to(&self, layers: u32) -> u32 {
         let on = |t: &usize| layers >> t & 1 == 1;
         let vias = (0..self.vias.len()).filter(on).map(|t| self.vias[t]);
         vias.min().unwrap_or(NO_WAY)

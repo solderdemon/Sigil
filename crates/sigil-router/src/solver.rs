@@ -1,8 +1,53 @@
 //! The backend-agnostic hot loop: multi-source shortest-path ("wavefront") expansion.
 
-use std::future::Future;
+use std::{
+    future::Future,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use crate::{CellIdx, RouteError, RoutingGrid, WindowProblem};
+
+/// Monotonic epoch generator so batching solvers know whether a base [`RoutingGrid`]
+/// (`owner` or `cost`/`via_penalty`) changed since the previous call without comparing
+/// arrays.
+pub fn next_grid_epoch() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Sparse cell override `(cell, cost, via_penalty)` on top of a shared base
+/// [`RoutingGrid`], where `cost` is the raw grid cell cost (not yet owner-filtered).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellDelta {
+    pub cell: CellIdx,
+    pub cost: u32,
+    pub via_penalty: u32,
+}
+
+/// One goal-directed search on a shared base [`RoutingGrid`] + sparse [`CellDelta`]s.
+#[derive(Debug, Clone)]
+pub struct GridProblem {
+    /// Persistent slot (`0..max_slots`) in the solver's device buffer. When `reuse_cost`
+    /// is `true`, the problem keeps the exact same `(slot, net, window, deltas)` as the
+    /// previous call with the same `grid_epoch`, so its materialized costs stay valid.
+    pub slot: u32,
+    pub reuse_cost: bool,
+    /// Compute the unpruned full field in this slot so subsequent steps of a growing
+    /// multi-pin net can continue from `dist` (`added_from > 0`, ADR-0015 on GPU).
+    pub full_field: bool,
+    /// Index in `sources` where newly added tree cells start (`0` = fresh search). When
+    /// the slot already holds an unpruned `dist` field from the previous step, only
+    /// `sources[added_from..]` need to be seeded at `0`.
+    pub added_from: usize,
+    pub net: u32,
+    pub via_cost: u32,
+    pub min_step: u32,
+    pub window: Option<CellBox>,
+    pub deltas: Vec<CellDelta>,
+    pub sources: Vec<CellIdx>,
+    pub targets: Vec<CellIdx>,
+}
 
 /// "Unreached" distance.
 pub const INF: u32 = u32::MAX;
@@ -105,6 +150,10 @@ impl DistanceField {
 /// `WaveRequest::window` are impassable. With `grid.bend_cost > 0` the search runs on
 /// (cell, direction) states and an in-plane step also pays [`turn_cost`] for the turn
 /// from the previous step (ADR-0004); solvers that cannot do that must refuse.
+/// Winning `(target_cell, path)` of a [`GridProblem`], or `None` if unreachable.
+pub type GridPath = Option<(CellIdx, Vec<CellIdx>)>;
+
+/// Solve a batch of [`GridProblem`]s against a shared `base` [`RoutingGrid`].
 pub trait WavefrontSolver {
     fn name(&self) -> &str;
 
@@ -163,6 +212,59 @@ pub trait WavefrontSolver {
     ) -> impl Future<Output = Result<Vec<Vec<u32>>, RouteError>> {
         let out = problems.iter().map(|p| p.solve_sweep().0).collect();
         async move { Ok(out) }
+    }
+
+    /// Solve a batch of [`GridProblem`]s against a shared `base` [`RoutingGrid`] (whose
+    /// `(owner_epoch, grid_epoch)` identify when `base.owner` and `base.cost`/`via_penalty`
+    /// last changed) and return `(winning_target, path)` for each problem (`None` if no
+    /// target is reachable inside the window).
+    fn solve_grid_paths(
+        &mut self,
+        base: &RoutingGrid,
+        epochs: (u64, u64),
+        problems: &[GridProblem],
+    ) -> impl Future<Output = Result<Vec<GridPath>, RouteError>> {
+        let _ = epochs;
+        let mut grid = base.clone();
+        let mut wps = Vec::with_capacity(problems.len());
+        let mut saved: Vec<(usize, u32, u32)> = Vec::new();
+        for p in problems {
+            saved.clear();
+            for &d in &p.deltas {
+                let i = d.cell as usize;
+                saved.push((i, grid.cost[i], grid.via_penalty[i]));
+                grid.cost[i] = d.cost;
+                grid.via_penalty[i] = d.via_penalty;
+            }
+            let req = WaveRequest {
+                net: p.net,
+                sources: p.sources.clone(),
+                via_cost: p.via_cost,
+                targets: p.targets.clone(),
+                min_step: p.min_step,
+                window: p.window,
+            };
+            wps.push(WindowProblem::extract(&grid, &req));
+            for &(i, c, vp) in saved.iter().rev() {
+                grid.cost[i] = c;
+                grid.via_penalty[i] = vp;
+            }
+        }
+        let targets: Vec<Vec<CellIdx>> = problems.iter().map(|p| p.targets.clone()).collect();
+        async move {
+            let fields = self.solve_batch(&wps).await?;
+            Ok(wps
+                .iter()
+                .zip(&fields)
+                .zip(&targets)
+                .map(|((wp, f), tgts)| {
+                    let dist_of = |c: CellIdx| wp.local(c).map_or(INF, |i| f[i as usize]);
+                    let target = *tgts.iter().min_by_key(|&&c| (dist_of(c), c))?;
+                    let local = wp.local(target).filter(|&t| f[t as usize] != INF)?;
+                    Some((target, wp.backtrace(f, local)))
+                })
+                .collect())
+        }
     }
 }
 

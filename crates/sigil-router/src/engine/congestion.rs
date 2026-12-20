@@ -11,8 +11,9 @@ use super::{
     options::RouteOptions,
 };
 use crate::{
-    CellIdx, RoutingGrid,
+    CellDelta, CellIdx, RoutingGrid,
     grid::{BLOCKED, NO_OWNER, existing_copper},
+    next_grid_epoch,
     solver::INF,
 };
 
@@ -22,9 +23,26 @@ const MAX_CELL_COST: f32 = 1_000_000.0;
 /// Pad keep-out shared by pads of several nets (or a net-less pad): banned for everyone.
 pub(super) const MULTI: u32 = u32::MAX - 1;
 
+/// Tracks cells modified through [`Congestion::update`] since [`Congestion::begin_delta`],
+/// so a batching solver uploads only sparse [`CellDelta`]s instead of scanning the grid.
+#[derive(Default)]
+struct DeltaLog {
+    recording: bool,
+    stamp: u32,
+    seen: Vec<u32>,
+    cells: Vec<CellIdx>,
+}
+
+impl Clone for DeltaLog {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 /// Congestion state + the effective costs written into `grid.cost` / `grid.via_penalty`.
 #[derive(Clone)]
 pub(super) struct Congestion {
+    pub(super) owner_epoch: u64,
     pub(super) base: Vec<u32>,
     pub(super) history: Vec<f32>,
     pub(super) occ: Vec<u16>,
@@ -39,6 +57,7 @@ pub(super) struct Congestion {
     /// between. Empty when no net has a class.
     cur_track: Vec<u32>,
     cur_via: Vec<u32>,
+    delta: DeltaLog,
 }
 
 /// Per-cell keep-outs that depend on who is routing: the net whose pad it is (only that
@@ -350,6 +369,7 @@ impl Congestion {
             grid.len()
         };
         let cong = Self {
+            owner_epoch: next_grid_epoch(),
             base: grid.cost.clone(),
             history: vec![0.0; grid.len()],
             occ: vec![0; grid.len()],
@@ -360,6 +380,7 @@ impl Congestion {
             cur: NO_OWNER,
             cur_track: vec![NO_OWNER; dense],
             cur_via: vec![NO_OWNER; dense],
+            delta: DeltaLog::default(),
         };
         cong.refresh_all(grid);
         cong
@@ -402,8 +423,58 @@ impl Congestion {
         }
     }
 
+    /// Start recording every cell modified by [`Self::update`] relative to the current
+    /// `grid` state.
+    pub(super) fn begin_delta(&mut self, grid_len: usize) {
+        if self.delta.seen.len() != grid_len {
+            self.delta.seen.clear();
+            self.delta.seen.resize(grid_len, 0);
+            self.delta.stamp = 0;
+        }
+        self.delta.stamp = self.delta.stamp.wrapping_add(1);
+        if self.delta.stamp == 0 {
+            self.delta.seen.fill(0);
+            self.delta.stamp = 1;
+        }
+        self.delta.cells.clear();
+        self.delta.recording = true;
+    }
+
+    /// Snapshot the current `(cell, cost, via_penalty)` values of all cells modified
+    /// since [`Self::begin_delta`], keeping recording active for further edits.
+    pub(super) fn current_deltas(&self, grid: &RoutingGrid) -> Vec<CellDelta> {
+        self.delta
+            .cells
+            .iter()
+            .map(|&c| CellDelta {
+                cell: c,
+                cost: grid.cost[c as usize],
+                via_penalty: grid.via_penalty[c as usize],
+            })
+            .collect()
+    }
+
+    /// Stop recording cell modifications.
+    pub(super) fn end_delta(&mut self) {
+        self.delta.recording = false;
+        self.delta.cells.clear();
+    }
+
+    pub(super) fn is_recording_delta(&self) -> bool {
+        self.delta.recording
+    }
+
     #[inline]
-    fn update(&self, grid: &mut RoutingGrid, c: usize) {
+    fn update(&mut self, grid: &mut RoutingGrid, c: usize) {
+        if self.delta.recording && self.delta.seen[c] != self.delta.stamp {
+            self.delta.seen[c] = self.delta.stamp;
+            self.delta.cells.push(c as CellIdx);
+        }
+        self.compute(grid, c);
+    }
+
+    #[inline]
+    fn compute(&self, grid: &mut RoutingGrid, c: usize) {
         // The class bans of the net being routed; none without classes.
         let class = |ban: &[u32]| ban.get(c).is_some_and(|&b| closed(b, self.cur));
         let wall = self.hard && self.occ[c] > 0;
@@ -427,8 +498,9 @@ impl Congestion {
     }
 
     pub(super) fn refresh_all(&self, grid: &mut RoutingGrid) {
+        debug_assert!(!self.delta.recording);
         for c in 0..grid.cost.len() {
-            self.update(grid, c);
+            self.compute(grid, c);
         }
     }
 

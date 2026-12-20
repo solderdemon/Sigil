@@ -13,11 +13,11 @@ use super::{
     nets::{Found, NetState},
     options::{RouteOptions, RouteResult},
     salvage::Lines,
-    search::Search,
+    search::{Search, Spec},
     shove::{Goal, Move},
     workers::{Worker, sync_workers},
 };
-use crate::{CellIdx, RouteError, RoutingGrid, Stage, WavefrontSolver};
+use crate::{CellIdx, RouteError, RoutingGrid, Stage, WavefrontSolver, next_grid_epoch};
 
 /// Via clean-up with batches: nets whose candidates are searched against one state.
 const CLEANUP_GROUP: usize = 8;
@@ -194,6 +194,7 @@ impl<S: WavefrontSolver> Router<S> {
         cong.refresh_all(grid);
         sync_workers(workers, grid, cong);
         let mut log: Vec<[Vec<CellIdx>; 4]> = Vec::new();
+        let mut base_epoch = next_grid_epoch();
         let via_cost = self.options.cleanup_via_cost;
         let search = Search {
             via_cost,
@@ -224,7 +225,16 @@ impl<S: WavefrontSolver> Router<S> {
                 if self.halt(grid, nets, at) {
                     break;
                 }
-                let found = if workers.is_empty() {
+                let found = if self.solver.batched() && chunk.len() > 1 {
+                    self.route_lockstep(grid, nets, cong, chunk, search, false, base_epoch, out)
+                        .await?
+                        .into_iter()
+                        .map(|f| Spec {
+                            found: Ok(f),
+                            out: RouteResult::default(),
+                        })
+                        .collect()
+                } else if workers.is_empty() {
                     let mut found = Vec::with_capacity(chunk.len());
                     for &k in chunk {
                         found.push(self.search_net(grid, cong, &nets[k], search).await);
@@ -268,9 +278,12 @@ impl<S: WavefrontSolver> Router<S> {
                     }
                     cong.add(grid, &nets[k], 1);
                     lines.add(&nets[k], 1);
-                    if !workers.is_empty() && (old[0] != nets[k].fp || old[1] != nets[k].vfp) {
-                        let [ofp, ovfp] = old;
-                        log.push([ofp, ovfp, nets[k].fp.clone(), nets[k].vfp.clone()]);
+                    if old[0] != nets[k].fp || old[1] != nets[k].vfp {
+                        base_epoch = next_grid_epoch();
+                        if !workers.is_empty() {
+                            let [ofp, ovfp] = old;
+                            log.push([ofp, ovfp, nets[k].fp.clone(), nets[k].vfp.clone()]);
+                        }
                     }
                 }
             }

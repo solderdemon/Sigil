@@ -10,8 +10,8 @@ use super::{
     options::RouteResult,
 };
 use crate::{
-    CellIdx, DistanceField, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
-    solver::INF,
+    CellDelta, CellIdx, DistanceField, GridProblem, RouteError, RoutingGrid, WaveRequest,
+    WavefrontSolver, WindowProblem, next_grid_epoch, solver::INF,
 };
 
 /// Inclusive cell box `(x0, y0, x1, y1)`.
@@ -60,7 +60,7 @@ impl<S: WavefrontSolver> Router<S> {
     ) -> Spec {
         let mut out = RouteResult::default();
         cong.lift(grid, net);
-        let found = self.route_net(grid, net, search, &mut out).await;
+        let found = self.route_net(grid, cong, net, search, &mut out).await;
         cong.put_back(grid, net);
         Spec { found, out }
     }
@@ -70,12 +70,13 @@ impl<S: WavefrontSolver> Router<S> {
     async fn route_net(
         &mut self,
         grid: &RoutingGrid,
+        cong: &Congestion,
         net: &NetState,
         search: Search,
         out: &mut RouteResult,
     ) -> Result<Found, RouteError> {
         if net.planes > 0 {
-            return self.route_to_planes(grid, net, search, out).await;
+            return self.route_to_planes(grid, cong, net, search, out).await;
         }
         let (net, terminals) = (net.id, &net.terminals[..]);
         let Search {
@@ -83,6 +84,11 @@ impl<S: WavefrontSolver> Router<S> {
             margin,
             pathfinder,
         } = search;
+        if self.solver.batched() {
+            return self
+                .route_net_batched(grid, cong, net, terminals, search, out)
+                .await;
+        }
         if pathfinder && self.options.connections {
             // Every connection against the same snapshot: they are independent searches.
             let (mut paths, mut open) = (Vec::new(), 0);
@@ -167,17 +173,163 @@ impl<S: WavefrontSolver> Router<S> {
         Ok(Found { paths, open })
     }
 
+    /// Single-net search path for a batching solver (`solve_grid_paths`), reusing the
+    /// slot's materialized `(cost, via_penalty)` across consecutive tree-growth steps.
+    async fn route_net_batched(
+        &mut self,
+        grid: &RoutingGrid,
+        cong: &Congestion,
+        net: NetId,
+        terminals: &[Vec<CellIdx>],
+        search: Search,
+        out: &mut RouteResult,
+    ) -> Result<Found, RouteError> {
+        let Search {
+            via_cost,
+            margin,
+            pathfinder,
+        } = search;
+        let epoch = next_grid_epoch();
+        let deltas = if cong.is_recording_delta() {
+            cong.current_deltas(grid)
+        } else {
+            Vec::new()
+        };
+        let mut prev_win: Option<Option<Win>> = None;
+
+        if pathfinder && self.options.connections {
+            let (mut paths, mut open) = (Vec::new(), 0);
+            for (a, b) in spanning_tree(grid, terminals) {
+                let mut req = self.connection_request(
+                    grid,
+                    net,
+                    &terminals[a],
+                    &terminals[b],
+                    via_cost,
+                    margin,
+                );
+                if req.targets.is_empty() {
+                    continue;
+                }
+                let reuse = prev_win == Some(req.window);
+                let mut ans = self
+                    .solve_grid_one(grid, cong, epoch, &deltas, reuse, &req, pathfinder, out)
+                    .await?;
+                prev_win = Some(req.window);
+                if req.window.is_some() && ans.is_none() {
+                    req.window = None;
+                    let reuse = prev_win == Some(None);
+                    ans = self
+                        .solve_grid_one(grid, cong, epoch, &deltas, reuse, &req, pathfinder, out)
+                        .await?;
+                    prev_win = Some(None);
+                    out.window_fallbacks += 1;
+                }
+                match ans {
+                    Some((_, path)) => paths.push(path),
+                    None => open += 1,
+                }
+            }
+            return Ok(Found { paths, open });
+        }
+
+        let mut tree: Vec<CellIdx> = terminals[0].clone();
+        let mut remaining: Vec<&Vec<CellIdx>> = terminals[1..].iter().collect();
+        let (mut paths, mut open) = (Vec::new(), 0);
+
+        while !remaining.is_empty() {
+            let mut req = self.wave_request(grid, net, &tree, &remaining, via_cost, margin);
+            if req.targets.is_empty() {
+                count(grid, &req, pathfinder, out);
+                break;
+            }
+            let reuse = prev_win == Some(req.window);
+            let mut ans = self
+                .solve_grid_one(grid, cong, epoch, &deltas, reuse, &req, pathfinder, out)
+                .await?;
+            prev_win = Some(req.window);
+            if req.window.is_some() && ans.is_none() {
+                req.window = None;
+                let reuse = prev_win == Some(None);
+                ans = self
+                    .solve_grid_one(grid, cong, epoch, &deltas, reuse, &req, pathfinder, out)
+                    .await?;
+                prev_win = Some(None);
+                out.window_fallbacks += 1;
+            }
+            let Some((target, path)) = ans else {
+                tree.clone_from(remaining.swap_remove(0));
+                prev_win = None;
+                open += 1;
+                continue;
+            };
+            let k = remaining
+                .iter()
+                .position(|cells| cells.contains(&target))
+                .expect("winning target came from remaining");
+            tree.extend(path.iter().copied());
+            tree.extend(remaining[k].iter().copied());
+            remaining.swap_remove(k);
+            paths.push(path);
+        }
+        Ok(Found { paths, open })
+    }
+
     /// Connect every terminal of a net with planes to the first one, or to what already is
     /// connected to it. Short local searches: the plane is nearly everywhere.
     async fn route_to_planes(
         &mut self,
         grid: &RoutingGrid,
+        cong: &Congestion,
         net: &NetState,
         search: Search,
         out: &mut RouteResult,
     ) -> Result<Found, RouteError> {
         let mut copper: Vec<CellIdx> = Vec::new();
         let (mut paths, mut open) = (Vec::new(), 0);
+        if self.solver.batched() {
+            let epoch = next_grid_epoch();
+            let deltas = if cong.is_recording_delta() {
+                cong.current_deltas(grid)
+            } else {
+                Vec::new()
+            };
+            let mut prev_win: Option<Option<Win>> = None;
+            for k in 1..net.terminals.len() {
+                let mut req = self.plane_request(grid, net, k, &copper, search.margin, false);
+                let path = loop {
+                    let reuse = prev_win == Some(req.window);
+                    let ans = self
+                        .solve_grid_one(
+                            grid,
+                            cong,
+                            epoch,
+                            &deltas,
+                            reuse,
+                            &req,
+                            search.pathfinder,
+                            out,
+                        )
+                        .await?;
+                    prev_win = Some(req.window);
+                    if let Some((_, path)) = ans {
+                        break Some(path);
+                    }
+                    if req.window.is_none() {
+                        break None;
+                    }
+                    req = self.plane_request(grid, net, k, &copper, search.margin, true);
+                    out.window_fallbacks += 1;
+                };
+                let Some(path) = path else {
+                    open += 1;
+                    continue;
+                };
+                copper.extend(path.iter().chain(&net.terminals[k]));
+                paths.push(path);
+            }
+            return Ok(Found { paths, open });
+        }
         for k in 1..net.terminals.len() {
             let mut req = self.plane_request(grid, net, k, &copper, search.margin, false);
             let path = loop {
@@ -250,6 +402,41 @@ impl<S: WavefrontSolver> Router<S> {
         req.targets.extend(plane);
         req.targets.extend(copper);
         req
+    }
+
+    /// One goal-directed path search through [`WavefrontSolver::solve_grid_paths`] (used
+    /// when `self.solver.batched()` is true, including inside lockstep pushing lanes).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn solve_grid_one(
+        &mut self,
+        grid: &RoutingGrid,
+        cong: &Congestion,
+        epoch: u64,
+        deltas: &[CellDelta],
+        reuse_cost: bool,
+        req: &WaveRequest,
+        pathfinder: bool,
+        out: &mut RouteResult,
+    ) -> Result<Option<(CellIdx, Vec<CellIdx>)>, RouteError> {
+        let prob = GridProblem {
+            slot: 0,
+            reuse_cost,
+            full_field: false,
+            added_from: 0,
+            net: req.net,
+            via_cost: req.via_cost,
+            min_step: req.min_step,
+            window: req.window,
+            deltas: deltas.to_vec(),
+            sources: req.sources.clone(),
+            targets: req.targets.clone(),
+        };
+        let mut res = self
+            .solver
+            .solve_grid_paths(grid, (cong.owner_epoch, epoch), std::slice::from_ref(&prob))
+            .await?;
+        count(grid, req, pathfinder, out);
+        Ok(res.pop().flatten())
     }
 
     /// One search and its counters.

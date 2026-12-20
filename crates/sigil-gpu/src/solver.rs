@@ -1,6 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use sigil_router::{
-    DistanceField, INF, RouteError, RoutingGrid, WaveRequest, WavefrontSolver, WindowProblem,
+    DistanceField, GridProblem, INF, RouteError, RoutingGrid, WaveRequest, WavefrontSolver,
+    WindowProblem,
 };
 use tracing::{debug, info};
 use wgpu::util::DeviceExt;
@@ -294,6 +295,31 @@ impl WavefrontSolver for GpuSolver {
         let out = self
             .sweep
             .solve(&self.device, &self.queue, problems, &mut stats)
+            .await;
+        self.batch_stats = stats;
+        Ok(out?)
+    }
+
+    async fn solve_grid_paths(
+        &mut self,
+        base: &RoutingGrid,
+        epochs: (u64, u64),
+        problems: &[GridProblem],
+    ) -> Result<Vec<sigil_router::GridPath>, RouteError> {
+        if base.bend_cost > 0 {
+            return Err(sigil_router::sweep::no_bends());
+        }
+        let mut stats = std::mem::take(&mut self.batch_stats);
+        let out = self
+            .sweep
+            .solve_grid_paths(
+                &self.device,
+                &self.queue,
+                base,
+                epochs,
+                problems,
+                &mut stats,
+            )
             .await;
         self.batch_stats = stats;
         Ok(out?)
