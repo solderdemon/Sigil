@@ -228,3 +228,23 @@ fn easyeda_files_load_in_their_real_size() {
     );
     assert_eq!(load("pcb").outline.width(), mm(2.54));
 }
+
+/// Panels with several `(boundary ...)` polygons load all outlines.
+#[test]
+fn multiple_boundaries_load_for_panels() {
+    let src = "(pcb panel (resolution mm 1000)
+      (structure
+        (boundary (path signal 0 0 0 10 0 10 10 0 10 0 0))
+        (boundary (path signal 0 20 0 30 0 30 10 20 10 20 0))
+        (layer F.Cu (type signal)) (layer B.Cu (type signal)))
+      (placement) (library) (network))";
+    let b = specctra::dsn_from_str(src).unwrap();
+    assert_eq!(b.boundary.len(), 4);
+    assert_eq!(b.extra_boundaries.len(), 1);
+    assert_eq!(b.boundaries().len(), 2);
+    assert_eq!(b.outline.width(), mm(30.0));
+    assert_eq!(b.outline.height(), mm(10.0));
+    assert!(b.contains_point(sigil_core::Point::new(mm(5.0), -mm(5.0))));
+    assert!(!b.contains_point(sigil_core::Point::new(mm(15.0), -mm(5.0))));
+    assert!(b.contains_point(sigil_core::Point::new(mm(25.0), -mm(5.0))));
+}

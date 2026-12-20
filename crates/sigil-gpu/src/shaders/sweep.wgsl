@@ -44,8 +44,12 @@ struct Params {
     total_cells: u32,
     n_sources: u32,
     stride_cells: u32,
+    // Diagonals (+1,+1 and +1,-1 each have this many lines over all diagonal problems).
+    total_diags: u32,
+    stride_diags: u32,
     _pad0: u32,
     _pad1: u32,
+    _pad2: u32,
 }
 
 struct Meta {
@@ -58,24 +62,24 @@ struct Meta {
     cols_start: u32,
     xys_start: u32,
     via_cost: u32,
-    // First entry of this problem's per-layer (horizontal, vertical) extras.
+    // First entry of this problem's per-layer (horizontal, vertical, diagonal, 0) extras.
     extra_start: u32,
+    diags_start: u32,
+    diagonal: u32,
     _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(0) @binding(1) var<storage, read> metas: array<Meta>;
 @group(0) @binding(2) var<storage, read> cost: array<u32>;
 @group(0) @binding(3) var<storage, read> via_penalty: array<u32>;
-@group(0) @binding(4) var<storage, read> extras: array<vec2<u32>>;
+@group(0) @binding(4) var<storage, read> extras: array<vec4<u32>>;
 @group(0) @binding(5) var<storage, read_write> dist: array<u32>;
 @group(0) @binding(6) var<storage, read_write> changed: atomic<u32>;
-// Dirty flags of every work item: rows, then columns, then stacks (`row_flag` & co.).
+// Dirty flags of every work item: rows, columns, stacks, diag1, diag2 (`row_flag` & co.).
 // One buffer, so the kernel stays within eight storage buffers (the WebGPU default).
 @group(0) @binding(7) var<storage, read_write> dirty: array<atomic<u32>>;
-// Per source: cell, its row, column and stack (work item indices).
+// Per source: (global_cell, problem_index, local_cell, 0).
 @group(0) @binding(8) var<storage, read> sources: array<vec4<u32>>;
 
 fn row_flag(t: u32) -> u32 {
@@ -90,8 +94,16 @@ fn xy_flag(t: u32) -> u32 {
     return p.total_rows + p.total_cols + t;
 }
 
-// Cell (l, y, x) of problem `m` was lowered by a pass of `kind`: mark the other two lines
-// through it.
+fn diag1_flag(t: u32) -> u32 {
+    return p.total_rows + p.total_cols + p.total_xys + t;
+}
+
+fn diag2_flag(t: u32) -> u32 {
+    return p.total_rows + p.total_cols + p.total_xys + p.total_diags + t;
+}
+
+// Cell (l, y, x) of problem `m` was lowered by a pass of `kind`: mark the other lines
+// through it (`kind = 99u` marks all lines, used by `seed`).
 fn mark(m: Meta, kind: u32, l: u32, y: u32, x: u32) {
     if (kind != 0u) {
         atomicStore(&dirty[row_flag(m.rows_start + l * m.h + y)], 1u);
@@ -102,9 +114,20 @@ fn mark(m: Meta, kind: u32, l: u32, y: u32, x: u32) {
     if (kind != 2u) {
         atomicStore(&dirty[xy_flag(m.xys_start + y * m.w + x)], 1u);
     }
+    if (m.diagonal != 0u) {
+        let n_diag = m.w + m.h - 1u;
+        if (kind != 3u) {
+            let d1 = x + (m.h - 1u - y);
+            atomicStore(&dirty[diag1_flag(m.diags_start + l * n_diag + d1)], 1u);
+        }
+        if (kind != 4u) {
+            let d2 = x + y;
+            atomicStore(&dirty[diag2_flag(m.diags_start + l * n_diag + d2)], 1u);
+        }
+    }
 }
 
-// Problem owning work item `t` of a pass (kind 0 rows, 1 cols, 2 xys): last start <= t.
+// Problem owning work item `t` of a pass (kind 0 rows, 1 cols, 2 xys, 3/4 diags): last start <= t.
 fn problem_of(t: u32, kind: u32) -> u32 {
     var lo = 0u;
     var hi = p.n_problems;
@@ -114,6 +137,7 @@ fn problem_of(t: u32, kind: u32) -> u32 {
         var s = m.rows_start;
         if (kind == 1u) { s = m.cols_start; }
         if (kind == 2u) { s = m.xys_start; }
+        if (kind >= 3u) { s = m.diags_start; }
         if (s <= t) { lo = mid; } else { hi = mid; }
     }
     return lo;
@@ -164,6 +188,13 @@ fn sadd(a: u32, b: u32) -> u32 {
     return select(a + b, INF, a > INF - b);
 }
 
+fn diag_cost(c: u32) -> u32 {
+    if (c == INF) {
+        return INF;
+    }
+    return sadd(c, (c / 70u) * 29u + ((c % 70u) * 29u) / 70u);
+}
+
 // The operator x ↦ min(x + a, b); `then(f, g)` = g ∘ f. Identity: (0, INF).
 fn then(f: vec2<u32>, g: vec2<u32>) -> vec2<u32> {
     return vec2<u32>(sadd(f.x, g.x), min(sadd(f.y, g.x), g.y));
@@ -177,21 +208,28 @@ var<workgroup> scan: array<vec2<u32>, LT>;
 // base, stride, len, kind of this workgroup's line.
 var<workgroup> line: vec4<u32>;
 var<workgroup> line_hit: atomic<u32>;
-// Whether this workgroup's line is dirty; its problem, layer and fixed coordinate.
+// Whether this workgroup's line is dirty; its problem, layer and fixed / start coords.
 var<workgroup> line_go: u32;
 var<workgroup> line_meta: Meta;
-var<workgroup> line_fix: vec2<u32>;
+var<workgroup> line_fix: vec4<u32>;
 // Direction extra of the line's layer.
 var<workgroup> line_add: u32;
 
-// One direction over the line: position q of the walk is cell `base + pos·stride` with
+fn line_cell(info: vec4<u32>, pos: u32) -> u32 {
+    let kind = info.w;
+    if (kind == 4u) {
+        return info.x + (line_fix.z - pos) * line_meta.w + (line_fix.y + pos);
+    }
+    return info.x + pos * info.y;
+}
+
+// One direction over the line: position q of the walk is cell at `pos` with
 // pos = q, or len - 1 - q when `rev`. Returns whether this thread lowered a distance.
 fn scan_line(lid: u32, info: vec4<u32>, rev: bool) -> bool {
-    let base = info.x;
-    let stride = info.y;
     let len = info.z;
     let kind = info.w;
     let add = line_add;
+    let w = line_meta.w;
     var hit = false;
     var carry = INF; // distance of the cell before this tile
     for (var start = 0u; start < len; start += TILE) {
@@ -205,9 +243,39 @@ fn scan_line(lid: u32, info: vec4<u32>, rev: bool) -> bool {
             ds[k] = INF;
             if (q < len) {
                 let pos = select(q, len - 1u - q, rev);
-                let i = base + pos * stride;
-                cs[k] = sadd(cost[i], add);
+                let i = line_cell(info, pos);
                 ds[k] = dist[i];
+                if (kind < 3u) {
+                    cs[k] = sadd(cost[i], add);
+                } else if (q == 0u) {
+                    cs[k] = 0u;
+                } else {
+                    // Check the two cells the 45° step cuts past (no corner cutting).
+                    var c1: u32;
+                    var c2: u32;
+                    if (kind == 3u) {
+                        if (!rev) {
+                            c1 = cost[i - 1u];
+                            c2 = cost[i - w];
+                        } else {
+                            c1 = cost[i + 1u];
+                            c2 = cost[i + w];
+                        }
+                    } else {
+                        if (!rev) {
+                            c1 = cost[i - 1u];
+                            c2 = cost[i + w];
+                        } else {
+                            c1 = cost[i + 1u];
+                            c2 = cost[i - w];
+                        }
+                    }
+                    if (c1 == INF || c2 == INF) {
+                        cs[k] = INF;
+                    } else {
+                        cs[k] = sadd(diag_cost(cost[i]), add);
+                    }
+                }
             }
             f = then(f, vec2<u32>(cs[k], ds[k]));
         }
@@ -238,13 +306,16 @@ fn scan_line(lid: u32, info: vec4<u32>, rev: bool) -> bool {
                 v = min(sadd(v, cs[k]), ds[k]);
                 if (v < ds[k]) {
                     let pos = select(q, len - 1u - q, rev);
-                    dist[base + pos * stride] = v;
+                    dist[line_cell(info, pos)] = v;
                     hit = true;
-                    // Rows: pos = x, fixed y. Columns: pos = y, fixed x.
                     if (kind == 0u) {
                         mark(line_meta, 0u, line_fix.x, line_fix.y, pos);
-                    } else {
+                    } else if (kind == 1u) {
                         mark(line_meta, 1u, line_fix.x, pos, line_fix.y);
+                    } else if (kind == 3u) {
+                        mark(line_meta, 3u, line_fix.x, line_fix.z + pos, line_fix.y + pos);
+                    } else {
+                        mark(line_meta, 4u, line_fix.x, line_fix.z - pos, line_fix.y + pos);
                     }
                 }
             }
@@ -290,7 +361,7 @@ fn relax_rows(
         let y = r % m.h;
         line = vec4<u32>(m.off + l * m.w * m.h + y * m.w, 1u, m.w, 0u);
         line_meta = m;
-        line_fix = vec2<u32>(l, y);
+        line_fix = vec4<u32>(l, y, 0u, 0u);
         line_add = extras[m.extra_start + l].x;
         line_go = atomicExchange(&dirty[row_flag(t)], 0u);
         atomicStore(&line_hit, 0u);
@@ -314,9 +385,85 @@ fn relax_cols(
         let x = r % m.w;
         line = vec4<u32>(m.off + l * m.w * m.h + x, m.w, m.h, 1u);
         line_meta = m;
-        line_fix = vec2<u32>(l, x);
+        line_fix = vec4<u32>(l, x, 0u, 0u);
         line_add = extras[m.extra_start + l].y;
         line_go = atomicExchange(&dirty[col_flag(t)], 0u);
+        atomicStore(&line_hit, 0u);
+    }
+    relax_line(lid);
+}
+
+// Main diagonals (+1, +1) per layer: d = x + (h - 1 - y) in 0..(w + h - 1).
+@compute @workgroup_size(LT)
+fn relax_diag1(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let t = wid.y * p.stride_diags + wid.x;
+    if (t >= p.total_diags) {
+        return;
+    }
+    if (lid == 0u) {
+        let m = metas[problem_of(t, 3u)];
+        let n_diag = m.w + m.h - 1u;
+        let r = t - m.diags_start;
+        let l = r / n_diag;
+        let d = r % n_diag;
+        var x0: u32;
+        var y0: u32;
+        var len: u32;
+        if (d < m.h) {
+            x0 = 0u;
+            y0 = m.h - 1u - d;
+            len = min(m.w, d + 1u);
+        } else {
+            x0 = d - (m.h - 1u);
+            y0 = 0u;
+            len = min(m.w - x0, m.h);
+        }
+        line = vec4<u32>(m.off + l * m.w * m.h + y0 * m.w + x0, m.w + 1u, len, 3u);
+        line_meta = m;
+        line_fix = vec4<u32>(l, x0, y0, 0u);
+        line_add = extras[m.extra_start + l].z;
+        line_go = atomicExchange(&dirty[diag1_flag(t)], 0u);
+        atomicStore(&line_hit, 0u);
+    }
+    relax_line(lid);
+}
+
+// Anti-diagonals (+1, -1) per layer: d = x + y in 0..(w + h - 1).
+@compute @workgroup_size(LT)
+fn relax_diag2(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_index) lid: u32,
+) {
+    let t = wid.y * p.stride_diags + wid.x;
+    if (t >= p.total_diags) {
+        return;
+    }
+    if (lid == 0u) {
+        let m = metas[problem_of(t, 4u)];
+        let n_diag = m.w + m.h - 1u;
+        let r = t - m.diags_start;
+        let l = r / n_diag;
+        let d = r % n_diag;
+        var x0: u32;
+        var y0: u32;
+        var len: u32;
+        if (d < m.h) {
+            x0 = 0u;
+            y0 = d;
+            len = min(m.w, d + 1u);
+        } else {
+            x0 = d - (m.h - 1u);
+            y0 = m.h - 1u;
+            len = min(m.w - x0, m.h);
+        }
+        line = vec4<u32>(m.off + l * m.w * m.h, 0u, len, 4u);
+        line_meta = m;
+        line_fix = vec4<u32>(l, x0, y0, 0u);
+        line_add = extras[m.extra_start + l].z;
+        line_go = atomicExchange(&dirty[diag2_flag(t)], 0u);
         atomicStore(&line_hit, 0u);
     }
     relax_line(lid);
@@ -351,9 +498,14 @@ fn seed(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = gid.x;
     if (t < p.n_sources) {
         let s = sources[t];
+        let m = metas[s.y];
+        let local_i = s.z;
+        let plane = m.w * m.h;
+        let l = local_i / plane;
+        let r = local_i % plane;
+        let y = r / m.w;
+        let x = r % m.w;
         dist[s.x] = 0u;
-        atomicStore(&dirty[row_flag(s.y)], 1u);
-        atomicStore(&dirty[col_flag(s.z)], 1u);
-        atomicStore(&dirty[xy_flag(s.w)], 1u);
+        mark(m, 99u, l, y, x);
     }
 }

@@ -36,7 +36,8 @@ struct Params {
     stride: u32,
     /// Search window (inclusive cell box; the whole grid when the request has none).
     win: [u32; 4],
-    _pad: [u32; 2],
+    diagonal: u32,
+    _pad: u32,
 }
 
 pub struct GpuSolver {
@@ -148,7 +149,8 @@ impl GpuSolver {
                 let (x0, y0, x1, y1) = req.window.unwrap_or((0, 0, grid.nx - 1, grid.ny - 1));
                 [x0, y0, x1, y1]
             },
-            _pad: [0; 2],
+            diagonal: u32::from(grid.diagonal),
+            _pad: 0,
         };
 
         let storage = |label, data: &[u32], extra| {
@@ -171,6 +173,7 @@ impl GpuSolver {
             wgpu::BufferUsages::empty(),
         );
         let dir_buf = storage("dir_extra", &grid.dir_extra, wgpu::BufferUsages::empty());
+        let diag_buf = storage("diag_extra", &grid.diag_extra, wgpu::BufferUsages::empty());
         let dist_buf = storage("dist", &init, wgpu::BufferUsages::COPY_SRC);
         let flag_buf = storage(
             "changed",
@@ -219,6 +222,10 @@ impl GpuSolver {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: dir_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: diag_buf.as_entire_binding(),
                 },
             ],
         });
@@ -280,9 +287,6 @@ impl WavefrontSolver for GpuSolver {
         &mut self,
         problems: &[WindowProblem],
     ) -> Result<Vec<Vec<u32>>, RouteError> {
-        if problems.iter().any(|p| p.diagonal) {
-            return Err(no_diagonal());
-        }
         if problems.iter().any(|p| p.bend_cost > 0) {
             return Err(sigil_router::sweep::no_bends());
         }
@@ -300,19 +304,9 @@ impl WavefrontSolver for GpuSolver {
         grid: &RoutingGrid,
         req: &WaveRequest,
     ) -> Result<DistanceField, RouteError> {
-        if grid.diagonal {
-            return Err(no_diagonal());
-        }
         if grid.bend_cost > 0 {
             return Err(sigil_router::sweep::no_bends());
         }
         Ok(self.solve_inner(grid, req).await?)
     }
-}
-
-// TODO(phase 1): 45° steps in `wavefront.wgsl` and `sweep.wgsl` (two more sweep
-// directions per round). Until then the GPU refuses them rather than return a field that
-// differs from the CPU reference.
-fn no_diagonal() -> RouteError {
-    RouteError::Backend("45° steps (--diagonal) are not implemented on the GPU yet".into())
 }

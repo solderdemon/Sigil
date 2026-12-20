@@ -61,8 +61,16 @@ fn gpu_distance_field_equals_cpu() {
         window: Some((40, 30, 220, 195)),
         ..full.clone()
     };
-    for req in [full, windowed] {
+    for req in [full.clone(), windowed.clone()] {
         check(&mut gpu, &grid, &req);
+    }
+
+    // 45° steps (8-neighbour + no corner cutting + per-layer diag_extra).
+    let mut diag_grid = grid.clone();
+    diag_grid.diagonal = true;
+    diag_grid.diag_extra = vec![0, 5, 12, u32::MAX];
+    for req in [full, windowed] {
+        check(&mut gpu, &diag_grid, &req);
     }
 }
 

@@ -129,25 +129,18 @@ impl Fill {
         }
         if board.boundary.len() >= 3 {
             let mut on_board = vec![false; open.len()];
-            fill.add_inside(&mut on_board, std::iter::once(&board.boundary));
+            let polys = std::iter::once(&board.boundary)
+                .chain(board.extra_boundaries.iter().filter(|b| b.len() >= 3));
+            fill.add_inside(&mut on_board, polys);
             open.iter_mut().zip(on_board).for_each(|(o, b)| *o &= b);
         }
         let reach = |d: Nm| ((d + MIN_FILL_WIDTH / 2) as f64).hypot(step as f64 / 2.0);
         for ring in plane.rings() {
             fill.clear_ring(&mut open, ring, reach(0));
         }
-        let outline = [
-            board.outline.min,
-            Point::new(board.outline.max.x, board.outline.min.y),
-            board.outline.max,
-            Point::new(board.outline.min.x, board.outline.max.y),
-        ];
-        let edge = if board.boundary.len() >= 3 {
-            &board.boundary[..]
-        } else {
-            &outline
-        };
-        fill.clear_ring(&mut open, edge, reach(board.rules.edge_clearance));
+        for edge in board.boundaries() {
+            fill.clear_ring(&mut open, &edge, reach(board.rules.edge_clearance));
+        }
 
         let own = board.clearance_of(net).max(board.rules.plane_clearance);
         let clearance = |n: Option<NetId>| match n {
@@ -458,7 +451,7 @@ impl Board {
                 at(self.outline.min.x, self.outline.width(), i % SHARE_SAMPLES),
                 at(self.outline.min.y, self.outline.height(), i / SHARE_SAMPLES),
             );
-            if self.boundary.len() >= 3 && !point_in_polygon(p, &self.boundary) {
+            if !self.contains_point(p) {
                 continue;
             }
             on_board += 1;

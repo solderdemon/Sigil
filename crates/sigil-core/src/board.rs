@@ -186,6 +186,12 @@ pub struct Board {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub boundary: Vec<Point>,
+    /// Additional disjoint board edge polygons (e.g. panels with multiple outlines).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub extra_boundaries: Vec<Vec<Point>>,
     pub layers: Vec<Layer>,
     pub nets: Vec<Net>,
     pub pads: Vec<Pad>,
@@ -281,6 +287,42 @@ impl Board {
     /// Total routed track length.
     pub fn track_length(&self) -> Nm {
         tracks_length(&self.tracks)
+    }
+
+    /// All board edge polygons (closed implicitly). Falls back to the 4 corners of `outline`
+    /// when `boundary` has fewer than 3 vertices.
+    pub fn boundaries(&self) -> Vec<Vec<Point>> {
+        if self.boundary.len() >= 3 {
+            let mut out = Vec::with_capacity(1 + self.extra_boundaries.len());
+            out.push(self.boundary.clone());
+            for b in &self.extra_boundaries {
+                if b.len() >= 3 {
+                    out.push(b.clone());
+                }
+            }
+            out
+        } else {
+            let o = self.outline;
+            vec![vec![
+                o.min,
+                Point::new(o.max.x, o.min.y),
+                o.max,
+                Point::new(o.min.x, o.max.y),
+            ]]
+        }
+    }
+
+    /// Whether `p` lies inside the board (any of its outline polygons, or `outline` if none).
+    pub fn contains_point(&self, p: Point) -> bool {
+        if self.boundary.len() >= 3 {
+            crate::geom::point_in_polygon(p, &self.boundary)
+                || self
+                    .extra_boundaries
+                    .iter()
+                    .any(|b| b.len() >= 3 && crate::geom::point_in_polygon(p, b))
+        } else {
+            self.outline.contains(p)
+        }
     }
 }
 

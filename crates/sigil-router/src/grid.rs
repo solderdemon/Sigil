@@ -4,9 +4,7 @@
 //! ([`NO_OWNER`] = free). A cell owned by another net is impassable for the net being
 //! routed. Both arrays are flat `Vec<u32>` so they upload to the GPU as-is.
 
-use sigil_core::{
-    Board, Keepout, LayerId, NetId, Nm, Pad, Point, Rect, point_in_polygon, point_segment_distance,
-};
+use sigil_core::{Board, Keepout, LayerId, NetId, Nm, Pad, Point, Rect, point_segment_distance};
 
 use crate::RouteError;
 
@@ -301,30 +299,23 @@ impl RoutingGrid {
     }
 
     /// Per cell of one layer plane: distance of its centre to the board edge (the
-    /// `boundary` polygon, else the `outline` rectangle), `0` outside the board.
+    /// `boundary` polygons, else the `outline` rectangle), `0` outside the board.
     pub fn edge_distances(&self, board: &Board) -> Vec<f64> {
-        let poly: Vec<Point> = if board.boundary.len() >= 3 {
-            board.boundary.clone()
-        } else {
-            let o = board.outline;
-            vec![
-                o.min,
-                Point::new(o.max.x, o.min.y),
-                o.max,
-                Point::new(o.min.x, o.max.y),
-            ]
-        };
-        let edges: Vec<((f64, f64), (f64, f64))> = (0..poly.len())
-            .map(|i| {
-                let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
-                ((a.x as f64, a.y as f64), (b.x as f64, b.y as f64))
+        let polys = board.boundaries();
+        let edges: Vec<((f64, f64), (f64, f64))> = polys
+            .iter()
+            .flat_map(|poly| {
+                (0..poly.len()).map(|i| {
+                    let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+                    ((a.x as f64, a.y as f64), (b.x as f64, b.y as f64))
+                })
             })
             .collect();
         let mut out = Vec::with_capacity((self.nx * self.ny) as usize);
         for y in 0..self.ny {
             for x in 0..self.nx {
                 let (c, _) = self.center_of(self.idx(x, y, 0));
-                if !point_in_polygon(c, &poly) {
+                if !board.contains_point(c) {
                     out.push(0.0);
                     continue;
                 }

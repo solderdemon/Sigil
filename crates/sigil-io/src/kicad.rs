@@ -8,7 +8,7 @@
 //! pour `zone`s (`Plane`), and rule-area keep-outs (`Keepout`). [`write_pcb`] writes
 //! newly routed `segment`s and `via`s back into the original `.kicad_pcb` text.
 //!
-//! TODO(phase 2): drill offsets/slots and `.kicad_pro` design rules.
+//! TODO(phase 2): drill offsets/slots.
 
 use std::collections::HashMap;
 
@@ -1070,6 +1070,39 @@ fn points_bbox(pts: &[Point]) -> Option<Rect> {
     Some(r)
 }
 
+/// Apply design rules from a KiCad project file (`.kicad_pro`, JSON) onto `board`.
+///
+/// Reads `board.design_settings.rules` (`min_track_width`, `min_copper_edge_clearance`,
+/// `min_hole_clearance`, `min_via_annular_width`) when present and positive.
+pub fn apply_kicad_pro(board: &mut Board, src: &str) -> Result<(), IoError> {
+    let doc: serde_json::Value = serde_json::from_str(src)?;
+    let Some(rules) = doc
+        .get("board")
+        .and_then(|b| b.get("design_settings"))
+        .and_then(|ds| ds.get("rules"))
+        .and_then(|r| r.as_object())
+    else {
+        return Ok(());
+    };
+    let pos_mm = |key: &str| -> Option<Nm> {
+        let v = rules.get(key)?.as_f64()?;
+        (v.is_finite() && v > 0.0).then(|| mm(v))
+    };
+    if let Some(w) = pos_mm("min_track_width") {
+        board.rules.min_track_width = Some(w);
+    }
+    if let Some(c) = pos_mm("min_copper_edge_clearance") {
+        board.rules.edge_clearance = c;
+    }
+    if let Some(h) = pos_mm("min_hole_clearance") {
+        board.rules.hole_to_hole = h;
+    }
+    if let Some(a) = pos_mm("min_via_annular_width") {
+        board.rules.min_annular_ring = a;
+    }
+    Ok(())
+}
+
 /// Write routed `tracks` and `vias` into an existing `.kicad_pcb` source string, inserting
 /// them right before the closing `)` of `(kicad_pcb …)` so footprints, zones, rules,
 /// graphics, and pre-existing copper stay untouched.
@@ -1477,5 +1510,47 @@ mod tests {
         let reloaded = from_str(&out).unwrap();
         assert_eq!(reloaded.tracks, new_tracks);
         assert_eq!(reloaded.vias, new_vias);
+    }
+
+    #[test]
+    fn apply_kicad_pro_reads_design_rules() {
+        let mut board = Board::with_signal_layers(
+            Rect::new(Point::new(0, 0), Point::new(mm(10.0), mm(10.0))),
+            2,
+        );
+        let pro = r#"{
+            "board": {
+                "design_settings": {
+                    "rules": {
+                        "min_track_width": 0.127,
+                        "min_copper_edge_clearance": 0.5,
+                        "min_hole_clearance": 0.3,
+                        "min_via_annular_width": 0.125
+                    }
+                }
+            }
+        }"#;
+        apply_kicad_pro(&mut board, pro).unwrap();
+        assert_eq!(board.rules.min_track_width, Some(mm(0.127)));
+        assert_eq!(board.rules.edge_clearance, mm(0.5));
+        assert_eq!(board.rules.hole_to_hole, mm(0.3));
+        assert_eq!(board.rules.min_annular_ring, mm(0.125));
+    }
+
+    #[test]
+    fn apply_kicad_pro_ignores_zero_or_missing_rules() {
+        let mut board = Board::with_signal_layers(
+            Rect::new(Point::new(0, 0), Point::new(mm(10.0), mm(10.0))),
+            2,
+        );
+        let orig = board.rules.clone();
+        apply_kicad_pro(
+            &mut board,
+            r#"{"board":{"design_settings":{"rules":{"min_track_width":0.0}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(board.rules, orig);
+        apply_kicad_pro(&mut board, "{}").unwrap();
+        assert_eq!(board.rules, orig);
     }
 }

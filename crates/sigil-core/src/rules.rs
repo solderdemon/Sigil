@@ -25,6 +25,14 @@ pub struct DesignRules {
     /// Gap around a pad of the plane's own net, bridged by thermal spokes.
     #[cfg_attr(feature = "serde", serde(default = "default_thermal_gap"))]
     pub thermal_gap: Nm,
+    /// Minimum allowed track width from the board's own rules (e.g. `.kicad_pro`),
+    /// used as the default floor for fine-pitch escape neck-down when `RouteOptions::neck_width`
+    /// is not set explicitly. A DSN does not carry it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub min_track_width: Option<Nm>,
 }
 
 /// KiCad's default zone clearance. A plane that really has less only connects better.
@@ -84,6 +92,7 @@ impl Default for DesignRules {
             min_annular_ring: default_annular_ring(),
             plane_clearance: default_plane_clearance(),
             thermal_gap: default_thermal_gap(),
+            min_track_width: None,
         }
     }
 }

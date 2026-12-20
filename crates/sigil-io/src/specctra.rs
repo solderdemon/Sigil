@@ -224,32 +224,43 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
         vias: via_sizes(root.child("library"), frame),
     };
 
-    // Board edge.
-    if let Some(b) = structure.child("boundary").and_then(|b| b.args().first()) {
-        let v = nums(&b.args()[1.min(b.args().len())..])?;
-        board.boundary = match b.head() {
-            Some("path") | Some("polygon") => v
-                .get(1..)
-                .unwrap_or(&[])
-                .chunks_exact(2)
-                .map(|c| frame.pt(c[0], c[1]))
-                .collect(),
-            Some("rect") if v.len() >= 4 => vec![
-                frame.pt(v[0], v[1]),
-                frame.pt(v[2], v[1]),
-                frame.pt(v[2], v[3]),
-                frame.pt(v[0], v[3]),
-            ],
-            _ => Vec::new(),
-        };
-        if board.boundary.first() == board.boundary.last() {
-            board.boundary.pop();
+    // Board edge (one or more polygons; panels can have several `(boundary ...)` entries
+    // or multiple shapes inside one `(boundary ...)`).
+    let mut boundaries: Vec<Vec<Point>> = Vec::new();
+    for bnode in structure.children("boundary") {
+        for b in bnode.args() {
+            let v = nums(&b.args()[1.min(b.args().len())..])?;
+            let mut poly = match b.head() {
+                Some("path") | Some("polygon") => v
+                    .get(1..)
+                    .unwrap_or(&[])
+                    .chunks_exact(2)
+                    .map(|c| frame.pt(c[0], c[1]))
+                    .collect(),
+                Some("rect") if v.len() >= 4 => vec![
+                    frame.pt(v[0], v[1]),
+                    frame.pt(v[2], v[1]),
+                    frame.pt(v[2], v[3]),
+                    frame.pt(v[0], v[3]),
+                ],
+                _ => Vec::new(),
+            };
+            if poly.first() == poly.last() {
+                poly.pop();
+            }
+            if poly.len() >= 3 {
+                boundaries.push(poly);
+            }
         }
     }
-    if board.boundary.len() < 3 {
+    if boundaries.is_empty() {
         return Err(bad("missing or unsupported (boundary)"));
     }
-    board.outline = bbox(&board.boundary);
+    let all_pts: Vec<Point> = boundaries.iter().flatten().copied().collect();
+    board.outline = bbox(&all_pts);
+    let mut it = boundaries.into_iter();
+    board.boundary = it.next().unwrap();
+    board.extra_boundaries = it.collect();
 
     // Library: padstacks + images.
     let library = root

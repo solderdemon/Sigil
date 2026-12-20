@@ -18,7 +18,7 @@ struct Params {
     win_y0: u32,
     win_x1: u32,
     win_y1: u32,
-    _pad0: u32,
+    diagonal: u32,
     _pad1: u32,
 }
 
@@ -30,9 +30,23 @@ struct Params {
 @group(0) @binding(5) var<storage, read> via_penalty: array<u32>;
 // Extra cost of an in-plane step per layer: [2l] horizontal, [2l + 1] vertical.
 @group(0) @binding(6) var<storage, read> dir_extra: array<u32>;
+// Extra cost of a 45° step per layer.
+@group(0) @binding(7) var<storage, read> diag_extra: array<u32>;
 
 fn sat_add(a: u32, b: u32) -> u32 {
     return select(a + b, INF, a > INF - b);
+}
+
+fn passable(j: u32) -> bool {
+    let o = owner[j];
+    return cost[j] != INF && (o == NO_OWNER || o == p.net);
+}
+
+fn diag_cost(c: u32) -> u32 {
+    if (c == INF) {
+        return INF;
+    }
+    return sat_add(c, (c / 70u) * 29u + ((c % 70u) * 29u) / 70u);
 }
 
 fn relax(best: u32, n: u32, step: u32) -> u32 {
@@ -72,6 +86,25 @@ fn relax_step(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (x + 1u < p.nx) { best = relax(best, i + 1u, ch); }
     if (y > 0u)        { best = relax(best, i - p.nx, cv); }
     if (y + 1u < p.ny) { best = relax(best, i + p.nx, cv); }
+    if (p.diagonal != 0u) {
+        let cd = sat_add(diag_cost(c), diag_extra[l]);
+        let w = x > 0u;
+        let e = x + 1u < p.nx;
+        let n = y > 0u;
+        let s = y + 1u < p.ny;
+        if (w && n && passable(i - 1u) && passable(i - p.nx)) {
+            best = relax(best, i - p.nx - 1u, cd);
+        }
+        if (e && n && passable(i + 1u) && passable(i - p.nx)) {
+            best = relax(best, i - p.nx + 1u, cd);
+        }
+        if (w && s && passable(i - 1u) && passable(i + p.nx)) {
+            best = relax(best, i + p.nx - 1u, cd);
+        }
+        if (e && s && passable(i + 1u) && passable(i + p.nx)) {
+            best = relax(best, i + p.nx + 1u, cd);
+        }
+    }
     // Saturating, exactly like sigil_router::solver::step_cost.
     let vc = sat_add(sat_add(c, p.via_cost), via_penalty[i]);
     if (vc != INF) {

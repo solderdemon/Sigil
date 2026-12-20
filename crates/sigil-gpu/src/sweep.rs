@@ -34,7 +34,9 @@ struct Params {
     total_cells: u32,
     n_sources: u32,
     stride_cells: u32,
-    _pad: [u32; 2],
+    total_diags: u32,
+    stride_diags: u32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -49,7 +51,9 @@ struct Meta {
     xys_start: u32,
     via_cost: u32,
     extra_start: u32,
-    _pad: [u32; 3],
+    diags_start: u32,
+    diagonal: u32,
+    _pad0: u32,
 }
 
 /// Counters of the batched GPU path.
@@ -122,6 +126,8 @@ struct Buffers {
 pub(crate) struct SweepKernel {
     rows: wgpu::ComputePipeline,
     cols: wgpu::ComputePipeline,
+    diag1: wgpu::ComputePipeline,
+    diag2: wgpu::ComputePipeline,
     vias: wgpu::ComputePipeline,
     init: wgpu::ComputePipeline,
     seed: wgpu::ComputePipeline,
@@ -173,6 +179,8 @@ impl SweepKernel {
         Self {
             rows: pipeline("relax_rows"),
             cols: pipeline("relax_cols"),
+            diag1: pipeline("relax_diag1"),
+            diag2: pipeline("relax_diag2"),
             vias: pipeline("relax_vias"),
             init: pipeline("init"),
             seed: pipeline("seed"),
@@ -202,7 +210,7 @@ impl SweepKernel {
         let metas = buf("sweep metas", size.problems, meta, st);
         let cost = buf("sweep cost", size.cells, 4, st);
         let via_penalty = buf("sweep via penalty", size.cells, 4, st);
-        let extras = buf("sweep extras", size.extras, 8, st);
+        let extras = buf("sweep extras", size.extras, 16, st);
         let dist = buf("sweep dist", size.cells, 4, U::STORAGE | U::COPY_SRC);
         let changed = buf("sweep changed", 1, 4, st | U::COPY_SRC);
         let dirty = buf("sweep dirty", size.items, 4, st);
@@ -266,10 +274,10 @@ impl SweepKernel {
             return Ok(Vec::new());
         }
         let mut metas = Vec::with_capacity(problems.len());
-        let mut extras: Vec<[u32; 2]> = Vec::new();
+        let mut extras: Vec<[u32; 4]> = Vec::new();
         let mut sources: Vec<[u32; 4]> = Vec::new();
-        let (mut off, mut rows, mut cols, mut xys) = (0u32, 0u32, 0u32, 0u32);
-        for p in problems {
+        let (mut off, mut rows, mut cols, mut xys, mut diags) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for (prob_idx, p) in problems.iter().enumerate() {
             let m = Meta {
                 off,
                 w: p.w,
@@ -280,30 +288,32 @@ impl SweepKernel {
                 xys_start: xys,
                 via_cost: p.via_cost,
                 extra_start: extras.len() as u32,
-                _pad: [0; 3],
+                diags_start: diags,
+                diagonal: u32::from(p.diagonal),
+                _pad0: 0,
             };
-            extras.extend_from_slice(&p.dir_extra);
-            // A source's cell, row, column and stack: those lines start dirty.
+            for l in 0..p.nl as usize {
+                let [hx, vx] = p.dir_extra[l];
+                let dx = p.diag_extra.get(l).copied().unwrap_or(0);
+                extras.push([hx, vx, dx, 0]);
+            }
             for &s in &p.sources {
-                let (l, r) = (s / (p.w * p.h), s % (p.w * p.h));
-                let (y, x) = (r / p.w, r % p.w);
-                sources.push([
-                    m.off + s,
-                    m.rows_start + l * p.h + y,
-                    m.cols_start + l * p.w + x,
-                    m.xys_start + r,
-                ]);
+                sources.push([m.off + s, prob_idx as u32, s, 0]);
             }
             metas.push(m);
             off += p.len() as u32;
             rows += p.h * p.nl;
             cols += p.w * p.nl;
             xys += p.w * p.h;
+            if p.diagonal {
+                diags += (p.w + p.h - 1) * p.nl;
+            }
         }
         let n = off;
+        let total_items = rows + cols + xys + 2 * diags;
         let need = Sizes {
             cells: n,
-            items: rows + cols + xys,
+            items: total_items,
             problems: metas.len() as u32,
             extras: extras.len() as u32,
             sources: sources.len() as u32,
@@ -332,9 +342,10 @@ impl SweepKernel {
                 if per == 1 { wx } else { wx * per },
             )
         };
-        let (gr, gc, gv, gn) = (
+        let (gr, gc, gd, gv, gn) = (
             fold(rows, 1),
             fold(cols, 1),
+            fold(diags, 1),
             fold(xys, WORKGROUP),
             fold(n, WORKGROUP),
         );
@@ -349,7 +360,9 @@ impl SweepKernel {
             total_cells: n,
             n_sources: sources.len() as u32,
             stride_cells: gn.2,
-            _pad: [0; 2],
+            total_diags: diags,
+            stride_diags: gd.2,
+            _pad: [0; 3],
         };
         queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&b.metas, 0, bytemuck::cast_slice(&metas));
@@ -363,14 +376,20 @@ impl SweepKernel {
             queue.write_buffer(&b.via_penalty, at, bytemuck::cast_slice(&p.via_penalty));
         }
 
-        let passes = [(&self.rows, gr), (&self.cols, gc), (&self.vias, gv)];
+        let mut passes: Vec<(&wgpu::ComputePipeline, (u32, u32, u32))> =
+            vec![(&self.rows, gr), (&self.cols, gc)];
+        if diags > 0 {
+            passes.push((&self.diag1, gd));
+            passes.push((&self.diag2, gd));
+        }
+        passes.push((&self.vias, gv));
         // A fixed point needs at most `n` rounds (every round finalises ≥ 1 cell).
         let mut rounds = 0u32;
         loop {
             queue.write_buffer(&b.changed, 0, bytemuck::bytes_of(&0u32));
             let mut enc = dev.create_command_encoder(&Default::default());
             if rounds == 0 {
-                enc.clear_buffer(&b.dirty, 0, Some((rows + cols + xys) as u64 * 4));
+                enc.clear_buffer(&b.dirty, 0, Some(total_items as u64 * 4));
             }
             let block = if rounds == 0 {
                 FIRST_ROUNDS

@@ -48,21 +48,13 @@ pub(crate) fn grid_shift(board: &Board, pitch: Nm, keepout: impl Fn(Nm) -> Nm, e
             })
             .collect();
         let o = board.outline;
-        let corners = if board.boundary.len() >= 3 {
-            board.boundary.clone()
-        } else {
-            vec![
-                o.min,
-                Point::new(o.max.x, o.min.y),
-                o.max,
-                Point::new(o.min.x, o.max.y),
-            ]
-        };
         // Only edges that run across the axis make a gap with parallel sides.
-        walls.extend((0..corners.len()).filter_map(|i| {
-            let w = wall(corners[i], corners[(i + 1) % corners.len()], edge, signal);
-            (w.along.1 - w.along.0 <= 1000 && w.across.0 < w.across.1).then_some(w)
-        }));
+        for corners in board.boundaries() {
+            walls.extend((0..corners.len()).filter_map(|i| {
+                let w = wall(corners[i], corners[(i + 1) % corners.len()], edge, signal);
+                (w.along.1 - w.along.0 <= 1000 && w.across.0 < w.across.1).then_some(w)
+            }));
+        }
         best_shift(&gaps(walls, pitch), pick(o.min).0, pitch)
     };
     Point::new(axis(false), axis(true))

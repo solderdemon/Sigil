@@ -307,6 +307,9 @@ function draw() {
   if (board.boundary?.length >= 3) {
     ctx.beginPath();
     drawPoly(ctx, board.boundary, X, Y);
+    for (const b of board.extra_boundaries || []) {
+      if (b.length >= 3) drawPoly(ctx, b, X, Y);
+    }
     ctx.stroke();
   } else {
     const o = board.outline;

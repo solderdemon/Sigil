@@ -489,30 +489,19 @@ pub fn check(board: &Board) -> DrcReport {
     }
 }
 
-/// Board edge as closed polygon edges (`boundary`, else the `outline` rectangle).
+/// Board edge as closed polygon edges (`boundary` + `extra_boundaries`, else the `outline` rectangle).
 fn board_edges(board: &Board) -> Vec<(Point, Point)> {
-    let poly: Vec<Point> = if board.boundary.len() >= 3 {
-        board.boundary.clone()
-    } else {
-        let o = board.outline;
-        vec![
-            o.min,
-            Point::new(o.max.x, o.min.y),
-            o.max,
-            Point::new(o.min.x, o.max.y),
-        ]
-    };
-    (0..poly.len())
-        .map(|i| (poly[i], poly[(i + 1) % poly.len()]))
-        .collect()
+    let mut edges = Vec::new();
+    for poly in board.boundaries() {
+        for i in 0..poly.len() {
+            edges.push((poly[i], poly[(i + 1) % poly.len()]));
+        }
+    }
+    edges
 }
 
 fn inside_board(board: &Board, p: Point) -> bool {
-    if board.boundary.len() >= 3 {
-        crate::geom::point_in_polygon(p, &board.boundary)
-    } else {
-        board.outline.contains(p)
-    }
+    board.contains_point(p)
 }
 
 /// Tracks and vias closer than `edge_clearance` to the board edge (or outside it).
@@ -1103,14 +1092,7 @@ impl<'a> ClearanceIndex<'a> {
         let item = track_item(t);
         let own = self.board.clearance_of(t.net);
         let r = t.width as f64 / 2.0;
-        let inside = |p: Point| {
-            if self.board.boundary.len() >= 3 {
-                crate::geom::point_in_polygon(p, &self.board.boundary)
-            } else {
-                self.board.outline.contains(p)
-            }
-        };
-        if !inside(t.start) || !inside(t.end) {
+        if !self.board.contains_point(t.start) || !self.board.contains_point(t.end) {
             return false;
         }
         if self.edges.iter().any(|&(a, b)| {

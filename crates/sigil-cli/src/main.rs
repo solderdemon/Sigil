@@ -612,7 +612,17 @@ fn load(path: &PathBuf) -> Result<Board> {
     };
     let src =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    Ok(sigil_io::load(format, &src)?)
+    let mut board = sigil_io::load(format, &src)?;
+    if matches!(format, Format::KicadPcb | Format::SpecctraDsn) {
+        let pro = path.with_extension("kicad_pro");
+        if pro.is_file() {
+            let pro_src = std::fs::read_to_string(&pro)
+                .with_context(|| format!("reading {}", pro.display()))?;
+            sigil_io::kicad::apply_kicad_pro(&mut board, &pro_src)
+                .with_context(|| format!("parsing {}", pro.display()))?;
+        }
+    }
+    Ok(board)
 }
 
 fn apply_ses(board: &mut Board, ses: &PathBuf) -> Result<()> {

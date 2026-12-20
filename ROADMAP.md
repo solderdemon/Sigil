@@ -87,7 +87,9 @@ Order matters: each step unblocks the next.
    - [x] Fine-pitch pads between grid lines: exact escapes ([ADR-0009](docs/adr/0009-fine-pitch-escapes.md))
    - [x] Neck-down to the default width in escapes (ADR-0012)
    - [x] Neck-down below the default width: opt-in, `--neck-width-mm` (ADR-0014)
-   - [ ] Take the minimum track width from the board's own rules (not in the DSN; `.kicad_pro` has it)
+   - [x] Take the minimum track width from the board's own rules (`sigil_io::kicad::apply_kicad_pro` reads
+         `min_track_width`, `min_copper_edge_clearance`, `min_hole_clearance`, `min_via_annular_width` from
+         companion `.kicad_pro` into `DesignRules`; used as default escape `neck_width`)
    - [x] The larger clearance of two nets counts, bans per rule class
          ([ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
    - [x] Boards that do not converge: bounded `present`, single connections given up instead of
@@ -113,11 +115,12 @@ Order matters: each step unblocks the next.
          counts one spoke fewer than we do
    - [x] Via size per net class (`use_via`,
          [ADR-0011](docs/adr/0011-clearance-between-net-classes.md))
-   - [ ] `sigil drc` has no options for plane clearance and thermal gap, so with `--ses` it can report
-         dangling tracks that `bench` does not
+   - [x] `sigil drc` options for plane clearance and thermal gap (`RuleArgs`: `--plane-layer`,
+         `--plane-clearance-mm`, `--thermal-gap-mm`, `--edge-clearance-mm`)
    - [x] Cut-outs inside the board: KiCad writes them as `(keepout "" (polygon signal …))` in the
          structure; copper keeps the edge clearance from them (`Keepout::cutout`)
-   - [ ] Several board outlines in one DSN (panels, Issue034): only the first is read
+   - [x] Several board outlines in one DSN (panels, Issue034): all `(boundary …)` polygons loaded into
+         `Board::boundary` + `Board::extra_boundaries` (DRC, planes, grid, align, desktop viewer)
    - [x] Pads on or over the board edge (Issue110): reached at the inner part of their copper
    - [x] Copper-to-edge: `--edge-clearance-mm` (the DSN has no rule). Default stays 0.3 mm;
          KiCad's 0.5 mm as the default would leave 3 more nets open on the dev boards
@@ -127,8 +130,8 @@ Order matters: each step unblocks the next.
          segment-safe distance (`RoutingGrid::track_keepout`)
    - [ ] Track–track footprints are tested on cell centres only (≤ ~16 µm short possible)
    - [x] Keep partially routed nets (ADR-0012)
-   - [ ] Through-via footprint checked on *all* layers during search, not only after
-   - [ ] SMD-SMD clearance
+   - [x] Through-via footprint checked on *all* layers during search (`vfp`, `via_bans`, `via_penalty` span `0..nl`)
+   - [x] SMD-SMD clearance (intentionally left out as pad-to-pad placement; ADR-0007, update)
    - [x] Per-layer preferred direction (H on even layers, V on odd): grid `dir_extra`,
          `RouteOptions::wrong_way_cost` — in the shared cost model (CPU + WGSL)
    - [x] Overlapping pad clearance rings of different nets are blocked (z80 U8, 0.22 mm gaps)
@@ -140,7 +143,8 @@ Order matters: each step unblocks the next.
          [ADR-0005](docs/adr/0005-octilinear-post-pass.md)): chamfers, staircases → diagonals;
          45° steps in the search stay opt-in
    - [ ] Bend cost in the sweep/GPU solvers (direction states in `WindowProblem` + WGSL)
-   - [ ] 45° steps on the GPU (`wavefront.wgsl`; two diagonal passes in `sweep.wgsl`)
+   - [x] 45° steps on the GPU (`wavefront.wgsl`; two diagonal scan passes `relax_diag1`/`relax_diag2` in `sweep.wgsl`,
+         still 8 storage buffers; parity-tested cell-for-cell against CPU on Apple Silicon Metal)
 4. **Negotiated congestion (PathFinder)** — the algorithm that gets dense boards to 0 unrouted
    - [x] Present-sharing + history costs, iterate until no conflicts (track + via footprints)
    - [x] Rip-up & reroute only the nets in conflict (both sides blamed)
@@ -848,3 +852,17 @@ Order matters: each step unblocks the next.
   (default `<input>.routed.kicad_pcb` for `.kicad_pcb` inputs). Verified with round-trip unit tests and end-to-end
   against KiCad 10.0.8 `kicad-cli pcb drc --refill-zones` on `solderdemon_6502-handheld.kicad_pcb` (116/116 nets,
   0 unconnected, 0 clearance/edge/keepout/hole errors, 0 warnings in 3.0 s with `--push-passes 0 --edge-clearance-mm 0.5`).
+- 2026-12-19 — Section 3 ("Model correctness for real boards") sweep:
+  - `.kicad_pro` rules (`sigil_io::kicad::apply_kicad_pro`, `DesignRules::min_track_width`): reads `min_track_width`,
+    `min_copper_edge_clearance`, `min_hole_clearance`, and `min_via_annular_width` from companion `.kicad_pro` files
+    in `sigil-cli`, and uses `min_track_width` as the default escape neck-down floor when `--neck-width-mm` is not set.
+  - Multiple board outlines (`Board::extra_boundaries`, `Board::boundaries`, `Board::contains_point`): `specctra::dsn_from_str`
+    reads all `(boundary …)` polygons for panels (Issue034); DRC, planes, routing grid, alignment, and desktop viewer all
+    honour every outline.
+  - 45° steps on the GPU (`wavefront.wgsl` + `sweep.wgsl`): added 8-neighbour no-corner-cutting relaxation with `diag_extra`
+    to `wavefront.wgsl` and two dirty-tracked diagonal min-plus scan passes (`relax_diag1`, `relax_diag2`) to `sweep.wgsl`
+    while keeping 8 storage buffers; parity-tested cell-for-cell against `CpuSolver` / `WindowProblem::solve_sweep` on Metal.
+  - Verified already-done items (`sigil drc` plane/thermal flags via `RuleArgs`, all-layer through-via footprints during
+    search, and `smd_smd` intentionally excluded per ADR-0007). Tried widening off-grid escape footprints with `track_keepout`
+    to close the ≤ 16 µm midpoint gap, but it broke `pins_without_room_to_spare_are_reached` and was reverted.
+  - z80 baseline unchanged (129 vias, 9 599.4 mm, 0/0/0/0 DRC, score 0.853, 17.2 s).

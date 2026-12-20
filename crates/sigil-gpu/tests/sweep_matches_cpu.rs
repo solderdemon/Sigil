@@ -150,29 +150,75 @@ fn batched_gpu_sweep_equals_cpu() {
     eprintln!("batched sweep: {:?}", gpu.batch_stats);
 }
 
-/// 45° steps are not in the WGSL kernels yet: the GPU must refuse them, not return a
-/// field that differs from the CPU reference.
+/// 45° steps in both `sweep.wgsl` (batched, including mixed diagonal/orthogonal batches)
+/// and `wavefront.wgsl` must match the CPU reference cell for cell.
 #[test]
-fn gpu_refuses_diagonal_steps() {
+fn gpu_diagonal_steps_equal_cpu() {
     let Ok(mut gpu) = pollster::block_on(GpuSolver::new()) else {
         eprintln!("no GPU adapter — skipping");
         return;
     };
-    let area = Rect::new(Point::new(0, 0), Point::new(mm(2.0), mm(2.0)));
-    let mut grid = RoutingGrid::new(area, mm(0.1), 2).unwrap();
+    let area = Rect::new(Point::new(0, 0), Point::new(mm(8.0), mm(6.0)));
+    let mut grid = RoutingGrid::new(area, mm(0.1), 3).unwrap();
+    // Diagonal wall with 1-cell gaps to exercise no-corner-cutting.
+    for k in 10..45 {
+        grid.block_rect(
+            Rect::new(
+                Point::new(mm(k as f64 * 0.1), mm(k as f64 * 0.1)),
+                Point::new(mm(k as f64 * 0.1 + 0.05), mm(k as f64 * 0.1 + 0.05)),
+            ),
+            LayerId(0),
+        );
+    }
+    for i in (0..grid.len()).step_by(7) {
+        if grid.cost[i] != u32::MAX {
+            grid.cost[i] = 13;
+        }
+    }
+    grid.dir_extra = vec![0, 7, 7, 0, 3, 3];
     grid.diagonal = true;
-    let req = WaveRequest {
+    grid.diag_extra = vec![0, 5, 11];
+
+    let req_full = WaveRequest {
         net: 0,
-        sources: vec![0],
-        via_cost: 10,
+        sources: vec![grid.cell_of(Point::new(mm(0.5), mm(0.5)), LayerId(0))],
+        via_cost: 20,
         targets: vec![],
         min_step: 0,
         window: None,
     };
-    let problem = WindowProblem::extract(&grid, &req);
-    assert!(pollster::block_on(gpu.solve_batch(&[problem])).is_err());
+    let req_win = WaveRequest {
+        sources: vec![
+            grid.cell_of(Point::new(mm(2.0), mm(1.5)), LayerId(0)),
+            grid.cell_of(Point::new(mm(5.0), mm(4.0)), LayerId(1)),
+        ],
+        window: Some((10, 5, 65, 50)),
+        ..req_full.clone()
+    };
+
+    // Mixed batch: diagonal, orthogonal, diagonal.
+    let mut ortho_grid = grid.clone();
+    ortho_grid.diagonal = false;
+    let problems = vec![
+        WindowProblem::extract(&grid, &req_full),
+        WindowProblem::extract(&ortho_grid, &req_win),
+        WindowProblem::extract(&grid, &req_win),
+    ];
+    let got = pollster::block_on(gpu.solve_batch(&problems)).unwrap();
+    for (i, (p, g)) in problems.iter().zip(&got).enumerate() {
+        let (want, _) = p.solve_sweep();
+        let diffs = want.iter().zip(g).filter(|(a, b)| a != b).count();
+        assert_eq!(diffs, 0, "diagonal sweep batch problem {i} differs");
+    }
+
+    // Also verify non-batched wavefront.wgsl against CPU solver.
     gpu.batched = false;
-    assert!(pollster::block_on(gpu.solve(&grid, &req)).is_err());
+    let cpu = sigil_router::CpuSolver::default().solve_sync(&grid, &req_full);
+    let wf = pollster::block_on(gpu.solve(&grid, &req_full)).unwrap();
+    assert_eq!(
+        wf.dist, cpu.dist,
+        "wavefront.wgsl diagonal field differs from CPU"
+    );
 }
 
 /// No direction states in the WGSL kernels: a bend cost must be refused (ADR-0004).
