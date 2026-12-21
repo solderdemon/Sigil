@@ -96,9 +96,10 @@ Order matters: each step unblocks the next.
          nets ([ADR-0012](docs/adr/0012-incomplete-routings.md))
    - [x] Salvage that may also move neighbours ([ADR-0013](docs/adr/0013-pushing-nets-aside.md))
    - [x] Time on boards with big nets ([ADR-0015](docs/adr/0015-continued-searches.md))
-   - [ ] Time on boards that do not converge (Issue103: ~100 s, 108–200 iterations). Five ideas tried
-         without success, see the log of 2026-12-16; what is left is the inner loop of the A*
-         (~60 ns per heap pop), or a solver that does not mind big searches (GPU)
+   - [ ] Time on boards that do not converge (Issue103, seed 0: 435 s for 1 open connection; it was ~100 s
+         for 17–30 open before renegotiation, 427e95b). Five ideas tried without success, see the logs of
+         2026-12-16 and 2026-12-21; what is left is the inner loop of the A* (~60 ns per heap pop), a solver
+         that does not mind big searches (GPU), or a time budget for renegotiation and pushing
    - [x] Pads that need more than a straight escape and a jog
          ([ADR-0014](docs/adr/0014-ways-out-around-corners.md))
    - [x] Narrow gaps between pins that no grid line ran through
@@ -889,3 +890,8 @@ Order matters: each step unblocks the next.
   thin band (median formula, `√(d² + (step/2)²)`), and only where a step really comes too close; banning the whole band (tried
   2026-12-19) closed pin gaps that are wide enough. A randomised test checks every step around 600 escapes, with and without 45°.
   z80 byte-identical (129 vias, 9 599.4 mm, DRC 0/0); corpus, seed 0, 30 s limit: all 174 boards both finished identical.
+- 2026-12-21 — Issue103 "regression" (corpus timeouts since `j1`): not a bug, the price of renegotiation (427e95b) and pushing.
+  Seed 0, CPU, 435 s, 1 open, 1416 vias, DRC 0/0. First negotiation 89 s → 30 open; renegotiation round 0, 95 s → 1 open;
+  round 1, 59 s → 3 open, thrown away; pushing 188 s for 64 vias (4.5 %): 52 of them in the first 11 of 29 passes (78 s),
+  passes 20–28 gain 1. Levers, not tried yet: a time budget for the push passes relative to their gains, and for renegotiation
+  rounds that start from very few open connections. Both are trade-offs to check over the corpus, not fixes.
