@@ -128,7 +128,8 @@ Order matters: each step unblocks the next.
    - [x] Vias keep `clearance + via radius` from other nets' pads (hard, all layers)
    - [x] Net-less pads get a clearance ring; pad rings use the exact pad shape and a
          segment-safe distance (`RoutingGrid::track_keepout`)
-   - [ ] Track–track footprints are tested on cell centres only (≤ ~16 µm short possible)
+   - [x] Track–track footprints are tested on cell centres only (≤ ~16 µm short possible): exact now,
+         also for grid steps that cut past an off-grid escape (`geometry::edge_cells`)
    - [x] Keep partially routed nets (ADR-0012)
    - [x] Through-via footprint checked on *all* layers during search (`vfp`, `via_bans`, `via_penalty` span `0..nl`)
    - [x] SMD-SMD clearance (intentionally left out as pad-to-pad placement; ADR-0007, update)
@@ -882,3 +883,9 @@ Order matters: each step unblocks the next.
     --connection-window --window-max-margin 100 --batch 32 --push-passes 0`) **18.3 s → 8.7 s** (`2.10×` faster, sub-10 s); full
     30-pass default (`--strict`): **129 vias, 9 599.4 mm, DRC 0/0/0/0, score 0.853** (exact parity with CPU, 151.9 s).
     Tried and reverted: unpruned Voronoi continuation across multi-pin tree growth (inflated rounds/submits without target pruning).
+- 2026-12-21 — Track–track footprints exact next to escapes (`geometry::edge_cells`). Grid steps run between lattice points,
+  so centre tests were already exact between grid tracks; the gap was a grid step cutting past an off-grid escape between two
+  centres that are both far enough. The escape's footprint now also holds the nearer end of every such step — only cells in a
+  thin band (median formula, `√(d² + (step/2)²)`), and only where a step really comes too close; banning the whole band (tried
+  2026-12-19) closed pin gaps that are wide enough. A randomised test checks every step around 600 escapes, with and without 45°.
+  z80 byte-identical (129 vias, 9 599.4 mm, DRC 0/0); corpus, seed 0, 30 s limit: all 174 boards both finished identical.

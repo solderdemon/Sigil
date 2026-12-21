@@ -1,6 +1,9 @@
 //! Cell paths: backtrace from a distance field, footprints on the grid, real copper.
 
-use sigil_core::{Board, LayerId, NetId, Nm, Point, Track, Via};
+use sigil_core::{
+    Board, LayerId, NetId, Nm, Point, Track, Via,
+    geom::{point_segment_distance, segment_distance},
+};
 
 use super::{
     escape,
@@ -194,12 +197,70 @@ pub(super) fn footprints(
             grid.cells_near_stroke(&s, d - thinner - 1, l)
                 .map(|(c, _)| c)
         };
-        fp.0.extend(near(track_track, t.layer.0 as u32).map(|c| (c, c)));
+        let layer = t.layer.0 as u32;
+        fp.0.extend(near(track_track, layer).map(|c| (c, c)));
+        fp.0.extend(
+            edge_cells(grid, &s, track_track - thinner - 1, layer)
+                .into_iter()
+                .map(|c| (c, c)),
+        );
         vfp.0.extend(near(track_via, 0).map(|c| (c, c)));
     }
     vias.sort_unstable();
     vias.dedup();
     (fp.cells(0, 1), vfp.cells(grid.nx * grid.ny, grid.nl), vias)
+}
+
+/// Cells outside the `dist` region of the off-grid stroke `s` whose step to a neighbour
+/// (also outside) would still pass closer than `dist`: a grid segment can cut past the
+/// stroke's end or side between two centres that are both far enough. Of such a step the
+/// end nearer to the stroke is returned (both if they are equally near), so a centre line
+/// through the remaining cells keeps the distance along its whole length. Only cells
+/// closer than `√(dist² + (step/2)²)` can be one (median formula), so this is a thin band, and usually empty: banning the whole band instead closes gaps between pins
+/// that are wide enough.
+fn edge_cells(grid: &RoutingGrid, s: &Stroke, dist: Nm, layer: u32) -> Vec<CellIdx> {
+    if dist <= 0 {
+        return Vec::new();
+    }
+    let d = dist as f64;
+    let away =
+        |c: CellIdx| point_segment_distance(grid.center_of(c).0, s.a, s.b) - s.width as f64 / 2.0;
+    let mut steps: Vec<(i64, i64)> = vec![(1, 0), (-1, 0), (0, 1), (0, -1)];
+    if grid.diagonal {
+        steps.extend([(1, 1), (1, -1), (-1, 1), (-1, -1)]);
+    }
+    let mut out = Vec::new();
+    // Half the longest step: median formula as in `RoutingGrid::track_keepout`.
+    let half = grid.pitch as f64
+        / if grid.diagonal {
+            std::f64::consts::SQRT_2
+        } else {
+            2.0
+        };
+    let band = d.hypot(half).ceil() as Nm;
+    for (c, dc) in grid.cells_near_stroke(s, band, layer) {
+        if dc < d {
+            continue;
+        }
+        let (x, y, _) = grid.coords(c);
+        let short = steps.iter().any(|&(dx, dy)| {
+            let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+            if !(0..grid.nx as i64).contains(&nx) || !(0..grid.ny as i64).contains(&ny) {
+                return false;
+            }
+            let n = grid.idx(nx as u32, ny as u32, layer);
+            let dn = away(n);
+            dn >= d
+                && dc <= dn
+                && segment_distance(s.a, s.b, grid.center_of(c).0, grid.center_of(n).0)
+                    - (s.width as f64 / 2.0)
+                    < d
+        });
+        if short {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The cells strictly closer than some distance to the centre of a cell, as rows
@@ -343,4 +404,82 @@ pub(super) fn emit_geometry(
 
 fn direction(a: Point, b: Point) -> (i64, i64) {
     ((b.x - a.x).signum(), (b.y - a.y).signum())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sigil_core::{NetId, Rect};
+
+    /// Every step between two neighbouring cells that are in neither the centre region
+    /// nor `edge_cells` keeps the distance from the stroke along its whole length.
+    #[test]
+    fn grid_steps_outside_an_escape_footprint_keep_the_distance() {
+        let pitch = 100_000;
+        let area = Rect::new(Point::new(0, 0), Point::new(3_000_000, 3_000_000));
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = |n: i64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as i64
+        };
+        let mut banned_any = false;
+        for diagonal in [false, true] {
+            let mut grid = RoutingGrid::new(area, pitch, 1).unwrap();
+            grid.diagonal = diagonal;
+            for _ in 0..300 {
+                let a = Point::new(1_000_000 + rnd(1_000_000), 1_000_000 + rnd(1_000_000));
+                let b = match rnd(3) {
+                    0 => Point::new(a.x + rnd(600_000), a.y),
+                    1 => Point::new(a.x, a.y + rnd(600_000)),
+                    _ => {
+                        let k = rnd(400_000);
+                        Point::new(a.x + k, a.y + k)
+                    }
+                };
+                let s = Stroke {
+                    net: NetId(1),
+                    a,
+                    b,
+                    width: 0,
+                    layers: Vec::new(),
+                    drill: 0,
+                };
+                let dist = 150_000 + rnd(250_000);
+                let near: std::collections::HashSet<CellIdx> = grid
+                    .cells_near_stroke(&s, dist, 0)
+                    .map(|(c, _)| c)
+                    .chain(edge_cells(&grid, &s, dist, 0))
+                    .collect();
+                banned_any |= !edge_cells(&grid, &s, dist, 0).is_empty();
+                for c in grid
+                    .cells_near_stroke(&s, dist + 2 * pitch, 0)
+                    .map(|(c, _)| c)
+                {
+                    let (x, y, _) = grid.coords(c);
+                    for (dx, dy) in [(1i64, 0i64), (0, 1), (1, 1), (1, -1)] {
+                        if !diagonal && dx != 0 && dy != 0 {
+                            continue;
+                        }
+                        let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                        if !(0..grid.nx as i64).contains(&nx) || !(0..grid.ny as i64).contains(&ny)
+                        {
+                            continue;
+                        }
+                        let n = grid.idx(nx as u32, ny as u32, 0);
+                        if near.contains(&c) || near.contains(&n) {
+                            continue;
+                        }
+                        let (pc, pn) = (grid.center_of(c).0, grid.center_of(n).0);
+                        assert!(
+                            segment_distance(s.a, s.b, pc, pn) >= dist as f64,
+                            "step {pc:?} → {pn:?} passes closer than {dist} to {a:?}–{b:?}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(banned_any, "the test never reached the band");
+    }
 }

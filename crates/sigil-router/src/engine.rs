@@ -38,9 +38,11 @@
 //!   the net that already is, whichever is nearer (see `nets::terminals`, ADR-0010).
 //!   Pours on signal layers are ignored: tracks of other nets may cut them up.
 //!
-//! TODO(phase 1): track–track footprints test cell centres only; a track end next to
-//! another net's segment can be up to ~16 µm short (see `RoutingGrid::track_keepout`).
-//! Not seen on the reference boards; the DRC in `sigil bench` would report it.
+//! Footprints are exact on the grid: grid tracks run between lattice points, so a cell
+//! centre that keeps the distance keeps it along both of its orthogonal steps. Escapes
+//! are off the grid; next to them, a step can cut past the escape between two centres that
+//! are both far enough. Their footprints therefore also hold the nearer end of every such
+//! step (`geometry::edge_cells`).
 //!
 //! Per net, a Steiner-ish tree grows from the first pad: each wavefront starts from the
 //! whole tree and connects the nearest unconnected pad.
