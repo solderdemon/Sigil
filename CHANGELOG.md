@@ -5,6 +5,9 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Pads that are off-centre, turned by odd angles or irregular keep their outline: pad shape `polygon: { points, grow }` in the board JSON
+  and the TypeScript types (ADR-0020). **Readers of the JSON have to handle the new kind**; such pads used to be a `rect`. Boards with them
+  route differently. Rust: `PadShape::Polygon` (`PadShape` is no longer `Copy`), `Pad::reach`, `Pad::max_reach`.
 - Native KiCad `.kicad_pcb` importer (`sigil_io::kicad`, CLI, desktop app) for KiCad 6–10: copper layers (`*.Cu`, `F&B.Cu`, `In*.Cu`),
   KiCad 6–9 net tables and KiCad 10 inline net names, legacy `(net_class …)` rules, `Edge.Cuts` outlines and cutouts (`gr_*` and `fp_*`),
   front/back rotated footprints and pads (`circle`, `rect`, `oval`, `roundrect`, `np_thru_hole`), pre-routed `segment`s, `arc`s and `via`s

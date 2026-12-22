@@ -52,6 +52,8 @@ Order matters: each step unblocks the next.
          no drills in the DSN, so the hole is taken to be as big as the pad allows
    - [x] Pad shapes: ovals and rounded rectangles recognised (`PadShape::RoundRect`), others
          stay bounding boxes — needed for a DRC that agrees with KiCad
+   - [x] Pads that are off-centre, turned by odd angles or irregular keep their outline (`PadShape::Polygon`,
+         [ADR-0020](docs/adr/0020-exact-pad-outlines.md)); `custom` and `trapezoid` pads of `.kicad_pcb` are still their plain `size`
    - [x] Pads on the back side: where KiCad has them, for flipped parts at six angles
          (`scripts/gen_back_side_test.py`)
    - [x] Board → SES (`wires` + `vias` in the session format KiCad imports)
@@ -72,7 +74,7 @@ Order matters: each step unblocks the next.
    - [x] DRC: acute angles at T-junctions in the middle of a track (ADR-0007, update)
    - [x] DRC: typed (`smd_smd`) clearances: left out on purpose, they are pad-to-pad (placement); see ADR-0007, update
    - [x] DRC + router: pad-hole spacing with the pad drills of `.kicad_pcb` (a DSN has none); ADR-0007, update
-   - [ ] Pad drills: offsets and slot shapes (now: a circle of the larger side at the pad centre)
+   - [ ] Pad drills: slot shapes (now: a circle of the larger side); offsets are done (ADR-0020)
    - [x] Router: fewer `PadEntry` warnings (z80 32 → 0, m68k 73 → 5): unfix bends inside pads in `smooth`,
          guard pad entries on shortcuts/chamfers, slide oblique rim bends, and merge collinear segments inside pads
    - [x] DFM: via in pad (`ViaInPad`) and off-centre / corner track entry into pads (`PadEntry`) as
@@ -895,3 +897,21 @@ Order matters: each step unblocks the next.
   round 1, 59 s → 3 open, thrown away; pushing 188 s for 64 vias (4.5 %): 52 of them in the first 11 of 29 passes (78 s),
   passes 20–28 gain 1. Levers, not tried yet: a time budget for the push passes relative to their gains, and for renegotiation
   rounds that start from very few open connections. Both are trade-offs to check over the corpus, not fixes.
+- 2026-12-22 — First comparison with Freerouting 2.4.1 on boards other than our own: `scripts/compare_freerouting.py`, 23 corpus boards
+  picked by size only (one per family, no copper of their own, 40–1000 pins, every second one), 120 s and two cores for each router,
+  one seed. 21 have a result of both (Freerouting left no session on 2). Open + faults: Sigil better on 14, worse on 3, equal on 4 (dev 10 / 2 / 4,
+  holdout 4 / 1 / 0). Complete without faults: Sigil 17, Freerouting 5. The sums of open connections (43 / 1152) are mostly one board
+  that Freerouting did not get through (FHT-VGA, 721). Only 4 boards are complete with both: 94 / 206 vias, but Sigil's tracks are longer
+  (median +12 %, worst +30 %). Time limit not the reason: with 290 s and no limit of passes four boards that Freerouting had left
+  open stayed open (10 → 5, 8 → 5, 7 → 7, 15 → 15 by its own log). Worse for Sigil on dev: Exit-stub-turned-qfn (20 of 20 nets open, Freerouting 4; a QFN at
+  45°, see the open item on pad shapes) and DAC2020 bm11 (7 / 2 open; cause not known, its pads are exact).
+  Learned: our DRC is no fair judge of others on such pads: 67 of its faults against Freerouting on two boards were false, so the script
+  checks faults at pads again with the real outlines (`scripts/exact_pads.py`). Not done: KiCad as the judge, Freerouting 2.6.0, the other
+  half of the boards (`--offset 1`), several seeds.
+- 2026-12-22 — Exact pad outlines (ADR-0020), found by the comparison above. Pads off their pin, turned by odd angles or irregular were a
+  rectangle around the pin; now they are `PadShape::Polygon`, from DSN and `.kicad_pcb`. A second fault came up in the test: a pad narrower
+  than the pitch could lie beside the centre of its cell, so that the track ended next to the copper; such pads get an escape now.
+  Corpus, seed 0, `--push-passes 0`, 20 s limit, old → new: dev open 194 → 173, violations 381 → 295, holdout 581 → 579, 428 → 319 (those are
+  mostly false faults at copper that came with the files); 17 boards better, 0 worse, vias +0.1 %. Exit-stub-turned-qfn 20 → 2 open (Freerouting
+  4), Issue110-RelayModule 30 → 7 (and 1 → 32 s, as it negotiates now instead of giving up). z80 and m68k unchanged (129 vias / 9 599.4 mm, 91 /
+  26 993.9 mm). `exact_pads.py` finds no fault in the new routes of five boards. bm11 (7 open) is not explained by this.

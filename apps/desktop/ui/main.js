@@ -351,6 +351,23 @@ function draw() {
       } else if (p.shape.rect) {
         const { w, h } = p.shape.rect;
         ctx.fillRect(X(p.at.x - w / 2), Y(p.at.y - h / 2), w * s, h * s);
+      } else if (p.shape.polygon) {
+        const { points, grow } = p.shape.polygon;
+        ctx.beginPath();
+        points.forEach((q, i) => {
+          const [x, y] = [X(p.at.x + q.x), Y(p.at.y + q.y)];
+          if (i) ctx.lineTo(x, y);
+          else ctx.moveTo(x, y);
+        });
+        ctx.closePath();
+        ctx.fill();
+        if (grow) {
+          // Round corners: the outline drawn as thick as the pad grows on both sides.
+          ctx.strokeStyle = ctx.fillStyle;
+          ctx.lineWidth = 2 * grow * s;
+          ctx.lineJoin = "round";
+          ctx.stroke();
+        }
       }
     }
   }

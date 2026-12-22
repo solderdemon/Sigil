@@ -5,7 +5,7 @@
 //!
 //! * track = capsule (segment swept by a disc of `width / 2`),
 //! * via = disc of `diameter / 2` on every layer in `from..=to`,
-//! * pad = axis-aligned (rounded) rectangle or disc (as stored in [`Pad`]).
+//! * pad = axis-aligned (rounded) rectangle, disc or polygon (as stored in [`Pad`]).
 //!
 //! Clearance between two items of different nets that share a layer must be at least
 //! `max(clearance_of(a), clearance_of(b))`. Pad–pad pairs are not checked: they are
@@ -41,7 +41,10 @@
 
 use crate::{
     board::{Board, LayerId, NetId, Pad, PadShape, Track, Via},
-    geom::{Point, Rect, point_segment_distance as point_seg, segment_distance as seg_seg},
+    geom::{
+        Point, Rect, point_in_polygon, point_segment_distance as point_seg,
+        segment_distance as seg_seg,
+    },
     plane::Fill,
     thermal::{Live, MIN_SPOKES, thermals},
     units::Nm,
@@ -176,29 +179,35 @@ impl DrcReport {
 }
 
 #[derive(Clone, Copy)]
-enum Shape {
+enum Shape<'a> {
     /// Segment `a`–`b` swept by a disc of radius `r` (`a == b` is a disc).
     Capsule { a: Point, b: Point, r: f64 },
     /// `rect` grown by `r` with round corners (`r == 0`: plain rectangle).
     Rect { rect: Rect, r: f64 },
+    /// The polygon `points`, relative to `at`, grown by `r` with round corners.
+    Polygon {
+        points: &'a [Point],
+        at: Point,
+        r: f64,
+    },
 }
 
-struct Item {
+struct Item<'a> {
     kind: ItemKind,
     net: Option<NetId>,
     /// Bit `i` = on layer `i`.
     layers: u64,
-    shape: Shape,
+    shape: Shape<'a>,
     bbox: Rect,
 }
 
-impl Item {
+impl Item<'_> {
     /// Half-width of a track or via; pads count as infinitely wide (a track joins a pad
     /// when its centre line reaches the pad copper).
     fn radius(&self) -> f64 {
         match (self.kind, self.shape) {
             (ItemKind::Pad, _) => f64::INFINITY,
-            (_, Shape::Capsule { r, .. }) | (_, Shape::Rect { r, .. }) => r,
+            (_, Shape::Capsule { r, .. } | Shape::Rect { r, .. } | Shape::Polygon { r, .. }) => r,
         }
     }
 
@@ -855,22 +864,28 @@ fn layer_bits(from: LayerId, to: LayerId) -> u64 {
     (lo..=hi).fold(0, |m, l| m | 1u64 << l)
 }
 
-fn collect(board: &Board) -> Vec<Item> {
-    let mut items = Vec::with_capacity(board.pads.len() + board.tracks.len() + board.vias.len());
+fn collect(board: &Board) -> Vec<Item<'_>> {
+    let mut items: Vec<Item> =
+        Vec::with_capacity(board.pads.len() + board.tracks.len() + board.vias.len());
     for p in &board.pads {
-        let shape = match p.shape {
+        let shape = match &p.shape {
             PadShape::Rect { .. } => Shape::Rect {
                 rect: p.shape.bbox(p.at),
                 r: 0.0,
             },
-            PadShape::RoundRect { r, .. } => Shape::Rect {
+            &PadShape::RoundRect { r, .. } => Shape::Rect {
                 rect: p.shape.bbox(p.at).inflate(-r),
                 r: r as f64,
             },
-            PadShape::Circle { d } => Shape::Capsule {
+            &PadShape::Circle { d } => Shape::Capsule {
                 a: p.at,
                 b: p.at,
                 r: d as f64 / 2.0,
+            },
+            PadShape::Polygon { points, grow } => Shape::Polygon {
+                points,
+                at: p.at,
+                r: *grow as f64,
             },
         };
         items.push(Item {
@@ -884,7 +899,9 @@ fn collect(board: &Board) -> Vec<Item> {
     for t in &board.tracks {
         items.push(track_item(t));
     }
-    items.extend(board.vias.iter().map(via_item));
+    for v in &board.vias {
+        items.push(via_item(v));
+    }
     items
 }
 
@@ -963,7 +980,54 @@ fn distance(a: Shape, b: Shape) -> f64 {
             let dy = (p.min.y - q.max.y).max(q.min.y - p.max.y).max(0) as f64;
             dx.hypot(dy) - rp - rq
         }
+        (Shape::Polygon { points, at, r }, o) | (o, Shape::Polygon { points, at, r }) => {
+            let p: Vec<Point> = points
+                .iter()
+                .map(|p| Point::new(p.x + at.x, p.y + at.y))
+                .collect();
+            let (q, ro) = match o {
+                Shape::Capsule { a, b, r } => (vec![a, b], r),
+                Shape::Rect { rect, r } => (corners(rect).to_vec(), r),
+                Shape::Polygon { points, at, r } => (
+                    points
+                        .iter()
+                        .map(|p| Point::new(p.x + at.x, p.y + at.y))
+                        .collect(),
+                    r,
+                ),
+            };
+            ring_ring(&p, &q) - r - ro
+        }
     }
+}
+
+fn corners(r: Rect) -> [Point; 4] {
+    [
+        r.min,
+        Point::new(r.max.x, r.min.y),
+        r.max,
+        Point::new(r.min.x, r.max.y),
+    ]
+}
+
+/// Distance between two polygons (two points: a segment, one: a point), `0` if they overlap.
+fn ring_ring(p: &[Point], q: &[Point]) -> f64 {
+    let (Some(&p0), Some(&q0)) = (p.first(), q.first()) else {
+        return f64::INFINITY;
+    };
+    // One inside the other, or an edge of one reaches an edge of the other.
+    if point_in_polygon(p0, q) || point_in_polygon(q0, p) {
+        return 0.0;
+    }
+    let edges = |r: &'_ [Point], i: usize| (r[i], r[(i + 1) % r.len()]);
+    let mut d = f64::INFINITY;
+    for i in 0..p.len() {
+        for j in 0..q.len() {
+            let ((a, b), (c, e)) = (edges(p, i), edges(q, j));
+            d = d.min(seg_seg(a, b, c, e));
+        }
+    }
+    d
 }
 
 fn seg_rect(a: Point, b: Point, r: Rect) -> f64 {
@@ -971,12 +1035,7 @@ fn seg_rect(a: Point, b: Point, r: Rect) -> f64 {
     if inside(a) || inside(b) {
         return 0.0;
     }
-    let c = [
-        r.min,
-        Point::new(r.max.x, r.min.y),
-        r.max,
-        Point::new(r.min.x, r.max.y),
-    ];
+    let c = corners(r);
     (0..4)
         .map(|i| seg_seg(a, b, c[i], c[(i + 1) % 4]))
         .fold(f64::INFINITY, f64::min)
@@ -988,7 +1047,7 @@ fn seg_rect(a: Point, b: Point, r: Rect) -> f64 {
 /// distances and tolerances of [`check`]. Only items of *other* nets are obstacles.
 pub struct ClearanceIndex<'a> {
     board: &'a Board,
-    items: Vec<Option<Item>>,
+    items: Vec<Option<Item<'a>>>,
     buckets: std::collections::HashMap<(Nm, Nm), Vec<u32>>,
     max_clear: Nm,
     /// Board edge as closed polygon edges.
@@ -1019,7 +1078,7 @@ impl<'a> ClearanceIndex<'a> {
         index
     }
 
-    fn push(&mut self, item: Item) -> usize {
+    fn push(&mut self, item: Item<'a>) -> usize {
         let id = self.items.len();
         for key in Self::keys(item.bbox) {
             self.buckets.entry(key).or_default().push(id as u32);
@@ -1137,7 +1196,7 @@ impl<'a> ClearanceIndex<'a> {
     }
 }
 
-fn via_item(v: &Via) -> Item {
+fn via_item(v: &Via) -> Item<'static> {
     Item {
         kind: ItemKind::Via,
         net: Some(v.net),
@@ -1151,7 +1210,7 @@ fn via_item(v: &Via) -> Item {
     }
 }
 
-fn track_item(t: &Track) -> Item {
+fn track_item(t: &Track) -> Item<'static> {
     Item {
         kind: ItemKind::Track,
         net: Some(t.net),
@@ -1287,6 +1346,48 @@ mod tests {
         t.layer = LayerId(1);
         b.tracks[1] = t;
         assert!(check(&b).violations.is_empty());
+    }
+
+    /// A pad turned by 45° is not the box around it, and one off its position is on one side.
+    #[test]
+    fn polygon_pads_are_measured_at_their_copper() {
+        let p = Point::new;
+        let diamond = PadShape::Polygon {
+            points: vec![p(mm(1.0), 0), p(0, mm(1.0)), p(-mm(1.0), 0), p(0, -mm(1.0))],
+            grow: 0,
+        };
+        let o = p(0, 0);
+        assert_eq!(diamond.distance(o, p(mm(0.4), mm(0.4))), 0.0);
+        let corner = diamond.distance(o, p(mm(1.0), mm(1.0)));
+        assert!((corner - mm(1.0) as f64 / 2f64.sqrt()).abs() < 1.0);
+        // The same through the DRC: a track past the corner of the box, on both sides of it.
+        let mut b = board();
+        b.tracks = vec![track(1, 2.0, 2.0, 0)];
+        let y = b.tracks[0].start.y;
+        for (off, faults) in [(1.25, 0), (0.95, 1)] {
+            b.pads.push(Pad {
+                name: None,
+                at: p(mm(5.0), y + mm(off + 0.1)),
+                shape: PadShape::Polygon {
+                    // Off-centre: copper only on the side away from the track.
+                    points: vec![p(-mm(1.0), 0), p(mm(1.0), 0)],
+                    grow: mm(1.0),
+                },
+                layers: vec![LayerId(0)],
+                net: Some(NetId(2)),
+                drill: None,
+            });
+            let v = check(&b).violations;
+            assert_eq!(v.len(), faults, "{off}: {v:?}");
+            b.pads.pop();
+        }
+        // A disc is a disc, and the box follows the copper.
+        let disc = PadShape::Polygon {
+            points: vec![p(mm(2.0), 0)],
+            grow: mm(0.5),
+        };
+        assert_eq!(disc.distance(o, p(mm(3.0), 0)), mm(0.5) as f64);
+        assert_eq!(disc.bbox(o).min, p(mm(1.5), -mm(0.5)));
     }
 
     #[test]

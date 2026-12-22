@@ -4,7 +4,9 @@
 //! ([`NO_OWNER`] = free). A cell owned by another net is impassable for the net being
 //! routed. Both arrays are flat `Vec<u32>` so they upload to the GPU as-is.
 
-use sigil_core::{Board, Keepout, LayerId, NetId, Nm, Pad, Point, Rect, point_segment_distance};
+use sigil_core::{
+    Board, Keepout, LayerId, NetId, Nm, Pad, PadShape, Point, Rect, point_segment_distance,
+};
 
 use crate::RouteError;
 
@@ -162,6 +164,12 @@ impl RoutingGrid {
                 let l = layer.0 as u32;
                 let cells: Vec<CellIdx> = g
                     .cells_centered_in(r, l)
+                    .filter(|&c| match pad.shape {
+                        PadShape::Polygon { .. } => {
+                            pad.shape.distance(pad.at, g.center_of(c).0) == 0.0
+                        }
+                        _ => true,
+                    })
                     .chain(std::iter::once(g.cell_of(pad.at, layer)))
                     .collect();
                 for c in cells {
@@ -466,7 +474,7 @@ impl RoutingGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sigil_core::{Net, Pad, PadShape, mm};
+    use sigil_core::{Net, mm};
 
     /// Two pads of different nets 0.22 mm apart (TO-92 style): the cells between them are
     /// in both clearance rings and must be usable by neither net.

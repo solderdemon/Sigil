@@ -1578,3 +1578,38 @@ fn a_stopped_route_is_still_clean() {
         }
     }
 }
+
+/// A row of fine-pitch pins turned by 45°: the boxes around the pads overlap, the pads do not.
+#[test]
+fn a_row_of_pins_at_45_degrees_is_routed() {
+    let mut b = board(2);
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    let turn =
+        |along: f64, beside: f64| Point::new(mm(k * (along + beside)), mm(k * (beside - along)));
+    let half = (0.3, 0.075);
+    for i in 0..5u32 {
+        let n = i + 1;
+        b.nets.push(Net::new(NetId(n), format!("N{n}")));
+        let at = turn(0.0, 0.5 * i as f64);
+        let mut pin = pad(8.0, 8.0, n, 0);
+        pin.at = Point::new(pin.at.x + at.x, pin.at.y + at.y);
+        pin.shape = PadShape::Polygon {
+            points: vec![
+                turn(-half.0, -half.1),
+                turn(half.0, -half.1),
+                turn(half.0, half.1),
+                turn(-half.0, half.1),
+            ],
+            grow: 0,
+        };
+        b.pads.push(pin);
+        b.pads
+            .push(pad(13.0 + i as f64, 3.0 + 2.0 * i as f64, n, 0));
+    }
+    let res =
+        pollster::block_on(Router::new(CpuSolver::default(), RouteOptions::default()).route(&b))
+            .unwrap();
+    (b.tracks, b.vias) = (res.tracks, res.vias);
+    let report = drc::check(&b);
+    assert!(report.is_clean(), "{report:?}");
+}

@@ -185,7 +185,7 @@ fn rounded_pads_have_their_real_size() {
                 (padstack {name} (shape (polygon F.Cu 0 {outline})) (attach off)))
               (network (net A (pins U1-1))))"#
         );
-        specctra::dsn_from_str(&src).unwrap().pads[0].shape
+        specctra::dsn_from_str(&src).unwrap().pads[0].shape.clone()
     };
     let name = "RoundRect[T]Pad_250.000000x825.000000_62.738000_um_0.000000_0";
     for (rotate, size) in [("", (0.25, 0.825)), ("(rotate 90)", (0.825, 0.25))] {
@@ -202,6 +202,61 @@ fn rounded_pads_have_their_real_size() {
         };
         assert_eq!(w, 250_476);
     }
+}
+
+/// Pads that are off their pin, turned by odd angles or irregular keep their outline.
+#[test]
+fn odd_pads_keep_their_outline() {
+    let load = |angle: f64, side: &str, shape: &str| {
+        let src = format!(
+            r#"(pcb t (resolution um 10) (unit um)
+              (structure (layer F.Cu (type signal)) (layer B.Cu (type signal))
+                (boundary (path pcb 0 0 0 20000 0 20000 -20000 0 -20000 0 0))
+                (rule (width 200) (clearance 200)))
+              (placement (component X (place U1 5000 -5000 {side} {angle})))
+              (library (image X (pin P 1 0 0))
+                (padstack P (shape ({shape})) (attach off)))
+              (network (net A (pins U1-1))))"#
+        );
+        specctra::dsn_from_str(&src).unwrap().pads[0].clone()
+    };
+    let far = |p: &sigil_core::Pad, x: f64, y: f64| {
+        let q = Point::new(p.at.x + mm(x), p.at.y + mm(y));
+        p.shape.distance(p.at, q) / mm(1.0) as f64
+    };
+    let close = |a: f64, b: f64| assert!((a - b).abs() < 1e-5, "{a} {b}");
+    // As on a TO-92: copper from 1.3 mm below the pin to 0.5 mm above. DSN y is up, ours down.
+    let long = "rect F.Cu -550 -1300 550 500";
+    let p = load(0.0, "front", long);
+    let b = p.shape.bbox(p.at);
+    assert_eq!((b.min.y - p.at.y, b.max.y - p.at.y), (-mm(0.5), mm(1.3)));
+    close(far(&p, 0.0, 1.3), 0.0);
+    close(far(&p, 0.0, -1.3), 0.8);
+    // Turned by 90° (counter-clockwise) and seen from the back.
+    close(far(&load(90.0, "front", long), 1.3, 0.0), 0.0);
+    close(far(&load(90.0, "front", long), -1.3, 0.0), 0.8);
+    let p = load(0.0, "back", "rect F.Cu -300 -100 100 100");
+    assert_eq!(p.layers, [LayerId(1)]);
+    close(far(&p, 0.3, 0.0), 0.0);
+    close(far(&p, -0.3, 0.0), 0.2);
+    // A QFN pin at 45°: its long axis goes from the lower left to the upper right.
+    let p = load(-45.0, "front", "rect F.Cu -75 -300 75 300");
+    let at = |along: f64, beside: f64| {
+        let k = std::f64::consts::FRAC_1_SQRT_2;
+        far(&p, k * (along + beside), k * (beside - along))
+    };
+    close(at(0.3, 0.0), 0.0);
+    close(at(0.4, 0.0), 0.1);
+    close(at(0.0, 0.175), 0.1);
+    // Centred on the pin and along the axes: as before.
+    let p = load(90.0, "front", "rect F.Cu -75 -300 75 300");
+    assert_eq!(
+        p.shape,
+        PadShape::Rect {
+            w: mm(0.6),
+            h: mm(0.15)
+        }
+    );
 }
 
 /// EasyEDA writes `(PCB` and says `mil` for lengths in units of 10 mil.

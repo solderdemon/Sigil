@@ -6,7 +6,7 @@ use sigil_core::{Board, Fill, LayerId, Net, NetId, Nm, ViaSize};
 
 use super::{
     congestion::{Congestion, PadBans},
-    escape::{Escape, Exits, exits},
+    escape::{Escape, Exits, centre_on_copper, exits},
     geometry::footprints,
     options::RouteOptions,
 };
@@ -170,7 +170,9 @@ fn terminals(
             // The pad itself may still be joined to a neighbour of the same net.
             Some(e) => {
                 list[k].extend(e.iter().map(|e| e.cell));
-                list[k].extend(centre.filter(|&c| grid.passable(c, net.0)));
+                list[k].extend(
+                    centre.filter(|&c| grid.passable(c, net.0) && centre_on_copper(grid, pad, c)),
+                );
             }
             None => {
                 list[k].extend(centre);

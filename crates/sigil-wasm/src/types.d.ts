@@ -15,7 +15,10 @@ export interface Net {
 export type PadShape =
   | { rect: { w: number; h: number } }
   | { circle: { d: number } }
-  | { round_rect: { w: number; h: number; r: number } };
+  | { round_rect: { w: number; h: number; r: number } }
+  /** Off-centre, turned or irregular: `points` relative to `at`, a closed polygon, grown by
+   *  `grow` with round corners. Two points are an oval, one is a disc. */
+  | { polygon: { points: Point[]; grow: number } };
 
 export interface Pad {
   name?: string;

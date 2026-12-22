@@ -751,7 +751,8 @@ fn make_pad(
                     r: r.min(w.min(h) / 2),
                 }
             } else {
-                PadShape::Rect { w, h }
+                exact_outline(ctx.frame, pin, stack, (ext_x, ext_y), to_world_offset)
+                    .unwrap_or(PadShape::Rect { w, h })
             }
         }
     };
@@ -763,6 +764,67 @@ fn make_pad(
         net: None,
         drill: None,
     }
+}
+
+/// The outline of a pad that is no rectangle centred on the pin with the half-extents `ext`:
+/// off-centre, turned by odd angles or irregular. `None` if it is one, if its shape differs
+/// between layers or if the pin is not on its copper, where tracks end.
+fn exact_outline(
+    f: Frame,
+    pin: &ImagePin,
+    stack: &Padstack,
+    ext: (f64, f64),
+    to_world_offset: impl Fn((f64, f64)) -> (f64, f64),
+) -> Option<PadShape> {
+    let outline = |g: &Geom| match g {
+        Geom::Circle { d, cx, cy } => (vec![(*cx, *cy)], d / 2.0),
+        Geom::Points { pts, grow } => (pts.clone(), *grow),
+    };
+    let mut all = stack.shapes.iter().map(|(_, g)| outline(g));
+    let (mut pts, mut grow) = all.next()?;
+    if pts.is_empty() || all.any(|o| o != (pts.clone(), grow)) {
+        return None;
+    }
+    let (lo, hi) = pts.iter().fold(
+        ((f64::MAX, f64::MAX), (f64::MIN, f64::MIN)),
+        |(lo, hi), p| {
+            (
+                (lo.0.min(p.0), lo.1.min(p.1)),
+                (hi.0.max(p.0), hi.1.max(p.1)),
+            )
+        },
+    );
+    // A rounded rectangle with the size that KiCad gives in the name, see there.
+    let size = (f.len(hi.0 - lo.0), f.len(hi.1 - lo.1));
+    if let Some((w, h, r)) = kicad_round_rect(&pin.padstack, size).filter(|_| grow == 0.0) {
+        let (cx, cy) = ((lo.0 + hi.0) / 2.0, (lo.1 + hi.1) / 2.0);
+        let half = |side: Nm| (side as f64 / 2.0 - r as f64) / f.nm;
+        let (x, y) = (half(w), half(h));
+        pts = [(-x, -y), (x, -y), (x, y), (-x, y)]
+            .map(|p| (cx + p.0, cy + p.1))
+            .to_vec();
+        grow = r as f64 / f.nm;
+    }
+    let world: Vec<(f64, f64)> = pts.into_iter().map(to_world_offset).collect();
+    let n = world.len();
+    let corner = |p: &(f64, f64)| {
+        let near = |a: f64, b: f64| (a.abs() - b).abs() <= 1e-6 * b;
+        near(p.0, ext.0) && near(p.1, ext.1)
+    };
+    if n == 4 && grow == 0.0 && world.iter().all(corner) {
+        return None;
+    }
+    let mut points: Vec<Point> = world.iter().map(|p| f.pt(p.0, p.1)).collect();
+    points.dedup();
+    if points.len() > 1 && points.first() == points.last() {
+        points.pop();
+    }
+    let shape = PadShape::Polygon {
+        points,
+        grow: f.len(grow),
+    };
+    let origin = Point::new(0, 0);
+    (shape.distance(origin, origin) == 0.0).then_some(shape)
 }
 
 /// The size and corner radius of a pad from the name that KiCad gives its padstack,

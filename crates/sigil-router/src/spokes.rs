@@ -722,10 +722,9 @@ fn apart(a: f64, b: f64) -> bool {
     d.min(std::f64::consts::TAU - d) >= MIN_ANGLE.to_radians()
 }
 
-/// Half of the longer side of a pad.
+/// Half of the longer side of a pad; more if it is off-centre.
 fn half_side(pad: &sigil_core::Pad) -> Nm {
-    let b = pad.shape.bbox(pad.at);
-    b.width().max(b.height()) / 2
+    pad.max_reach()
 }
 
 /// Points from `a` to `b`, at most `step` apart, without the ends.

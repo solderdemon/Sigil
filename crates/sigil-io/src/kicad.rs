@@ -658,7 +658,13 @@ fn parse_footprint(
             .and_then(|r| num(r, 0))
             .unwrap_or(0.25)
             .clamp(0.0, 0.5);
-        let shape = pad_shape(shape_str, w_mm, h_mm, rratio, pa);
+        // The copper may be off the hole, which is what stands at the pad's position.
+        let offset = pad
+            .child("drill")
+            .and_then(|d| d.child("offset"))
+            .and_then(pt_xy)
+            .unwrap_or((0.0, 0.0));
+        let shape = pad_shape(shape_str, (w_mm, h_mm), rratio, pa, offset);
         let net = nets.resolve(pad.child("net"), None, board);
 
         let name = if !reference.is_empty() && !num_str.is_empty() {
@@ -708,7 +714,7 @@ fn parse_footprint(
 
 /// `(drill D)`, `(drill D (offset …))` or `(drill oval W H)`: the hole's diameter, the larger
 /// side of a slot (conservative for hole spacing).
-/// TODO(phase 2): drill offsets and slot shapes; the hole is taken to be at the pad centre.
+/// TODO(phase 2): slot shapes. The pad's position is the hole; [`pad_shape`] knows its offset.
 fn drill_diameter(node: &Sexpr) -> Option<Nm> {
     let (first, second) = if node.atom(0) == Some("oval") {
         (num(node, 1), num(node, 2))
@@ -719,18 +725,26 @@ fn drill_diameter(node: &Sexpr) -> Option<Nm> {
     (d > 0.0).then(|| mm(d))
 }
 
-fn pad_shape(kind: &str, w_mm: f64, h_mm: f64, rratio: f64, angle_deg: f64) -> PadShape {
+/// `offset`: of the copper from the pad's position, in the pad's own axes.
+fn pad_shape(
+    kind: &str,
+    (w_mm, h_mm): (f64, f64),
+    rratio: f64,
+    angle_deg: f64,
+    offset: (f64, f64),
+) -> PadShape {
     let norm = angle_deg.rem_euclid(180.0);
     let near_0 = norm < 0.01 || (180.0 - norm) < 0.01;
     let near_90 = (norm - 90.0).abs() < 0.01;
 
-    if kind == "circle" {
+    let centred = offset == (0.0, 0.0);
+    if kind == "circle" && centred {
         return PadShape::Circle {
             d: mm(w_mm.max(h_mm)),
         };
     }
 
-    if near_0 || near_90 {
+    if centred && (near_0 || near_90) {
         let (w, h) = if near_90 {
             (mm(h_mm), mm(w_mm))
         } else {
@@ -765,12 +779,25 @@ fn pad_shape(kind: &str, w_mm: f64, h_mm: f64, rratio: f64, angle_deg: f64) -> P
             _ => PadShape::Rect { w, h },
         }
     } else {
-        // Non-axis-aligned pad: conservative axis-aligned bounding box.
-        let (s, c) = angle_deg.to_radians().sin_cos();
-        let (s, c) = (s.abs(), c.abs());
-        PadShape::Rect {
-            w: mm(w_mm * c + h_mm * s),
-            h: mm(w_mm * s + h_mm * c),
+        // Off-centre or turned by an odd angle: the corners of the core, grown by the radius.
+        let least = w_mm.min(h_mm);
+        let r = match kind {
+            "circle" | "oval" => least / 2.0,
+            "roundrect" => least * rratio,
+            _ => 0.0,
+        };
+        let (x, y) = (w_mm / 2.0 - r, h_mm / 2.0 - r);
+        let mut points: Vec<Point> = [(-x, -y), (x, -y), (x, y), (-x, y)]
+            .map(|p| rotate_kicad((p.0 + offset.0, p.1 + offset.1), angle_deg))
+            .map(|p| Point::new(mm(p.0), mm(p.1)))
+            .to_vec();
+        points.dedup();
+        if points.len() > 1 && points.first() == points.last() {
+            points.pop();
+        }
+        PadShape::Polygon {
+            points,
+            grow: mm(r),
         }
     }
 }
@@ -1552,5 +1579,18 @@ mod tests {
         assert_eq!(board.rules, orig);
         apply_kicad_pro(&mut board, "{}").unwrap();
         assert_eq!(board.rules, orig);
+    }
+
+    /// Turned by an odd angle and off the hole: KiCad's angles are counter-clockwise, y is down.
+    #[test]
+    fn odd_pads_keep_their_outline() {
+        let o = Point::new(0, 0);
+        let far = |s: &PadShape, x: f64, y: f64| s.distance(o, Point::new(mm(x), mm(y))) / 1e6;
+        let turned = pad_shape("rect", (2.0, 0.4), 0.25, 45.0, (0.0, 0.0));
+        assert!(far(&turned, 0.7, -0.7) < 1e-5);
+        assert!(far(&turned, 0.7, 0.7) > 0.7);
+        let oval = pad_shape("oval", (2.0, 1.0), 0.25, 90.0, (0.5, 0.0));
+        assert!(far(&oval, 0.0, -1.5) < 1e-5);
+        assert!((far(&oval, 0.0, 1.0) - 0.5).abs() < 1e-5);
     }
 }

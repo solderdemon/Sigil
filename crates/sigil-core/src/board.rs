@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    geom::{Point, Rect},
+    geom::{Point, Rect, point_in_polygon, segment_distance},
     keepout::Keepout,
     plane::Plane,
     rules::{DesignRules, ViaSize},
@@ -73,7 +73,7 @@ impl Net {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 pub enum PadShape {
@@ -91,25 +91,58 @@ pub enum PadShape {
         h: Nm,
         r: Nm,
     },
+    /// Any other pad: off-centre, turned by odd angles or irregular. `points` (relative to
+    /// the pad's position, not empty) are a polygon, closed implicitly; the copper is that
+    /// area grown by `grow` with round corners. Two points are an oval, one is a disc.
+    Polygon {
+        points: Vec<Point>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        grow: Nm,
+    },
 }
 
 impl PadShape {
     pub fn bbox(&self, at: Point) -> Rect {
-        match *self {
-            PadShape::Rect { w, h } | PadShape::RoundRect { w, h, .. } => {
+        match self {
+            &PadShape::Rect { w, h } | &PadShape::RoundRect { w, h, .. } => {
                 Rect::from_center(at, w, h)
             }
-            PadShape::Circle { d } => Rect::from_center(at, d, d),
+            &PadShape::Circle { d } => Rect::from_center(at, d, d),
+            PadShape::Polygon { points, grow } => {
+                let mut r = match points.first() {
+                    Some(&p) => Rect::new(p, p),
+                    None => Rect::default(),
+                };
+                for p in points {
+                    r.min = Point::new(r.min.x.min(p.x), r.min.y.min(p.y));
+                    r.max = Point::new(r.max.x.max(p.x), r.max.y.max(p.y));
+                }
+                Rect::new(
+                    Point::new(at.x + r.min.x, at.y + r.min.y),
+                    Point::new(at.x + r.max.x, at.y + r.max.y),
+                )
+                .inflate(*grow)
+            }
         }
     }
 
     /// Euclidean distance from `p` to the copper of this shape centred at `at`
     /// (`0` inside).
     pub fn distance(&self, at: Point, p: Point) -> f64 {
-        let (w, h, r) = match *self {
-            PadShape::Rect { w, h } => (w, h, 0),
-            PadShape::RoundRect { w, h, r } => (w, h, r),
-            PadShape::Circle { d } => (d, d, d / 2),
+        let (w, h, r) = match self {
+            &PadShape::Rect { w, h } => (w, h, 0),
+            &PadShape::RoundRect { w, h, r } => (w, h, r),
+            &PadShape::Circle { d } => (d, d, d / 2),
+            PadShape::Polygon { points, grow } => {
+                let q = Point::new(p.x - at.x, p.y - at.y);
+                if point_in_polygon(q, points) {
+                    return 0.0;
+                }
+                let d = (0..points.len())
+                    .map(|i| segment_distance(q, q, points[i], points[(i + 1) % points.len()]))
+                    .fold(f64::INFINITY, f64::min);
+                return (d - *grow as f64).max(0.0);
+            }
         };
         // Distance to the core rectangle (shrunk by r), minus r.
         let dx = ((p.x - at.x).abs() - (w / 2 - r)).max(0) as f64;
@@ -143,6 +176,26 @@ pub struct Pad {
 }
 
 impl Pad {
+    /// How far the pad's box reaches from its position in the direction `(dx, dy)` along an
+    /// axis (one is 0, the other 1 or -1).
+    pub fn reach(&self, (dx, dy): (Nm, Nm)) -> Nm {
+        let b = self.shape.bbox(self.at);
+        match (dx, dy) {
+            (1.., _) => b.max.x - self.at.x,
+            (..=-1, _) => self.at.x - b.min.x,
+            (_, 1..) => b.max.y - self.at.y,
+            _ => self.at.y - b.min.y,
+        }
+    }
+
+    /// The largest [`Self::reach`] of the four directions.
+    pub fn max_reach(&self) -> Nm {
+        [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .map(|d| self.reach(d))
+            .into_iter()
+            .fold(0, Nm::max)
+    }
+
     /// Centre distance below which a via with a `via_drill` hole is closer than
     /// `hole_to_hole` to this pad's hole; `None` if the pad's drill is unknown.
     pub fn hole_reach(&self, via_drill: Nm, hole_to_hole: Nm) -> Option<Nm> {

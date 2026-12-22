@@ -403,7 +403,6 @@ impl Fill {
 /// the edge of the pad. As in KiCad, the spokes of round pads are diagonal, those of all
 /// others go along the axes.
 pub(crate) fn spoke_point(pad: &Pad, dir: usize, beyond: Nm) -> Point {
-    let b = pad.shape.bbox(pad.at);
     let ((dx, dy), scale) = match pad.shape {
         PadShape::Circle { .. } => (
             [(1, 1), (-1, 1), (-1, -1), (1, -1)][dir],
@@ -411,10 +410,10 @@ pub(crate) fn spoke_point(pad: &Pad, dir: usize, beyond: Nm) -> Point {
         ),
         _ => ([(1, 0), (0, 1), (-1, 0), (0, -1)][dir], 1.0),
     };
-    let along = |side: Nm| ((side / 2 + beyond) as f64 * scale).round() as Nm;
+    let along = |reach: Nm| ((reach + beyond) as f64 * scale).round() as Nm;
     Point::new(
-        pad.at.x + dx * along(b.width()),
-        pad.at.y + dy * along(b.height()),
+        pad.at.x + dx * along(pad.reach((dx, 0))),
+        pad.at.y + dy * along(pad.reach((0, dy))),
     )
 }
 

@@ -4,7 +4,8 @@
 //! narrower than the grid pitch (0.5 mm pitch, 0.35 mm pads, 0.2 mm track and clearance:
 //! 0.05 mm), so whether a cell centre falls into it is luck. Such a *sealed* pad gets
 //! escapes: straight copper along the pad's axis, off the grid, then a 45° jog onto the
-//! first cell from which the net can go on. The search starts and ends at that cell; the
+//! first cell from which the net can go on. So do pads that are narrower than the pitch and
+//! lie beside the centre of their cell. The search starts and ends at that cell; the
 //! escape is added to the net's footprints and to its copper when a path uses it.
 
 use std::{
@@ -66,13 +67,23 @@ pub(super) struct Exits {
     pub(super) inner: HashMap<usize, Vec<CellIdx>>,
 }
 
+/// Does a track that ends at the centre of `cell` end on the copper of `pad`? In the cell that
+/// a pad narrower than the pitch lies in, it may end beside it.
+pub(super) fn centre_on_copper(grid: &RoutingGrid, pad: &Pad, cell: CellIdx) -> bool {
+    pad.shape.distance(pad.at, grid.center_of(cell).0) == 0.0
+}
+
 /// `neck`: the narrowest track that may be used here (see `RouteOptions::neck_width`).
 pub(super) fn exits(grid: &RoutingGrid, board: &Board, bans: &PadBans, neck: Option<Nm>) -> Exits {
     let is_open = |net, c| open(grid, bans, net, c);
     let mut order: Vec<(usize, NetId)> = Vec::new();
     for (k, pad) in board.pads.iter().enumerate() {
         let Some(net) = pad.net else { continue };
-        if !(pad.layers.iter()).any(|&l| is_open(net, grid.cell_of(pad.at, l))) {
+        let leads_out = |&l: &LayerId| {
+            let c = grid.cell_of(pad.at, l);
+            centre_on_copper(grid, pad, c) && is_open(net, c)
+        };
+        if !pad.layers.iter().any(leads_out) {
             order.push((k, net));
         }
     }
@@ -231,10 +242,7 @@ fn escape(
     open: impl Fn(CellIdx) -> bool,
 ) -> Option<Escape> {
     let p = pad.at;
-    let half = {
-        let b = pad.shape.bbox(p);
-        if dx != 0 { b.width() } else { b.height() }
-    } / 2;
+    let half = pad.reach((dx, dy)).max(0);
     let (px, py, l) = grid.coords(grid.cell_of(p, layer));
     let steps = (half + REACH) / grid.pitch;
     for (width, k) in (widths.iter()).flat_map(|&w| (0..=steps).map(move |k| (w, k))) {
@@ -475,10 +483,7 @@ fn detour(
         (1, -1),
     ];
     let q = grid.pitch / FINE;
-    let reach = {
-        let b = pad.shape.bbox(pad.at);
-        (b.width().max(b.height()) / 2 + DETOUR_REACH) / q
-    };
+    let reach = (pad.max_reach() + DETOUR_REACH) / q;
     let at = |(x, y): (Nm, Nm)| Point::new(pad.at.x + x * q, pad.at.y + y * q);
     for &width in widths {
         let fits = |start: Point, end: Point| {
