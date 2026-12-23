@@ -38,7 +38,8 @@ const ROUND: u32 = KINDS * PRICES.len() as u32;
 
 /// How much worse (in free cells) a move may make things in the first round. Moves that gain
 /// nothing themselves make room for others. It falls evenly from round to round, as in annealing,
-/// and the last one takes only real gains.
+/// and the last one takes only real gains. Not less with a cheaper via: 100 left more faults
+/// (ADR-0013, update 2026-12-22).
 const SLACK: f64 = 200.0;
 
 /// What a via counts when moves are compared, as a multiple of what it costs in the searches.

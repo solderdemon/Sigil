@@ -74,7 +74,14 @@ mod workers;
 
 use std::sync::Arc;
 
-use sigil_core::{Board, Fill, LayerId, NetId, Nm, Track, Via};
+use std::collections::HashSet;
+
+use crate::pairs::Laid;
+
+use sigil_core::{
+    Board, Fill, LayerId, NetId, Nm, Track, Via,
+    drc::{DrcReport, Issue, IssueKind},
+};
 use tracing::{debug, info};
 
 use crate::{Progress, RouteError, RoutingGrid, Stage, Watch, WavefrontSolver, parallel::Executor};
@@ -91,6 +98,11 @@ use workers::Worker;
 
 /// How often the planes are checked for pads cut off by the vias of other nets.
 const PLANE_ROUNDS: u32 = 4;
+
+/// Rounds of moving vias and T-junctions; most of the gain is in the first two.
+const SLIDE_PASSES: u32 = 6;
+/// Tries of a post-pass, each without the nets that had faults in the ones before.
+const POST_TRIES: u32 = 4;
 
 /// Fixed-point scale of the cost of one free cell.
 const SCALE: f32 = 10.0;
@@ -155,6 +167,206 @@ impl<S: WavefrontSolver> Router<S> {
 
     pub async fn route(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         self.stopped = false;
+        let mut laid = if self.options.pairs {
+            crate::pairs::lay(board, &HashSet::new())
+        } else {
+            Default::default()
+        };
+        if laid.tracks.is_empty() {
+            return self.route_nets(board).await;
+        }
+        let nets = |l: &Laid| l.tracks.iter().map(|t| t.net).collect::<HashSet<_>>().len();
+        info!(nets = nets(&laid), "differential pairs laid");
+        // Drafts, until no pair is in the way of a net that stays open.
+        let full = self.options.clone();
+        self.options = draft(&full);
+        let found = self.settle_pairs(board, &mut laid).await;
+        self.options = full;
+        let (left, drafted) = found?;
+        if self.stopped {
+            return Ok(drafted);
+        }
+        info!(left, nets = nets(&laid), "differential pairs settled");
+        let (mut out, report) = self.route_around(board, laid).await?;
+        let drafted_left = left;
+        let mut left = report.unconnected;
+        if drafted_left < left {
+            // Ended by the watch before it got as far as the draft, or worse by chance.
+            (left, out) = (drafted_left, drafted);
+            out.stopped = self.stopped;
+        }
+        if self.stopped || left == 0 {
+            return Ok(out);
+        }
+        info!(left, "not complete: again without laying pairs");
+        let without = self.route_nets(board).await?;
+        let fewer = unconnected(board, &without.tracks, &without.vias) < left;
+        Ok(if fewer { without } else { out })
+    }
+
+    /// Move the pairs in `laid` that others need the place of, and give up those that find no other
+    /// way or cannot be joined to their pads. Leaves the pairs with the fewest open connections
+    /// in `laid`, and returns those connections and the draft with them.
+    async fn settle_pairs(
+        &mut self,
+        board: &Board,
+        laid: &mut Laid,
+    ) -> Result<(usize, RouteResult), RouteError> {
+        let mut now = laid.clone();
+        let mut given_up: HashSet<NetId> = HashSet::new();
+        // Copper that others need, from all rounds.
+        let mut needed = Laid::default();
+        let mut best: Option<(usize, RouteResult)> = None;
+        for round in 0.. {
+            let (out, report) = self.route_around(board, now.clone()).await?;
+            let left = report.unconnected;
+            let open = &report.incomplete_nets;
+            let copper = Laid {
+                tracks: out.tracks.clone(),
+                vias: out.vias.clone(),
+                ends: Vec::new(),
+            };
+            if best.as_ref().is_none_or(|b| left < b.0) {
+                best = Some((left, out));
+                *laid = now.clone();
+            }
+            if left == 0 || self.stopped || round == PAIR_ROUNDS {
+                break;
+            }
+            // What the open nets would do if there were no pairs.
+            let pairs: HashSet<NetId> = sigil_core::intent::pairs(board)
+                .into_iter()
+                .flat_map(|(p, n)| [p, n])
+                .filter(|n| now.tracks.iter().any(|t| t.net == *n))
+                .collect();
+            let (mut moved, missing) = self.blocking(board, &now, &pairs, &copper).await?;
+            let stuck = crate::pairs::both(board, open.iter().filter(|n| pairs.contains(n)));
+            info!(
+                round,
+                left,
+                moved = moved.len(),
+                stuck = stuck.len(),
+                "pairs in the way"
+            );
+            if self.stopped || (moved.is_empty() && stuck.is_empty()) {
+                break;
+            }
+            given_up.extend(&stuck);
+            needed.tracks.extend(missing.tracks);
+            needed.vias.extend(missing.vias);
+            moved.extend(&stuck);
+            now = now.without(&moved);
+            let mut around = board.clone();
+            add(&mut around, now.clone());
+            add(&mut around, needed.clone());
+            let again = crate::pairs::lay(&around, &given_up);
+            now.extend(again);
+        }
+        Ok(best.unwrap_or_default())
+    }
+
+    /// Route what is open on the `copper` there is as if there were no pairs. Returns the pairs of
+    /// `laid` that have to go for that, and the new copper.
+    async fn blocking(
+        &mut self,
+        board: &Board,
+        laid: &Laid,
+        pairs: &HashSet<NetId>,
+        copper: &Laid,
+    ) -> Result<(HashSet<NetId>, Laid), RouteError> {
+        let mut without = board.clone();
+        for pad in &mut without.pads {
+            pad.net = pad.net.filter(|n| !pairs.contains(n));
+        }
+        add(&mut without, copper.without(pairs));
+        let (mut missing, least) = self.missing(&without).await?;
+        let mut moved = crate::pairs::hit_by(board, laid, &missing);
+        if moved.is_empty() {
+            return Ok((moved, missing));
+        }
+        // Many of them are only on the shortest way. Those that can stay do.
+        add(&mut without, laid.without(&moved));
+        let mut candidates: Vec<NetId> = moved.iter().copied().collect();
+        candidates.sort_unstable();
+        for net in candidates {
+            if !moved.contains(&net) || self.stopped {
+                continue;
+            }
+            let pair = crate::pairs::both(board, std::iter::once(&net));
+            let others: HashSet<NetId> = pairs.difference(&pair).copied().collect();
+            let mut with = without.clone();
+            add(&mut with, laid.without(&others));
+            let (found, open) = self.missing(&with).await?;
+            if open <= least && !self.stopped {
+                (without, missing) = (with, found);
+                moved.retain(|n| !pair.contains(n));
+            }
+        }
+        Ok((moved, missing))
+    }
+
+    /// New copper for what is open on `board`, and how much stays open.
+    async fn missing(&mut self, board: &Board) -> Result<(Laid, usize), RouteError> {
+        let short = RouteOptions {
+            max_iterations: 10,
+            smooth: false,
+            add_spokes: false,
+            ..self.options.clone()
+        };
+        let before = std::mem::replace(&mut self.options, short);
+        let out = self.route_once(board).await;
+        self.options = before;
+        let out = out?;
+        let left = unconnected(board, &out.tracks, &out.vias);
+        let laid = Laid {
+            tracks: out.tracks,
+            vias: out.vias,
+            ends: Vec::new(),
+        };
+        Ok((laid, left))
+    }
+
+    /// Route the other nets around the pairs in `laid`, and the pads of the pairs to them.
+    async fn route_around(
+        &mut self,
+        board: &Board,
+        mut laid: Laid,
+    ) -> Result<(RouteResult, DrcReport), RouteError> {
+        let mut with_pairs = board.clone();
+        with_pairs.tracks.extend(laid.tracks.iter().cloned());
+        with_pairs.vias.extend(laid.vias.iter().cloned());
+        with_pairs.pads.extend(laid.ends.iter().cloned());
+        let mut out = self.route_nets(&with_pairs).await?;
+        let nets: HashSet<NetId> = laid.tracks.iter().map(|t| t.net).collect();
+        laid.tracks
+            .extend(out.tracks.extract_if(.., |t| nets.contains(&t.net)));
+        laid.vias
+            .extend(out.vias.extract_if(.., |v| nets.contains(&v.net)));
+        let with = |l: &Laid| {
+            let tracks = [&l.tracks[..], &out.tracks].concat();
+            let vias = [&l.vias[..], &out.vias].concat();
+            (judge(board, &tracks, &vias), tracks, vias)
+        };
+        let mut all = with(&laid);
+        crate::pairs::trim(board, &mut laid);
+        let trimmed = with(&laid);
+        if trimmed.0.0 <= all.0.0 {
+            all = trimmed;
+        }
+        let ((_, report), tracks, vias) = all;
+        (out.tracks, out.vias) = (tracks, vias);
+        // Nets that the pairs join completely have not been seen by the router.
+        for net in nets {
+            if !out.routed.contains(&net) && !out.failed.contains(&net) {
+                out.routed.push(net);
+            }
+        }
+        out.routed.sort_unstable();
+        Ok((out, report))
+    }
+
+    /// Route all nets one by one.
+    async fn route_nets(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         let with_zones = self.route_once(board).await?;
         if self.stopped || zone_layers(board, &self.options).is_empty() {
             return Ok(with_zones);
@@ -538,6 +750,10 @@ fn emit(
             }
         }
     }
+    if options.smooth && options.slide {
+        slide(board, options, out);
+    }
+    widen(board, out);
     if options.add_spokes {
         let pads = crate::spokes::add_spokes(board, &mut out.tracks, &mut out.vias);
         if pads > 0 {
@@ -552,12 +768,130 @@ fn emit(
     );
 }
 
+fn add(board: &mut Board, laid: Laid) {
+    board.tracks.extend(laid.tracks);
+    board.vias.extend(laid.vias);
+    board.pads.extend(laid.ends);
+}
+
+/// Rounds of moving pairs aside.
+const PAIR_ROUNDS: usize = 6;
+
+/// Only the negotiation: enough to see which nets stay open. Tracks through zones cost nothing, as
+/// in the second try of a full route: whole zones are no reason to move a pair.
+fn draft(full: &RouteOptions) -> RouteOptions {
+    RouteOptions {
+        cleanup_passes: 0,
+        push_passes: 0,
+        renegotiations: 0,
+        zone_track_cost: 0.0,
+        stall_iterations: full.stall_iterations.min(20),
+        ..full.clone()
+    }
+}
+
 /// Open connections of `board` with this copper on it.
 fn unconnected(board: &Board, tracks: &[Track], vias: &[Via]) -> usize {
     let mut b = board.clone();
     b.tracks.extend_from_slice(tracks);
     b.vias.extend_from_slice(vias);
     sigil_core::drc::check(&b).unconnected
+}
+
+/// What the DRC says to this copper: open connections, violations, errors, and all of it.
+fn judge(board: &Board, tracks: &[Track], vias: &[Via]) -> ([usize; 3], DrcReport) {
+    let mut b = board.clone();
+    b.tracks.extend_from_slice(tracks);
+    b.vias.extend_from_slice(vias);
+    let r = sigil_core::drc::check(&b);
+    ([r.unconnected, r.violations.len(), r.errors()], r)
+}
+
+/// Widen the supplies ([`crate::widen`]). As in [`slide`] the DRC has the last word: a wider track
+/// takes more out of the fill of another net, and more of the thermal spokes of its own pads.
+fn widen(board: &Board, out: &mut RouteResult) {
+    let faults = |tracks: &[Track]| {
+        let ([open, violations, errors], report) = judge(board, tracks, &out.vias);
+        let starved = |i: &&Issue| i.kind == IssueKind::StarvedThermal;
+        let starved = report.issues.iter().filter(starved).count();
+        ([open, violations, errors, starved], report)
+    };
+    let mut stay: HashSet<NetId> = HashSet::new();
+    let mut old = None;
+    for _ in 0..POST_TRIES {
+        let mut tracks = out.tracks.clone();
+        let grown = crate::widen::widen(board, &mut tracks, &out.vias, &stay);
+        if grown == 0 {
+            return;
+        }
+        let old = old.get_or_insert_with(|| faults(&out.tracks).0);
+        let (new, report) = faults(&tracks);
+        info!(grown, ?old, ?new, "supply tracks widened");
+        if (0..new.len()).all(|k| new[k] <= old[k]) {
+            out.tracks = tracks;
+            return;
+        }
+        let known = stay.len();
+        stay.extend(&report.incomplete_nets);
+        let bad = |i: &&Issue| i.kind.is_error() || i.kind == IssueKind::StarvedThermal;
+        stay.extend(report.issues.iter().filter(bad).filter_map(|i| i.net));
+        stay.extend(
+            (report.violations.iter())
+                .flat_map(|v| [v.nets.0, v.nets.1])
+                .flatten(),
+        );
+        if stay.len() == known {
+            return;
+        }
+    }
+}
+
+/// Move vias and T-junctions to where the copper is shorter, and smooth it again, in turn while
+/// it gains. The DRC has the last word, as a via in a new place can cut up a plane, and a net
+/// may hang on copper that only grazes: with new faults all is done again without the nets that
+/// have some, and if that does not help the old copper stays.
+fn slide(board: &Board, options: &RouteOptions, out: &mut RouteResult) {
+    let before = (out.tracks.clone(), out.vias.clone());
+    let (old, _) = judge(board, &before.0, &before.1);
+    let frozen = zone_layers(board, options);
+    let mut stay: HashSet<NetId> = HashSet::new();
+    for _ in 0..POST_TRIES {
+        for pass in 0..SLIDE_PASSES {
+            let length = sigil_core::board::tracks_length(&out.tracks);
+            let st = crate::slide::slide(board, &mut out.tracks, &mut out.vias, &frozen, &stay);
+            smooth(board, out, &frozen);
+            let now = sigil_core::board::tracks_length(&out.tracks);
+            info!(
+                pass,
+                points = st.points,
+                moved = st.moved,
+                before_mm = sigil_core::to_mm(length),
+                after_mm = sigil_core::to_mm(now),
+                "vias and junctions moved"
+            );
+            if st.moved == 0 || length - now < sigil_core::mm(1.0) {
+                break;
+            }
+        }
+        let (new, report) = judge(board, &out.tracks, &out.vias);
+        if (0..new.len()).all(|k| new[k] <= old[k]) {
+            return;
+        }
+        (out.tracks, out.vias) = before.clone();
+        let known = stay.len();
+        stay.extend(&report.incomplete_nets);
+        let errors = report.issues.iter().filter(|i| i.kind.is_error());
+        stay.extend(errors.filter_map(|i| i.net));
+        stay.extend(
+            (report.violations.iter())
+                .flat_map(|v| [v.nets.0, v.nets.1])
+                .flatten(),
+        );
+        info!(?old, ?new, stay = stay.len(), "faults after moving vias");
+        if stay.len() == known {
+            return;
+        }
+    }
 }
 
 /// Smooth the tracks that are not on the `frozen` layers. Repeated while it gains: moved

@@ -8,6 +8,7 @@
 pub mod board;
 pub mod drc;
 pub mod geom;
+pub mod intent;
 pub mod keepout;
 pub mod plane;
 pub mod quality;
@@ -17,6 +18,7 @@ pub mod units;
 
 pub use board::{Board, EasyEda, Layer, LayerId, LayerKind, Net, NetId, Pad, PadShape, Track, Via};
 pub use geom::{Point, Rect, point_in_polygon, point_segment_distance, segment_distance};
+pub use intent::NetRole;
 pub use keepout::Keepout;
 pub use plane::{Fill, Plane};
 pub use rules::{DesignRules, ViaSize};

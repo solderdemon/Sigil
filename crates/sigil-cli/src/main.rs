@@ -2,7 +2,7 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     ops::ControlFlow,
     path::PathBuf,
     rc::Rc,
@@ -13,9 +13,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use sigil_core::{
-    Board, LayerKind,
+    Board, LayerKind, NetId, NetRole,
     drc::{self, DrcReport, IssueKind, ItemKind},
-    mm,
+    intent, mm,
     quality::{self, Thresholds},
     to_mm,
 };
@@ -83,6 +83,9 @@ enum Cmd {
         #[arg(long)]
         strict: bool,
     },
+    /// Print what each net is for (JSON), guessed from the names: to correct, by hand or by a
+    /// language model, and give back with `--intent FILE`.
+    Intent { input: PathBuf },
     /// Show which GPU adapter Sigil would use.
     GpuInfo,
 }
@@ -247,6 +250,20 @@ struct RouteArgs {
     /// Skip the post-pass that cuts 45° corners and straightens staircases.
     #[arg(long)]
     no_smooth: bool,
+
+    /// Tell the router what the nets are for, so that ground and power get wider tracks where
+    /// there is room: `auto` = guessed from the net names, or a JSON file as `sigil intent`
+    /// prints it. Off by default.
+    #[arg(long, value_name = "auto|FILE")]
+    intent: Option<String>,
+
+    /// With --intent: do not lay differential pairs side by side
+    #[arg(long)]
+    no_pairs: bool,
+
+    /// Do not move vias and T-junctions to where their tracks are shorter
+    #[arg(long)]
+    no_slide: bool,
     /// Variation of the net order (0 = default order).
     #[arg(long, default_value_t = 0)]
     seed: u64,
@@ -304,6 +321,8 @@ impl RouteArgs {
             bend_cost: self.bend_cost,
             seed: self.seed,
             smooth: !self.no_smooth,
+            slide: !self.no_slide,
+            pairs: !self.no_pairs,
             cleanup_length: !self.no_cleanup_length,
             present_factor: self.present_factor,
             present_growth: self.present_growth,
@@ -564,6 +583,10 @@ fn main() -> Result<()> {
             if args.attempts > 1 {
                 out["attempts"] = json!(attempts);
             }
+            // Per kind of net, also where the router was not told.
+            let roles = roles(&board, args.intent.as_deref().unwrap_or("auto"))?;
+            out["roles"] = role_stats(&board, &roles);
+            out["pairs"] = pair_stats(&board);
             let result = quality::measure(&board, &report);
             let mut failures = Vec::new();
             if let Some(r) = reference {
@@ -579,6 +602,8 @@ fn main() -> Result<()> {
                 out["reference"] = json!({
                     "ses": r.display().to_string(),
                     "result": metrics(&b, &ref_report),
+                    "roles": role_stats(&b, &roles),
+                    "pairs": pair_stats(&b),
                 });
                 out["quality"] = json!({
                     "score": cmp.score.map(round3),
@@ -596,6 +621,16 @@ fn main() -> Result<()> {
             if strict && !failures.is_empty() {
                 bail!("quality gate failed: {}", failures.join("; "));
             }
+        }
+        Cmd::Intent { input } => {
+            let board = load(&input)?;
+            let roles = intent::guess(&board);
+            let named = board.nets.iter();
+            let nets: serde_json::Map<String, Value> = named
+                .map(|n| (n.name.clone(), json!(roles[&n.id].name())))
+                .collect();
+            let out = json!({ "roles": NetRole::ALL.map(NetRole::name), "nets": nets });
+            println!("{}", serde_json::to_string_pretty(&out)?);
         }
         Cmd::GpuInfo => gpu_info()?,
     }
@@ -623,6 +658,55 @@ fn load(path: &PathBuf) -> Result<Board> {
         }
     }
     Ok(board)
+}
+
+/// Roles of the nets: guessed (`auto`), and what a file as `sigil intent` prints it says instead.
+fn roles(board: &Board, source: &str) -> Result<HashMap<NetId, NetRole>> {
+    let mut roles = intent::guess(board);
+    if source == "auto" {
+        return Ok(roles);
+    }
+    let text = std::fs::read_to_string(source).with_context(|| format!("reading {source}"))?;
+    let file: Value = serde_json::from_str(&text).with_context(|| format!("parsing {source}"))?;
+    let given = file["nets"].as_object();
+    let given = given.with_context(|| format!("{source}: no object \"nets\""))?;
+    for (name, role) in given {
+        let net = board.nets.iter().find(|n| n.name == *name);
+        let net = net.with_context(|| format!("{source}: no net {name:?} on the board"))?;
+        let role = role.as_str().and_then(NetRole::from_name);
+        let role = role.with_context(|| {
+            let known = NetRole::ALL.map(NetRole::name).join(", ");
+            format!("{source}: unknown role of net {name:?}; known: {known}")
+        })?;
+        roles.insert(net.id, role);
+    }
+    Ok(roles)
+}
+
+fn pair_stats(board: &Board) -> Value {
+    let s = intent::pair_stats(board);
+    json!({
+        "pairs": s.pairs,
+        "vias": s.vias,
+        "length_mm": round3(to_mm(s.length)),
+        "coupled_mm": round3(to_mm(s.coupled)),
+        "skew_mm": round3(to_mm(s.skew)),
+    })
+}
+
+fn role_stats(board: &Board, roles: &HashMap<NetId, NetRole>) -> Value {
+    let stats = intent::stats(board, roles).into_iter();
+    let stats = stats.map(|(role, s)| {
+        let s = json!({
+            "nets": s.nets,
+            "vias": s.vias,
+            "length_mm": round3(to_mm(s.length)),
+            "ideal_mm": round3(to_mm(s.ideal)),
+            "squares": round3(s.squares),
+        });
+        (role.name().to_string(), s)
+    });
+    Value::Object(stats.collect())
 }
 
 fn apply_ses(board: &mut Board, ses: &PathBuf) -> Result<()> {
@@ -842,6 +926,12 @@ struct Routed {
 /// [`optimize::best`] wins. GPU attempts run one after another (one device).
 fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
     args.rules.apply(&mut board)?;
+    if let Some(source) = &args.intent {
+        let roles = roles(&board, source)?;
+        for net in &mut board.nets {
+            net.role = roles[&net.id];
+        }
+    }
     let deadline = match args.time_limit {
         // An end too far away to be a point in time is none.
         Some(limit) => Instant::now().checked_add(limit),

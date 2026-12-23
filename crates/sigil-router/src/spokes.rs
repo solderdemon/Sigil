@@ -582,48 +582,8 @@ impl View<'_> {
     fn via_fits(&self, v: &Via, new: &[Via], pierce: bool) -> Option<bool> {
         let Self { board, fills, .. } = *self;
         let r = &board.rules;
-        let layers = || (0..board.copper_layer_count()).map(|l| LayerId(l as u8));
-        // As wide as a track on every layer.
-        let clear = |l| {
-            self.index.track_fits(&Track {
-                start: v.at,
-                end: v.at,
-                width: v.diameter,
-                layer: l,
-                net: v.net,
-            })
-        };
-        // The hole in a pad: exact where the input gives the drill, any net; else at most as
-        // big as its ring allows (a DSN does not say), for pads of the via's own net.
-        let hole = r.hole_to_hole + v.drill / 2 - r.min_annular_ring;
-        let from_pad = hole.max(v.diameter / 2) as f64;
-        let on_pad = |p: &sigil_core::Pad| match p.hole_reach(v.drill, r.hole_to_hole) {
-            Some(reach) => {
-                let d = ((p.at.x - v.at.x) as f64).hypot((p.at.y - v.at.y) as f64);
-                d < reach as f64
-                    || (p.net == Some(v.net)
-                        && p.shape.distance(p.at, v.at) < (v.diameter / 2) as f64)
-            }
-            None => p.net == Some(v.net) && p.shape.distance(p.at, v.at) < from_pad,
-        };
-        let too_close = |o: &Via| {
-            let d = ((o.at.x - v.at.x) as f64).hypot((o.at.y - v.at.y) as f64);
-            d < ((o.drill + v.drill) / 2 + r.hole_to_hole) as f64
-        };
-        let kept_out = board.keepouts.iter().any(|k| {
-            let room = (k.clearance(r) + v.diameter / 2) as f64;
-            k.vias && layers().any(|l| k.on_layer(l)) && k.distance(v.at, v.at) < room
-        });
-        if kept_out
-            || board.pads.iter().any(on_pad)
-            || board
-                .vias
-                .iter()
-                .chain(self.stitches)
-                .chain(new)
-                .any(too_close)
-            || !layers().all(clear)
-        {
+        let vias = board.vias.iter().chain(self.stitches).chain(new);
+        if !self.index.via_fits(v, vias) {
             return None;
         }
         let zones = board.zone_layers();

@@ -24,10 +24,11 @@
  RouteResult { tracks, vias, routed, failed }  →  Board  →  file
 ```
 
+With roles of nets, `pairs` first lays the differential pairs side by side; the rest treats them as copper that was there (ADR-0022).
 `Router::route` runs the stages in order; each is a module of `sigil-router/src/engine/`:
 `nets` (terminals, net order) → `negotiate` (PathFinder loop on `congestion`; nets searched
 by `search`, `lockstep` or `workers`) → `salvage` → `cleanup` → `geometry` (cells → copper), then the
-post-passes `vias`, `smooth` and `spokes`.
+post-passes `vias`, `smooth`, `slide`, `widen` (only with roles of nets, ADR-0021) and `spokes`.
 
 ## Why a grid + wavefront
 

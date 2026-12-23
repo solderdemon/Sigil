@@ -59,6 +59,12 @@ pub struct Net {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub via: Option<ViaSize>,
+    /// What the net is for ([`crate::intent`]): supplies get wider tracks where there is room.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::NetRole::is_signal")
+    )]
+    pub role: crate::NetRole,
 }
 
 impl Net {
@@ -69,6 +75,7 @@ impl Net {
             track_width: None,
             clearance: None,
             via: None,
+            role: Default::default(),
         }
     }
 }

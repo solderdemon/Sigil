@@ -164,7 +164,8 @@ Order matters: each step unblocks the next.
          `quality::best`, attempts in parallel threads in the CLI
    - [x] Restarts in the WASM API (sequential) and the desktop app
    - [x] Post-pass: merge collinear segments, remove staircases (ADR-0005)
-   - [ ] Post-pass: move vias and chain ends, shove neighbours (collinear segments across points inside pads: done)
+   - [x] Post-pass: move vias and T-junctions (`sigil_router::slide`, ADR-0005, update; `--no-slide`)
+   - [ ] Post-pass: shove neighbours
    - [x] Quality metrics + gate: `sigil_core::quality`, `sigil bench --reference … --strict`
          (bends, splits, diagonal length, ratios and a score against Freerouting)
    - [ ] Every iteration reroutes many nets → this is where the GPU pays off
@@ -224,7 +225,10 @@ Order matters: each step unblocks the next.
 ## Phase 3 — Quality
 
 - [ ] Post-processing: shove/smooth, remove redundant bends, track merging
-- [ ] Differential pairs, length matching
+- [x] Roles of nets (`--intent`, `sigil intent`, ADR-0021): ground and power get wider tracks where there is room
+- [ ] Roles: compare a language model with the name rules; ask for them in the desktop app and WASM
+- [x] Differential pairs side by side (`sigil_router::pairs`, ADR-0022, only with `--intent`; `--no-pairs`)
+- [ ] Length matching (meanders); pairs out of a BGA
 - [ ] Fan-out for BGAs
 - [ ] Gridless refinement of grid routes
 
@@ -915,3 +919,30 @@ Order matters: each step unblocks the next.
   mostly false faults at copper that came with the files); 17 boards better, 0 worse, vias +0.1 %. Exit-stub-turned-qfn 20 → 2 open (Freerouting
   4), Issue110-RelayModule 30 → 7 (and 1 → 32 s, as it negotiates now instead of giving up). z80 and m68k unchanged (129 vias / 9 599.4 mm, 91 /
   26 993.9 mm). `exact_pads.py` finds no fault in the new routes of five boards. bm11 (7 open) is not explained by this.
+- 2026-12-22 — Track length, where Sigil was behind Freerouting (median +12 %). Where it comes from, on 15 dev boards: the clean-up buys vias
+  with length. Without clean-up 1775 vias / 61.2 m, by default 1140 / 64.9 m, with `--cleanup-via-cost 60` 1355 / 61.8 m, ~15 mm per via.
+  New post-pass `slide` gets part of it back at no price: vias and T-junctions, which `smooth` leaves in place, move to where their
+  45° arms are shorter. Same routes otherwise. 9 dev boards −2.5 % (up to −6 %); corpus with `--push-passes 0`, 6 s limit, 166 boards: dev −1.3 %,
+  holdout −1.2 %, vias the same, no board with more open connections, violations or errors; bends +0.3 % / +2.1 %. z80 9 599 → 9 450 mm, m68k
+  26 994 → 26 842 mm. Did not help: six length passes after pushing instead of one (−0.1 %); `--diagonal` (−5 % length, but +26 % vias and 9 more open
+  connections). Open: the price of a via (`cleanup_via_cost` 200) is in cells, so it is worth more mm on a coarse grid; 100 gives +26 % vias for
+  −6.6 % length on 9 dev boards, but on z80 (one seed) 130 vias and 9 196 mm.
+- 2026-12-22 — `cleanup_via_cost` 200 → 100 by default (the user's choice, ADR-0013, update): length −1.9 % (dev) and −2.5 % (holdout) for
+  +11 % / +6 % vias, no board with more faults. z80, 3 seeds: 138 vias, 9 169 mm, both better than Freerouting (194, 9 220). m68k pays most: 90 → 153
+  vias for −2.8 %, and the handheld has more than Freerouting again (153 → 195, Freerouting 156). Idea: price a via in mm, not in cells, so that it means the same on every grid.
+- 2026-12-22 — Roles of nets, a prototype, off by default (ADR-0021). `--intent auto` guesses from the names what a net is for, `--intent FILE` takes
+  it from a person or a language model. New post-pass `widen`: resistance of ground −38 % / −53 % (dev / holdout), of power −26 % / −48 %, at the same
+  vias and length, no board with more faults. Tried and dropped: clocks, pairs and fast nets first (own via price, weight, order): on holdout no
+  fewer vias and longer tracks. Learned: other nets are not what makes the important ones long, so priorities do not help them.
+- 2026-12-22 — Differential pairs (ADR-0022), with `--intent` only. New pre-pass `pairs` lays both nets as one centre line on the empty board, vias
+  side by side; the router goes around them. Coupled length 10 → 63 % on 10 dev boards, 74 → 84 % on holdout, difference in length
+  158 → 100 and 130 → 67 mm; no holdout board worse. CM5 (18 pairs) is not
+  complete with them even without a time limit (5 open; 0 without pairs). KiCad: usb-to-uart and tigard 0 open, 0 errors, 0 warnings.
+  Learned: most failures were ends walled in by pads after a few steps, so probe both ends before a long search; copper without a pad is ignored by the
+  router, so free ends need a pad while routing; a pair that turns right at its vias cuts into the other's via. Half-done: BGA (PocketBone 11 %),
+  length matching, a pair in the way is dropped, not moved.
+- 2026-12-22 — Pairs move out of the way (ADR-0022). Drafts (negotiation only) find what stays open; it is routed as if there were no pairs, and only
+  those pairs that it cannot do without are laid again around it. No board that finishes in time is worse; coupled 4 → 40 % (9 dev boards) and
+  74 → 84 % (holdout), Issue297 keeps its pair. CM5: 5 → 1 open in the draft, as many as without pairs, but the full
+  route closes the last one only without pairs, so without a time limit it still drops them. Learned: the direct way hits ten pairs of a bus where three have to move, so put the others back one at a time; a draft must
+  not save the zones, or it spends its time on that. Also: benches on a laptop with a closed lid get it too hot, macOS then sleeps in the middle.

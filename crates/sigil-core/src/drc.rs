@@ -1103,7 +1103,7 @@ impl<'a> ClearanceIndex<'a> {
         self.push(via_item(v))
     }
 
-    /// Remove an item added by [`Self::insert_track`].
+    /// Remove an item added by [`Self::insert_track`] or [`Self::insert_via`].
     pub fn remove(&mut self, id: usize) {
         if let Some(item) = self.items[id].take() {
             for key in Self::keys(item.bbox) {
@@ -1145,6 +1145,18 @@ impl<'a> ClearanceIndex<'a> {
             .all(|id| pad_entry_overhang(&self.board.pads[id], t).is_none())
     }
 
+    /// How many pads of its net `t` enters so that it overhangs them. Unlike [`Self::pad_entry_ok`]
+    /// it finds the same pads for every width, so tracks of different widths can be compared.
+    pub fn overhung_pads(&self, t: &Track) -> usize {
+        let line = Track {
+            width: 0,
+            ..t.clone()
+        };
+        let pads = self.own_pads_touched(&line).into_iter();
+        pads.filter(|&id| pad_entry_overhang(&self.board.pads[id], t).is_some())
+            .count()
+    }
+
     /// Would `t` keep its clearance from every item of another net on its layer and from
     /// keep-out areas, and `edge_clearance` from the board edge (inside it)?
     pub fn track_fits(&self, t: &Track) -> bool {
@@ -1154,8 +1166,15 @@ impl<'a> ClearanceIndex<'a> {
         if !self.board.contains_point(t.start) || !self.board.contains_point(t.end) {
             return false;
         }
+        let edge_clearance = self.board.rules.edge_clearance;
+        let near_edge = item.bbox.inflate(edge_clearance.max(0) + 1);
         if self.edges.iter().any(|&(a, b)| {
-            seg_seg(t.start, t.end, a, b) - r < self.board.rules.edge_clearance as f64 - GAP_TOL
+            let edge = Rect::new(
+                Point::new(a.x.min(b.x), a.y.min(b.y)),
+                Point::new(a.x.max(b.x), a.y.max(b.y)),
+            );
+            overlap(edge, near_edge)
+                && seg_seg(t.start, t.end, a, b) - r < edge_clearance as f64 - GAP_TOL
         }) {
             return false;
         }
@@ -1193,6 +1212,47 @@ impl<'a> ClearanceIndex<'a> {
             }
         }
         true
+    }
+
+    /// Does the through via `v` keep its distance from everything: as [`Self::track_fits`] on
+    /// every layer, its drill from those of `vias` (the others, of any net) and of pads, and the
+    /// whole of it from the pads of its own net?
+    pub fn via_fits<'v>(&self, v: &Via, mut vias: impl Iterator<Item = &'v Via>) -> bool {
+        let board = self.board;
+        let r = &board.rules;
+        let layers = || (0..board.copper_layer_count()).map(|l| LayerId(l as u8));
+        // As wide as a track on every layer.
+        let clear = |l| {
+            self.track_fits(&Track {
+                start: v.at,
+                end: v.at,
+                width: v.diameter,
+                layer: l,
+                net: v.net,
+            })
+        };
+        // The hole in a pad: exact where the input gives the drill, any net; else at most as
+        // big as its ring allows (a DSN does not say), for pads of the via's own net.
+        let hole = r.hole_to_hole + v.drill / 2 - r.min_annular_ring;
+        let from_pad = hole.max(v.diameter / 2) as f64;
+        let on_pad = |p: &Pad| match p.hole_reach(v.drill, r.hole_to_hole) {
+            Some(reach) => {
+                let d = ((p.at.x - v.at.x) as f64).hypot((p.at.y - v.at.y) as f64);
+                d < reach as f64
+                    || (p.net == Some(v.net)
+                        && p.shape.distance(p.at, v.at) < (v.diameter / 2) as f64)
+            }
+            None => p.net == Some(v.net) && p.shape.distance(p.at, v.at) < from_pad,
+        };
+        let too_close = |o: &Via| {
+            let d = ((o.at.x - v.at.x) as f64).hypot((o.at.y - v.at.y) as f64);
+            d < ((o.drill + v.drill) / 2 + r.hole_to_hole) as f64
+        };
+        let kept_out = board.keepouts.iter().any(|k| {
+            let room = (k.clearance(r) + v.diameter / 2) as f64;
+            k.vias && layers().any(|l| k.on_layer(l)) && k.distance(v.at, v.at) < room
+        });
+        !kept_out && !vias.any(too_close) && layers().all(clear) && !board.pads.iter().any(on_pad)
     }
 }
 

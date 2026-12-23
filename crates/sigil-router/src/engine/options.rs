@@ -108,6 +108,12 @@ pub struct RouteOptions {
     /// Geometric post-pass on the emitted copper ([`crate::smooth`]): 45° corners and
     /// straightened staircases where they are shorter and keep clearance.
     pub smooth: bool,
+    /// Post-pass, with `smooth`, that moves vias and T-junctions to where their tracks are
+    /// shorter ([`crate::slide`]).
+    pub slide: bool,
+    /// Lay differential pairs side by side before everything else ([`crate::pairs`]). Only nets
+    /// whose role says that they are one.
+    pub pairs: bool,
     /// Clean-up also takes a reroute with as many vias and a shorter path, and visits
     /// nets without vias: Freerouting-style optimisation against fixed copper.
     pub cleanup_length: bool,
@@ -139,7 +145,7 @@ impl Default for RouteOptions {
             history_factor: 1.0,
             wrong_way_cost: 0.5,
             cleanup_passes: 4,
-            cleanup_via_cost: 200,
+            cleanup_via_cost: 100,
             // Jacobi batches of 16 with conflict pairs apart: on z80/m68k the same mean
             // quality as one net at a time (2026-12-14, 8 seeds), and their nets can be
             // routed in parallel (ADR-0006).
@@ -154,6 +160,8 @@ impl Default for RouteOptions {
             bend_cost: 0.0,
             seed: 0,
             smooth: true,
+            slide: true,
+            pairs: true,
             cleanup_length: true,
             push_passes: 30,
             neck_width: None,

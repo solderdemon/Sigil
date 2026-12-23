@@ -302,7 +302,7 @@ fn merge_in_pads(tracks: &mut Vec<Track>, in_pad: impl Fn(Point) -> bool) {
 }
 
 /// Cut `t` at every point of `cut` strictly inside it.
-fn split(t: Track, cut: &[Point]) -> Vec<Track> {
+pub(crate) fn split(t: Track, cut: &[Point]) -> Vec<Track> {
     let (a, b) = (t.start, t.end);
     let (minx, maxx) = (a.x.min(b.x), a.x.max(b.x));
     let (miny, maxy) = (a.y.min(b.y), a.y.max(b.y));
@@ -341,12 +341,12 @@ fn dir(a: Point, b: Point) -> (i64, i64) {
     ((b.x - a.x).signum(), (b.y - a.y).signum())
 }
 
-fn len(a: Point, b: Point) -> f64 {
+pub(crate) fn len(a: Point, b: Point) -> f64 {
     ((b.x - a.x) as f64).hypot((b.y - a.y) as f64)
 }
 
 /// Drop inner points where the direction does not change.
-fn merge_collinear(pts: &[Point]) -> Vec<Point> {
+pub(crate) fn merge_collinear(pts: &[Point]) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::with_capacity(pts.len());
     for &p in pts {
         if out.last() == Some(&p) {
@@ -364,14 +364,14 @@ fn merge_collinear(pts: &[Point]) -> Vec<Point> {
 }
 
 /// Joint `a → b → c` turns by at most 90° (no acute angle).
-fn not_acute(a: Point, b: Point, c: Point) -> bool {
+pub(crate) fn not_acute(a: Point, b: Point, c: Point) -> bool {
     let (u, v) = ((b.x - a.x) as i128, (b.y - a.y) as i128);
     let (w, z) = ((c.x - b.x) as i128, (c.y - b.y) as i128);
     u * w + v * z >= 0
 }
 
 /// The two octilinear connections `a → b`: 45° leg first or straight leg first.
-fn octilinear(a: Point, b: Point) -> [Vec<Point>; 2] {
+pub(crate) fn octilinear(a: Point, b: Point) -> [Vec<Point>; 2] {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
     let m = dx.abs().min(dy.abs());
     let diag = Point::new(a.x + dx.signum() * m, a.y + dy.signum() * m);

@@ -42,3 +42,16 @@ none. 45° steps in the search (ADR-0003) cost vias, and with a bend cost (ADR-0
 ## Not done
 - Moving vias or chain end points, pushing neighbours aside (shove), any-angle segments.
 - Merging collinear segments across fixed points inside pads (z80: ~50 such splits).
+
+## Update 2026-12-22: vias and T-junctions move
+`smooth` keeps every via and T-junction where the grid search put it. That is where the Manhattan length is least, often
+anywhere in a whole area, while the 45° length is not the same there. `sigil_router::slide` now moves them, by steps from 1.6 mm down
+to 0.05 mm, wherever all arms together get at least 0.02 mm shorter. Each arm is laid from the new place to the farthest vertex of its old way
+that fits. It takes turns with `smooth` while that gains.
+
+- The number of vias stays the same. Vias keep off pads and holes by the test that stitches use (`ClearanceIndex::via_fits`).
+- Points in pads, on copper from before routing, or with a track on a layer full of zones stay.
+- The DRC of the whole board has the last word: with more faults than before it is done again without the nets that have some, at last not
+  at all. Needed where a net hung on copper that only grazed (DAC2020 bm11).
+
+166 third-party boards: −1.3 % length (dev), −1.2 % (holdout), none with more faults.

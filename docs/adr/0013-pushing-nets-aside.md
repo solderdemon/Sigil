@@ -104,3 +104,18 @@ moves that gain nothing. Not simply the end: on Mars-64 the fourth round gains n
 - m68k-030-cpu with GND and +5V planes, 4 seeds: 14, 23, 14 and 20 passes; before, they were still going after 20 to 23.
   Seeds 0 and 1 lose no via by it (6 and 10 removed).
 - z80 and m68k gain in every round: nothing changes, 17 and 50 s.
+
+## Update 2026-12-22: a via costs 100 in the clean-up
+`cleanup_via_cost` was 200 cells. That gave far fewer vias than Freerouting, but longer tracks (median +12 %). The user chose the balance
+of 100: about the same length, and on most boards still fewer vias. Not on solderdemon_6502-handheld: 153 → 195
+in KiCad (0 open, 0 errors), where Freerouting has 156. `--cleanup-via-cost 200` gives the old one.
+
+| 200 → 100 | Vias | Length |
+|---|---|---|
+| 53 dev boards, one per family | 906 → 1005 | −1.9 % |
+| 46 holdout boards | 608 → 642 | −2.5 % |
+| z80, mean of 3 seeds (Freerouting 194, 9 220 mm) | 120 → 138 | 9 519 → 9 169 mm |
+| m68k-030-cpu, mean of 2 seeds | 90 → 153 | 26 763 → 26 015 mm |
+
+No board has more open connections, violations or errors. z80 takes about 35 % less time, m68k about 17 % more. The price is highest on m68k: 12 mm
+saved per via there, 19 on z80. `SLACK` stays at 200 although it was meant as one via: with 100 two holdout boards got more errors.

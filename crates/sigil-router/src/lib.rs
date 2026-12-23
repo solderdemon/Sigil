@@ -17,13 +17,16 @@ pub mod engine;
 pub mod error;
 pub mod grid;
 pub mod optimize;
+pub mod pairs;
 pub mod parallel;
 pub mod progress;
+pub mod slide;
 pub mod smooth;
 pub mod solver;
 pub mod spokes;
 pub mod sweep;
 pub mod vias;
+pub mod widen;
 pub mod window;
 
 pub use cpu::CpuSolver;

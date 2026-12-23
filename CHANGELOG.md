@@ -5,6 +5,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Optional `role` on a net in the board JSON (`ground`, `power`, `differential`, …; ADR-0021). CLI: `--intent auto|FILE`, `sigil intent`. With
+  roles, supplies get wider tracks and differential pairs run side by side (ADR-0022; `--no-pairs`).
 - Pads that are off-centre, turned by odd angles or irregular keep their outline: pad shape `polygon: { points, grow }` in the board JSON
   and the TypeScript types (ADR-0020). **Readers of the JSON have to handle the new kind**; such pads used to be a `rect`. Boards with them
   route differently. Rust: `PadShape::Polygon` (`PadShape` is no longer `Copy`), `Pad::reach`, `Pad::max_reach`.
