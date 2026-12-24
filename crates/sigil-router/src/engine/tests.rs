@@ -1659,3 +1659,34 @@ fn kept_bans_give_the_same_costs() {
     lazy.settle(&mut lazy_grid);
     assert!(nobody.0 == lazy_grid.cost && nobody.1 == lazy_grid.via_penalty);
 }
+
+/// A gap in a wall that lies between two lines of the usual grid: the router takes a finer one by
+/// itself, but not where a pitch is asked for or where the usual one does.
+#[test]
+fn a_finer_grid_reaches_through_a_narrow_gap() {
+    let mut b = board(1);
+    let r = &b.rules;
+    let usual = (r.track_width + r.clearance) / 2;
+    // Just enough room for a track, and a bit more than half a cell for its centre.
+    let gap = (r.track_width + 2 * r.clearance + usual * 6 / 10) as f64 / 1e6;
+    let mut needed = 0;
+    for step in 0..8 {
+        let left = 9.0 + step as f64 * usual as f64 / 8e6;
+        b.nets = vec![Net::new(NetId(1), "A")];
+        b.pads = vec![pad(10.0, 4.0, 1, 0), pad(10.0, 16.0, 1, 0)];
+        let layer = vec![LayerId(0)];
+        b.keepouts = vec![
+            keepout((0.0, left), (9.0, 11.0), layer.clone()),
+            keepout((left + gap, 20.0), (9.0, 11.0), layer),
+        ];
+        let asked = RouteOptions {
+            pitch: Some(usual),
+            ..Default::default()
+        };
+        needed += (route(&b, asked).failed.len() == 1) as u32;
+        let res = route(&b, RouteOptions::default());
+        assert_eq!(res.routed.len(), 1, "gap from {left}");
+        assert_drc_clean(&b, &res);
+    }
+    assert!(needed > 0 && needed < 8, "{needed} gaps between the lines");
+}

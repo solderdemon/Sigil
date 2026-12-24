@@ -5,6 +5,7 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 ## [Unreleased]
 
 ### Added
+- Without `pitchMm` / `--pitch-mm` the router takes a finer grid by itself on boards with pins that the usual one does not reach (ADR-0023).
 - Optional `role` on a net in the board JSON (`ground`, `power`, `differential`, …; ADR-0021). CLI: `--intent auto|FILE`, `sigil intent`. With
   roles, supplies get wider tracks and differential pairs run side by side (ADR-0022; `--no-pairs`).
 - Pads that are off-centre, turned by odd angles or irregular keep their outline: pad shape `polygon: { points, grow }` in the board JSON

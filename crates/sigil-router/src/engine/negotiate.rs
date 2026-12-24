@@ -109,6 +109,17 @@ impl<S: WavefrontSolver> Router<S> {
                 expansions = out.expansions,
                 "PathFinder iteration"
             );
+            if self.finer.is_none() && !self.stopped {
+                // Every net has just had the board to itself, but for a price.
+                let open: usize = nets.iter().map(|n| n.open).sum();
+                let failed = nets.iter().filter(|n| n.open > 0).map(|n| n.id);
+                let failed: Vec<_> = failed.collect();
+                let k = self.choose_pitch(board, open, &failed).await?;
+                self.finer = Some(k);
+                if k > 1 {
+                    return Ok(());
+                }
+            }
             if n_conf < low {
                 (low, low_at) = (n_conf, iter);
             }

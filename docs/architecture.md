@@ -25,6 +25,7 @@
 ```
 
 With roles of nets, `pairs` first lays the differential pairs side by side; the rest treats them as copper that was there (ADR-0022).
+If the first iteration finds pins that the grid does not reach, `pitch` looks for a finer one and the route starts again (ADR-0023).
 `Router::route` runs the stages in order; each is a module of `sigil-router/src/engine/`:
 `nets` (terminals, net order) → `negotiate` (PathFinder loop on `congestion`; nets searched
 by `search`, `lockstep` or `workers`) → `salvage` → `cleanup` → `geometry` (cells → copper), then the

@@ -91,6 +91,7 @@ export interface Board {
 export interface RouteOptions {
   /** Default `"auto"`: the fastest, today the CPU. */
   backend?: "auto" | "cpu" | "gpu";
+  /** Default: from the design rules, finer where that does not reach all pins. */
   pitchMm?: number;
   /** Price of a via, in grid cells of track. */
   viaCost?: number;

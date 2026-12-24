@@ -471,6 +471,7 @@ impl<S: WavefrontSolver> Router<S> {
                             executor: None,
                             watch: None,
                             stopped: false,
+                            finer: Some(1),
                             lanes: Vec::new(),
                         };
                         let mut own = RouteResult::default();

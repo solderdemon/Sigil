@@ -4,7 +4,8 @@ use sigil_core::{Board, NetId, Nm, Track, Via};
 
 #[derive(Debug, Clone)]
 pub struct RouteOptions {
-    /// Grid pitch. `None` = derived from design rules: (track_width + clearance) / 2.
+    /// Grid pitch. `None` = derived from design rules: (track_width + clearance) / 2, or a half or a
+    /// quarter of that where it does not reach all pins (ADR-0023).
     pub pitch: Option<Nm>,
     /// Cost of a layer change, in free cells.
     pub via_cost: u32,

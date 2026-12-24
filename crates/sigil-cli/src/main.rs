@@ -152,7 +152,8 @@ impl RuleArgs {
 struct RouteArgs {
     #[arg(short, long, value_enum, default_value_t = Backend::Auto)]
     backend: Backend,
-    /// Grid pitch in mm (default: derived from design rules).
+    /// Grid pitch in mm (default: derived from design rules, finer where that does not reach
+    /// all pins).
     #[arg(long)]
     pitch_mm: Option<f64>,
     /// Layer-change cost in grid cells.

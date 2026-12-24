@@ -954,3 +954,17 @@ Order matters: each step unblocks the next.
   stay in force between two searches (`Congestion::keep_bans`), track and via costs are computed apart, the queue of the A* carries g.
   9 dev boards with 8 threads −10 % (one −19 %), 51 holdout boards −9 % with identical results, CM5 158 → 149 s, z80 10.2 → 9.4 s. Next lever:
   with 8 threads 28 % of the time is waiting for the slowest move of a group.
+- 2026-12-24 — Second comparison with Freerouting 2.4.1 (`scripts/compare_freerouting.py`, both halves, 45 boards, 60 s and two cores each, one
+  seed, `--intent` off): 43 have a result of both. Open connections, for Freerouting the lower of its own log and our count: Sigil better on 32, worse
+  on 3, equal on 8 (dev 23 / 1 / 5, holdout 9 / 2 / 3); everything connected on 32 against 7. On the 26 boards where nobody hit the limit: 15 / 3 / 8, 20
+  against 7. Only 6 boards are complete and without faults with both: 121 / 215 vias; length on four of them median +1 % (+12 % before), on the
+  other two up to +26 %. Too few for a verdict on length.
+  Our count agrees with Freerouting's log on 31 of 43; on CM5 it is unfair (108 against 29 in the log), so do not quote the sums of the script.
+  Lost on dev: bm11 (7 / 2 open). The automatic pitch of 0.2 mm is too coarse for its small pins: 4 open with 0.1 mm. The garland with the turned QFN went
+  from 2 to 0 with a quarter of the pitch (by chance, see below); Pajalnaja (1) and Mini Auto Pilot (151) do not change. Next: a finer grid by itself where pins cannot
+  be reached in the first iteration. Not done: KiCad as the judge, Freerouting 2.6.0, several seeds, more than 60 s.
+- 2026-12-24 — A finer grid by itself where the usual one does not reach the pins (ADR-0023, `engine::pitch`). On 3 of 75 dev and 6 of 61 holdout boards,
+  8 of the 9 with fewer open connections (bm11 7 → 4, holdout 62 → 45), none with more; all other boards that finish are unchanged. Learned: a separate
+  probe before the route cost 14 % time on boards that do not need it, while the first iteration knows the answer already. Tried and
+  dropped: the same where pins are reached but the room is short (0 of 75 dev boards better; the turned QFN that is complete with 0.0467 mm is not
+  with 0.04675 mm: look at the neighbours of a lucky number before building on it).

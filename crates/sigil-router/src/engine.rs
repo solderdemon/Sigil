@@ -65,6 +65,7 @@ mod lockstep;
 mod negotiate;
 mod nets;
 mod options;
+mod pitch;
 mod salvage;
 mod search;
 mod shove;
@@ -116,6 +117,9 @@ pub struct Router<S: WavefrontSolver> {
     /// Told about the progress; can end the route early (ADR-0019).
     pub watch: Option<Watch>,
     stopped: bool,
+    /// The pitch of this route is the usual one divided by this ([`pitch`]); `None` until the first
+    /// iteration has shown which pins it reaches.
+    finer: Option<Nm>,
     lanes: Vec<Lane>,
 }
 
@@ -127,6 +131,7 @@ impl<S: WavefrontSolver> Router<S> {
             executor: None,
             watch: None,
             stopped: false,
+            finer: Some(1),
             lanes: Vec::new(),
         }
     }
@@ -167,6 +172,7 @@ impl<S: WavefrontSolver> Router<S> {
 
     pub async fn route(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         self.stopped = false;
+        self.finer = self.options.pitch.map(|_| 1);
         let mut laid = if self.options.pairs {
             crate::pairs::lay(board, &HashSet::new())
         } else {
@@ -392,7 +398,26 @@ impl<S: WavefrontSolver> Router<S> {
         })
     }
 
+    /// Route on a grid as fine as the board needs.
     async fn route_once(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
+        if self.finer.is_none() {
+            let out = self.route_on_grid(board).await?;
+            if self.finer.is_none_or(|k| k == 1) {
+                return Ok(out);
+            }
+        }
+        let k = self.finer.unwrap_or(1);
+        if k == 1 {
+            return self.route_on_grid(board).await;
+        }
+        let finer = pitch::finer(&self.options, pitch::usual(board), k);
+        let before = std::mem::replace(&mut self.options, finer);
+        let out = self.route_on_grid(board).await;
+        self.options = before;
+        out
+    }
+
+    async fn route_on_grid(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         let mut grid = prepare_grid(board, &self.options, self.solver.name())?;
         let fills = plane_fills(board, &self.options);
         let bans = PadBans::new(&grid, board, &self.options, &fills);
@@ -415,6 +440,10 @@ impl<S: WavefrontSolver> Router<S> {
             &mut out,
         )
         .await?;
+        if self.options.pitch.is_none() && self.finer.is_some_and(|k| k > 1) {
+            // Not on this grid.
+            return Ok(out);
+        }
         self.negotiate_again(
             &mut grid,
             board,
@@ -635,9 +664,7 @@ fn prepare_grid(
     solver: &str,
 ) -> Result<RoutingGrid, RouteError> {
     let rules = &board.rules;
-    let pitch = options
-        .pitch
-        .unwrap_or((rules.track_width + rules.clearance) / 2);
+    let pitch = options.pitch.unwrap_or(pitch::usual(board));
     let mut grid = RoutingGrid::from_board(board, pitch)?;
     // Preferred direction: even layers horizontal, odd layers vertical.
     let wrong = (options.wrong_way_cost * SCALE).round() as u32;
