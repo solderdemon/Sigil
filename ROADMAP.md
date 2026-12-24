@@ -946,3 +946,11 @@ Order matters: each step unblocks the next.
   74 → 84 % (holdout), Issue297 keeps its pair. CM5: 5 → 1 open in the draft, as many as without pairs, but the full
   route closes the last one only without pairs, so without a time limit it still drops them. Learned: the direct way hits ten pairs of a bus where three have to move, so put the others back one at a time; a draft must
   not save the zones, or it spends its time on that. Also: benches on a laptop with a closed lid get it too hot, macOS then sleeps in the middle.
+- 2026-12-24 — Clean-up faster, same routes. It spends most of its time pushing (CM5 90 %), so where does that go? Per second the moves of whole
+  nets gain 5 to 10 times as much as those around a via, and rounds 3 and 4 give 36 vias for 29 s where the first two give 537 for 87 s (27 dev
+  boards). Still no other schedule was better (21 dev boards, 2 seeds): without the moves around vias +14 % vias, half of them +1.6 %, and ending rounds
+  that gain under 2 % +0.6 % vias for −6 % time. Remembering failed moves never skipped one: moves with slack change something everywhere.
+  Groups of 16 moves instead of 8: +0.8 % vias (4 seeds), faster only with many threads. What stayed gives identical results: the bans of a rule class
+  stay in force between two searches (`Congestion::keep_bans`), track and via costs are computed apart, the queue of the A* carries g.
+  9 dev boards with 8 threads −10 % (one −19 %), 51 holdout boards −9 % with identical results, CM5 158 → 149 s, z80 10.2 → 9.4 s. Next lever:
+  with 8 threads 28 % of the time is waiting for the slowest move of a group.

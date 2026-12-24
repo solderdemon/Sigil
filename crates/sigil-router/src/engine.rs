@@ -403,6 +403,7 @@ impl<S: WavefrontSolver> Router<S> {
             ..Default::default()
         };
         let mut workers = self.fork_workers(&grid, &cong);
+        cong.keep_bans = workers.is_empty() && !self.solver.batched();
         self.lanes.clear();
 
         self.negotiate(

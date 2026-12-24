@@ -30,6 +30,7 @@ pub(super) struct Worker {
 /// Copy the main state into every worker and reset their commit-log position.
 pub(super) fn sync_workers(workers: &mut [Worker], grid: &RoutingGrid, cong: &Congestion) {
     for w in workers {
+        w.cong.settle(&mut w.grid);
         w.grid.cost.clone_from(&grid.cost);
         w.grid.via_penalty.clone_from(&grid.via_penalty);
         w.cong.history.clone_from(&cong.history);
@@ -63,9 +64,11 @@ impl<S: WavefrontSolver> Router<S> {
                     workers.clear();
                     break;
                 };
+                let mut cong = cong.clone();
+                cong.keep_bans = true;
                 workers.push(Worker {
                     grid: grid.clone(),
-                    cong: cong.clone(),
+                    cong,
                     solver,
                     applied: 0,
                 });

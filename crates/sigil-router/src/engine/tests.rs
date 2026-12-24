@@ -1613,3 +1613,49 @@ fn a_row_of_pins_at_45_degrees_is_routed() {
     let report = drc::check(&b);
     assert!(report.is_clean(), "{report:?}");
 }
+
+/// Bans that stay in force between two searches (`Congestion::keep_bans`) give every net the same
+/// costs as putting them back each time, for nets of one class, of several and of none.
+#[test]
+fn kept_bans_give_the_same_costs() {
+    let mut b = board(2);
+    b.nets = (1..=6)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    for (k, net) in b.nets.iter_mut().enumerate() {
+        match k {
+            0..=2 => net.track_width = Some(mm(0.8)),
+            3 => net.clearance = Some(mm(0.7)),
+            _ => {}
+        }
+    }
+    b.pads = (0..12u32)
+        .map(|i| {
+            let (x, y) = (2.0 + (i % 4) as f64 * 1.3, 3.0 + (i / 4) as f64 * 1.3);
+            pad(x, y, i % 6 + 1, (i % 2) as u8)
+        })
+        .collect();
+    let options = RouteOptions::default();
+    let mut grid = prepare_grid(&b, &options, "cpu").unwrap();
+    let bans = PadBans::new(&grid, &b, &options, &[]);
+    let nets = net_states(&grid, &b, &bans, &options, &[]);
+    let mut cong = Congestion::new(&mut grid, bans, options.present_factor);
+    let nobody = (grid.cost.clone(), grid.via_penalty.clone());
+    let (mut lazy_grid, mut lazy) = (grid.clone(), cong.clone());
+    lazy.keep_bans = true;
+    let mut different = 0;
+    for step in [0, 1, 1, 3, 4, 0, 5, 2, 3, 3, 0, 2] {
+        let net = &nets[step];
+        cong.lift(&mut grid, net);
+        lazy.lift(&mut lazy_grid, net);
+        assert!(grid.cost == lazy_grid.cost, "costs for {:?}", net.id);
+        assert!(grid.via_penalty == lazy_grid.via_penalty, "vias");
+        cong.put_back(&mut grid, net);
+        lazy.put_back(&mut lazy_grid, net);
+        different += (grid.cost != lazy_grid.cost) as u32;
+        assert!(nobody.0 == grid.cost && nobody.1 == grid.via_penalty);
+    }
+    assert!(different > 0, "no class had any bans");
+    lazy.settle(&mut lazy_grid);
+    assert!(nobody.0 == lazy_grid.cost && nobody.1 == lazy_grid.via_penalty);
+}

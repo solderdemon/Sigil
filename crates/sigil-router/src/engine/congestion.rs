@@ -53,6 +53,11 @@ pub(super) struct Congestion {
     pub(super) bans: Arc<PadBans>,
     /// Net being routed (its own pad bans are lifted), or `NO_OWNER`.
     cur: u32,
+    /// [`Self::put_back`] leaves the bans as they are for the net, and the next
+    /// [`Self::lift`] changes only what is different for its net: mostly little, while a
+    /// class has bans all over the board. Between the two the costs are not those for
+    /// nobody then ([`Self::settle`]).
+    pub(super) keep_bans: bool,
     /// The bans of the rule class of the net being routed, per cell; all `NO_OWNER` in
     /// between. Empty when no net has a class.
     cur_track: Vec<u32>,
@@ -85,6 +90,8 @@ struct RuleClass {
     size: ViaSize,
     track: Vec<(CellIdx, u32)>,
     via: Vec<(CellIdx, u32)>,
+    /// The cells of `track` and `via` that are banned for all but one net, per net.
+    own: HashMap<u32, Vec<CellIdx>>,
 }
 
 /// Is a cell with this ban closed to `net`?
@@ -323,12 +330,18 @@ impl PadBans {
                         .map(|(c, (v, _))| (c, v))
                         .collect();
                 }
+                let track: Vec<(CellIdx, u32)> = track;
+                let mut own: HashMap<u32, Vec<CellIdx>> = HashMap::new();
+                for &(c, v) in track.iter().chain(&more).filter(|b| b.1 != MULTI) {
+                    own.entry(v).or_default().push(c);
+                }
                 classes.push(RuleClass {
                     width,
                     clearance,
                     size,
                     track,
                     via: more,
+                    own,
                 });
                 classes.len() - 1
             });
@@ -368,7 +381,7 @@ impl Congestion {
         } else {
             grid.len()
         };
-        let cong = Self {
+        let mut cong = Self {
             owner_epoch: next_grid_epoch(),
             base: grid.cost.clone(),
             history: vec![0.0; grid.len()],
@@ -378,6 +391,7 @@ impl Congestion {
             hard: false,
             bans: Arc::new(bans),
             cur: NO_OWNER,
+            keep_bans: false,
             cur_track: vec![NO_OWNER; dense],
             cur_via: vec![NO_OWNER; dense],
             delta: DeltaLog::default(),
@@ -391,16 +405,48 @@ impl Congestion {
     /// two, only read.
     pub(super) fn lift(&mut self, grid: &mut RoutingGrid, net: &NetState) {
         self.add(grid, net, -1);
-        self.cur = net.id.0;
-        self.refresh_bans(grid, net.id.0, true);
+        let (last, new) = (std::mem::replace(&mut self.cur, net.id.0), net.id.0);
+        if last == NO_OWNER {
+            self.refresh_bans(grid, new, true);
+        } else if last != new {
+            self.swap_bans(grid, last, new);
+        }
     }
 
     /// Undo [`Self::lift`] of `net`.
     pub(super) fn put_back(&mut self, grid: &mut RoutingGrid, net: &NetState) {
         debug_assert_eq!(self.cur, net.id.0, "put back a net that was not lifted");
-        self.cur = NO_OWNER;
-        self.refresh_bans(grid, net.id.0, false);
+        if !self.keep_bans {
+            self.settle(grid);
+        }
         self.add(grid, net, 1);
+    }
+
+    /// The costs as they are for nobody, also with [`Self::keep_bans`].
+    pub(super) fn settle(&mut self, grid: &mut RoutingGrid) {
+        let last = std::mem::replace(&mut self.cur, NO_OWNER);
+        if last != NO_OWNER {
+            self.refresh_bans(grid, last, false);
+        }
+    }
+
+    /// From the bans for `last` to those for `new`; `cur` is `new` already.
+    fn swap_bans(&mut self, grid: &mut RoutingGrid, last: u32, new: u32) {
+        let bans = self.bans.clone();
+        if bans.class_of.get(&last) != bans.class_of.get(&new) {
+            self.cur = NO_OWNER;
+            self.refresh_bans(grid, last, false);
+            self.cur = new;
+            self.refresh_bans(grid, new, true);
+            return;
+        }
+        let own = bans.class(new).map(|k| &k.own);
+        for net in [last, new] {
+            let class = own.and_then(|o| o.get(&net)).into_iter().flatten();
+            for &c in class.chain(bans.own_via.get(&net).into_iter().flatten()) {
+                self.update(grid, c as usize);
+            }
+        }
     }
 
     /// Put the bans of `net`'s rule class in force (or out of it) and recompute the cells
@@ -465,20 +511,36 @@ impl Congestion {
     }
 
     #[inline]
-    fn update(&mut self, grid: &mut RoutingGrid, c: usize) {
+    fn log(&mut self, c: usize) {
         if self.delta.recording && self.delta.seen[c] != self.delta.stamp {
             self.delta.seen[c] = self.delta.stamp;
             self.delta.cells.push(c as CellIdx);
         }
+    }
+
+    #[inline]
+    fn update(&mut self, grid: &mut RoutingGrid, c: usize) {
+        self.log(c);
         self.compute(grid, c);
     }
 
     #[inline]
     fn compute(&self, grid: &mut RoutingGrid, c: usize) {
-        // The class bans of the net being routed; none without classes.
-        let class = |ban: &[u32]| ban.get(c).is_some_and(|&b| closed(b, self.cur));
+        self.compute_track(grid, c);
+        self.compute_via(grid, c);
+    }
+
+    /// Is `c` closed by a class ban of the net being routed? None without classes.
+    #[inline]
+    fn class_ban(&self, ban: &[u32], c: usize) -> bool {
+        ban.get(c).is_some_and(|&b| closed(b, self.cur))
+    }
+
+    /// The cost of `c`, which depends on `occ` but not on `vocc`.
+    #[inline]
+    fn compute_track(&self, grid: &mut RoutingGrid, c: usize) {
         let wall = self.hard && self.occ[c] > 0;
-        if self.base[c] == BLOCKED || class(&self.cur_track) || wall {
+        if self.base[c] == BLOCKED || self.class_ban(&self.cur_track, c) || wall {
             grid.cost[c] = BLOCKED;
             return;
         }
@@ -486,9 +548,16 @@ impl Congestion {
         let v = SCALE * self.base[c] as f32 * h * (1.0 + self.present * self.occ[c] as f32);
         // Never below SCALE: `WaveRequest::min_step` (A*) relies on it.
         grid.cost[c] = v.clamp(SCALE, MAX_CELL_COST) as u32;
+    }
+
+    /// The via penalty of `c`, which depends on `vocc` but not on `occ`; also where the cell is
+    /// closed now, as it may open without another look at the penalty.
+    #[inline]
+    fn compute_via(&self, grid: &mut RoutingGrid, c: usize) {
+        let h = 1.0 + self.history[c];
         let vp = SCALE * h * self.present * self.vocc[c] as f32;
         let wall = self.hard && self.vocc[c] > 0;
-        let banned = closed(self.bans.via[c], self.cur) || class(&self.cur_via);
+        let banned = closed(self.bans.via[c], self.cur) || self.class_ban(&self.cur_via, c);
         grid.via_penalty[c] = if banned || wall {
             INF
         } else {
@@ -497,8 +566,9 @@ impl Congestion {
         };
     }
 
-    pub(super) fn refresh_all(&self, grid: &mut RoutingGrid) {
+    pub(super) fn refresh_all(&mut self, grid: &mut RoutingGrid) {
         debug_assert!(!self.delta.recording);
+        self.settle(grid);
         for c in 0..grid.cost.len() {
             self.compute(grid, c);
         }
@@ -518,12 +588,14 @@ impl Congestion {
         for &c in fp {
             let c = c as usize;
             self.occ[c] = (self.occ[c] as i32 + delta).max(0) as u16;
-            self.update(grid, c);
+            self.log(c);
+            self.compute_track(grid, c);
         }
         for &c in vfp {
             let c = c as usize;
             self.vocc[c] = (self.vocc[c] as i32 + delta).max(0) as u16;
-            self.update(grid, c);
+            self.log(c);
+            self.compute_via(grid, c);
         }
     }
 }

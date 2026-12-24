@@ -17,10 +17,10 @@ pub(crate) struct Resume {
     /// Per cell the index in `Heuristic::boxes` of the nearest one, [`INF`] = not looked
     /// for yet; empty when the search is cheap.
     nearest: Vec<u32>,
-    /// Open cells: key f = g + h, g in `dist`. The radix heap takes no key below the
+    /// Open cells with g: key f = g + h. The radix heap takes no key below the
     /// last one popped, but new sources start at 0 again: those go to `near`.
-    near: RadixHeap<CellIdx>,
-    far: RadixHeap<CellIdx>,
+    near: RadixHeap<(CellIdx, u32)>,
+    far: RadixHeap<(CellIdx, u32)>,
 }
 
 /// With more boxes of targets than this the nearest one to a cell is remembered.
@@ -40,17 +40,17 @@ impl Resume {
     }
 
     #[inline]
-    fn push(&mut self, key: u32, i: CellIdx) {
+    fn push(&mut self, key: u32, i: CellIdx, g: u32) {
         if key >= self.far.last {
-            self.far.push(key, i);
+            self.far.push(key, (i, g));
         } else {
-            self.near.push(key, i);
+            self.near.push(key, (i, g));
         }
     }
 
     /// The open cell with the lowest key, if that is at most `max`.
     #[inline]
-    fn pop(&mut self, max: u32) -> Option<(u32, CellIdx)> {
+    fn pop(&mut self, max: u32) -> Option<(u32, (CellIdx, u32))> {
         let heap = match self.near.min_key() {
             None => &mut self.far,
             Some(n) if self.far.min_key().is_none_or(|f| n < f) => &mut self.near,
@@ -558,6 +558,7 @@ impl CpuSolver {
             resume,
         } = field;
         let mut touched = touched.expect("a CPU field");
+        let continued = !touched.is_empty();
         let mut open = resume.expect("a field that can be continued");
         // Open cells nearer than `far` can take; keys start at 0 again.
         let mut near = RadixHeap::new();
@@ -573,7 +574,7 @@ impl CpuSolver {
                 }
                 dist[s as usize] = 0;
                 let h = open.h(s, grid.coords(s));
-                open.push(h, s);
+                open.push(h, s, 0);
             }
         }
         self.mark(grid, req);
@@ -594,16 +595,19 @@ impl CpuSolver {
             })
             .collect();
         let plane = grid.nx * grid.ny;
-        while let Some((f, i)) = open.pop(goal) {
-            let (x, y, l) = grid.coords(i);
-            let d = dist[i as usize];
-            let now = d.saturating_add(open.h(i, (x, y, l)));
-            if now != f {
-                // Lower: the cell was done at a shorter distance. Higher: an old key.
-                if now > f {
-                    open.push(now, i);
-                }
+        while let Some((f, (i, d))) = open.pop(goal) {
+            if d != dist[i as usize] {
+                // The cell was done at a shorter distance.
                 continue;
+            }
+            let (x, y, l) = grid.coords(i);
+            // Only in a continued search the heuristic may have grown since the push.
+            if continued {
+                let now = d.saturating_add(open.h(i, (x, y, l)));
+                if now > f {
+                    open.push(now, i, d);
+                    continue;
+                }
             }
             'steps: for (mut n, step) in neighbours_at(grid, i, (x, y, l)) {
                 let Some(c) = step_cost_at(grid, req, i, n, step, l) else {
@@ -653,7 +657,7 @@ impl CpuSolver {
                     if h == 0 && is_target[n as usize] {
                         goal = goal.min(nd);
                     }
-                    open.push(nd.saturating_add(h), n);
+                    open.push(nd.saturating_add(h), n, nd);
                 }
             }
         }
