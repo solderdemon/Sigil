@@ -16,7 +16,7 @@
   <a href="https://github.com/solderdemon/Sigil/actions/workflows/ci.yml"><img src="https://github.com/solderdemon/Sigil/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/rust-1.87%2B-orange?logo=rust" alt="Rust 1.87+">
   <img src="https://img.shields.io/badge/GPU-wgpu%20%7C%20WebGPU-6f42c1" alt="wgpu / WebGPU">
-  <img src="https://img.shields.io/badge/status-pre--alpha-yellow" alt="pre-alpha">
+  <img src="https://img.shields.io/badge/status-0.1-blue" alt="version 0.1">
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" alt="MIT OR Apache-2.0">
 </p>
 
@@ -42,19 +42,52 @@ It reads Specctra **DSN** (what KiCad exports for Freerouting) and writes a Spec
 
 ## Results
 
-Benchmark: the real 2-layer [SolderDemon Z80 mainboard](examples/boards/solderdemon/README.md)
-(95 nets, 434 pads), Apple M5. "DRC" is Sigil's own check, validated against KiCad.
+Sixteen open-hardware boards by other people, stripped of their tracks and routed again. **Sigil 0.1 / Freerouting 2.6.0**, one run each, up to
+4 threads, limit 120 s, Apple M5. KiCad 10 counts the open connections and the errors on the finished board; errors that the board
+has without any tracks are left out.
 
-| Router | Unconnected | DRC | Vias | Length | Time |
-|---|:-:|:-:|--:|--:|--:|
-| Freerouting 2.4.1 (`-mp 40`) | 0 | 0 | 194 | 9 220 mm | 210.8 s |
-| **Sigil**, CPU, default | 0 | 0 | 196 | 9 506 mm | **3.9 s** |
-| **Sigil**, CPU, `--attempts 10` | 0 | 0 | **154** | 9 311 mm | 24.0 s |
+- Completely connected: **11 of 16**, Freerouting 1 of 16. Complete and without any KiCad error: 7, Freerouting 0.
+- Fewer open connections on 15 boards, more on one (LibreSolar: 1 against 0).
+- Median time 50 s, Freerouting 120 s (it reached the limit on 15 boards).
 
-With 10 attempts Sigil needs 21 % fewer vias than Freerouting for 1 % more length (quality
-score 0.902, where 1.0 = as good as Freerouting, lower is better). The default run uses all CPU cores; the GPU backend
-(`-b gpu`) takes 47.2 s for now. The 4-layer `m68k-030-cpu` board routes completely too
-(139/139 nets, DRC clean) in 14.4 s.
+**Boards chosen before any router had run on them.** After the first run one round of general fixes followed; the table shows the result after it.
+In the first run Sigil completed the same 3 boards and left 1, 4, 6, 62 and 101 connections open on the other five, in the order of the table.
+
+| Board | To connect | Open | KiCad errors | Vias | Vias by hand | Time |
+|---|--:|--:|--:|--:|--:|--:|
+| Klipper Expander (Voron) | 86 | 0 / 6 | 0 / 3 | 13 / 30 | 92 | <1 s / 120 s |
+| Lily58 Pro | 311 | 0 / 8 | 175 / 298 | 56 / 181 | 149 | 4 s / 120 s |
+| pico-ice | 224 | 0 / 23 | 0 / 21 | 138 / 188 | 189 | 104 s / 120 s |
+| LibreSolar MPPT 2420 HC | 267 | 1 / 0 | 0 / 19 | 89 / 110 | 282 | 120 s / 60 s |
+| Watchy | 192 | 2 / 8 | 3 / 28 | 120 / 99 | 108 | 120 s / 120 s |
+| Ultimate Hacking Keyboard, left | 424 | 2 / 55 | 0 / 19 | 161 / 123 | 181 | 72 s / 120 s |
+| Glasgow revC3 | 499 | 56 / 128 | 0 / 11 | 395 / 324 | 416 | 121 s / 120 s |
+| ULX3S | 499 | 111 / 273 | 35 / 47 | 841 / 169 | 554 | 121 s / 120 s |
+
+**Popular boards that the fixes for 0.1 were developed on**, so expect less on yours:
+
+| Board | To connect | Open | KiCad errors | Vias | Vias by hand | Time |
+|---|--:|--:|--:|--:|--:|--:|
+| RP2040 Stamp | 86 | 0 / 5 | 0 / 11 | 59 / 64 | 81 | 3 s / 120 s |
+| ESP32-GATEWAY | 192 | 0 / 25 | 4 / 49 | 97 / 188 | 287 | 4 s / 120 s |
+| Ferris Compact | 209 | 0 / 9 | 0 / 30 | 43 / 48 | 44 | 17 s / 120 s |
+| Bitaxe Ultra | 233 | 0 / 4 | 0 / 5 | 126 / 179 | 201 | 28 s / 120 s |
+| VESC BLDC4 | 206 | 0 / 20 | 2 / 20 | 132 / 133 | 187 | 16 s / 120 s |
+| Corne Cherry | 450 | 0 / 76 | 0 / 170 | 299 / 287 | 452 | 140 s / 120 s |
+| ESP32-EVB | 312 | 0 / 58 | 11 / 67 | 168 / 296 | 307 | 19 s / 120 s |
+| HackRF One | 499 | 0 / 12 | 0 / 216 | 498 / 621 | 498 | 122 s / 120 s |
+
+How to read this:
+
+- Sigil also got the rules that a DSN leaves out (`--kicad-board`); Freerouting has no way to take them. Part of its errors comes from that.
+- With more time Freerouting connects more. In an earlier test with 600 s it still completed none of six boards from the second table.
+- Vias and lengths of incomplete boards do not compare. No board was completed by both, so there is no verdict on length here.
+- On dense boards (Glasgow, ULX3S) neither router comes close to finishing in two minutes.
+- Errors that remain for Sigil: vias as the board's own class defines them (Lily58, 56), openings in the solder mask that footprints bring along,
+  copper drawn inside footprints without a net (jumpers, antennas), which Sigil does not see, and pads with too few thermal spokes.
+
+On our own [Z80 mainboard](examples/boards/solderdemon/README.md) (95 nets) Sigil needs 10 s, 130 vias and 9 196 mm; the 4-layer `m68k-030-cpu`
+takes 56 s. Both are complete and clean. The GPU backend (`-b gpu`) gives the same distances as the CPU but is slower for now.
 
 Full history: [progress table](examples/boards/solderdemon/README.md#sigil-progress).
 
@@ -63,6 +96,9 @@ Full history: [progress table](examples/boards/solderdemon/README.md#sigil-progr
 ```bash
 # route a KiCad/Specctra board → z80.ses next to it (KiCad: File → Import → Specctra Session)
 cargo run --release -p sigil-cli -- route examples/boards/solderdemon/z80.dsn
+
+# the same with the rules a DSN leaves out, read from the KiCad board: pad clearances, holes, solder mask
+cargo run --release -p sigil-cli -- route board.dsn --kicad-board board.kicad_pcb
 
 # compare against Freerouting's result: timings, DRC and quality metrics as JSON
 cargo run --release -p sigil-cli -- bench examples/boards/solderdemon/z80.dsn \

@@ -76,6 +76,7 @@ against (via count, total length, DRC).
 | 2026-12-20 | 0.1 bounded GPU sweeps + delta slots + GPU trace | **95/95** | **0 / 0 / 0 err / 0 warn** | **129** | **9 599 mm** | 18.2 s | 151.9 s (**16.2 s** `--push-passes 0`, **8.7 s** window preset) | `WindowBound` interval-trimmed GPU sweeps, `walk_line_serial`, `prep.wgsl` sparse deltas + incremental VRAM slot patching, fused `trace.wgsl` backtrace, and lockstep `cleanup`/`pushing`: exact CPU=GPU parity (129 vias, score 0.853); `--push-passes 0` GPU **38.1 → 16.2 s** (2.35×), window preset **18.3 → 8.7 s** (2.1×) |
 | 2026-12-22 | 0.1 vias and T-junctions slide | **95/95** | **0 / 0 / 0 err / 0 warn** | **129** | **9 450 mm** | not measured alone | — | ADR-0005, update; same routes, shorter copper. m68k 91 vias, 26 994 → 26 842 mm, 5 warnings as before |
 | 2026-12-22 | 0.1 a via costs 100 in the clean-up | **95/95** | **0 / 0 / 0 err / 0 warn** | 130 | **9 196 mm** | not measured alone | — | ADR-0013, update; mean over 3 seeds 120 → 138 vias, 9 519 → 9 169 mm. m68k 155 vias, 26 082 mm; mean over 2 seeds 90 → 153 vias, 26 763 → 26 015 mm |
+| 2026-12-25 | 0.1 release, 4 threads | **95/95** | **0 / 0 / 0 err / 0 warn** | 130 | **9 196 mm** | 9.6 s | — | ADR-0023, ADR-0024; same routes as before. m68k 155 vias, 26 082 mm, 56.4 s |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

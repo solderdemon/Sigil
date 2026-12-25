@@ -21,6 +21,27 @@ Route [`examples/boards/solderdemon/z80.dsn`](examples/boards/solderdemon/README
 (≥ 20× faster) — with vias/length within ~10% of its result. Then the 4-layer
 `m68k-030-cpu.dsn`. Every Phase 1 item is judged by its effect on these numbers.
 
+## Finish line of version 0.1 (agreed with the owner on 2026-12-24)
+
+0.1 is done when Sigil beats Freerouting **2.6.0** on boards that are not ours, over several seeds
+(`scripts/compare_freerouting.py`; KiCad judges where there is a `.kicad_pcb`, `scripts/kicad_check.py`):
+
+- **Quality:** more boards completely connected, and no more faults.
+- **Vias and length:** on boards that both complete, the median is no worse.
+- **Speed:** the median time is lower.
+
+It does not take a win on every board; the losses are published with the rest.
+
+- [x] Features are frozen until then: pairs, roles, language models, GPU and integrations stay as they are
+- [x] Exam against 2.6.0: eight boards fixed beforehand, KiCad as the judge
+- [x] Fix what the exam shows as lost, judged on holdout, **in at most two rounds** (one was used); what is left then is a known limit
+- [ ] Not done, known limit. Speed: with 8 threads 28 % of the clean-up is waiting for the slowest move of a group
+- [x] Exam again, table of results in the README
+- [ ] Commit, tag and publish 0.1 (waits for the owner)
+
+Measured: quality is met on 15 of 16 boards (11 complete against 1), speed is met (median 50 s against 120 s). **Vias and length cannot be judged**:
+no board was completed by both. Several seeds were run on Corne and Ferris only, not in the exam.
+
 ## Phase 1 — Beat Freerouting on a real board
 
 Order matters: each step unblocks the next.
@@ -968,3 +989,9 @@ Order matters: each step unblocks the next.
   probe before the route cost 14 % time on boards that do not need it, while the first iteration knows the answer already. Tried and
   dropped: the same where pins are reached but the room is short (0 of 75 dev boards better; the turned QFN that is complete with 0.0467 mm is not
   with 0.04675 mm: look at the neighbours of a lucky number before building on it).
+- 2026-12-25 — Finish line of 0.1 (ADR-0024). Rules that a DSN leaves out come from the `.kicad_pcb`; narrower tracks where room is missing; holes keep their own
+  clearance, not that of the board edge. Exam on eight unseen boards against Freerouting 2.6.0 (120 s, KiCad judges): first run 3 against 1 complete, after one round
+  of fixes still 3, with 172 instead of 174 open connections (501 there). On the eight popular boards used for development: 8 complete against 0. Corpus without a
+  KiCad board: the 172 boards that finish within 20 s route as before the hole fix; boards cut by the limit vary (unconnected 800 → 820 dev, 883 → 893 holdout).
+  Left as known limits: dense boards (Glasgow 56, ULX3S 111 open), copper drawn in footprints without a net is not seen, `escape::detours` takes up to 10 s per
+  grid on big coarse boards without KiCad rules (was 28 s), and the limit is overrun by up to 20 s when a second route follows (Corne).

@@ -2,18 +2,27 @@
 """Route the same third-party boards with Freerouting and Sigil and judge both alike: Sigil's DRC,
 with faults at pads checked again against the real pad outlines (`exact_pads.py`).
 
-    scripts/compare_freerouting.py DIR --jar freerouting-2.4.1.jar \
-        --config freerouting-defaults.json -o OUT
+    scripts/compare_freerouting.py DIR --jar freerouting-2.6.0.jar \
+        --config freerouting-2.6.0.json -o OUT --budget 240
 
 The boards are picked by size only, never by result: one per family, without copper of their
-own, sorted by number of pins, then every `--step`-th. Both routers get the same time limit and
-the same number of cores, one router after the other so that they do not compete. As in
-`corpus.py`, holdout boards show up in the totals only.
+own. They come in a fixed random order, so that the first ones are a fair sample too. Both
+routers get the same time limit and the same number of cores. As in `corpus.py`, holdout boards
+show up in the totals only.
 
-`--config` is a complete Freerouting settings file (2.4 fails on a partial one).
+Every board is saved when it is done. `--budget` starts no new board after so many seconds; the
+same command goes on where the last one stopped. `--report` only prints what is there.
+
+Freerouting runs once, Sigil with every seed of `--seeds`; a board counts
+with the mean of its seeds. Open connections of Freerouting are the lower of its own count and
+ours, as ours can be too high on boards with planes.
+
+`--config` is a complete Freerouting settings file of the same version (2.4 fails on a partial one).
+Freerouting writes one at its first start; switch analytics and telemetry off in it.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -22,6 +31,7 @@ import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 
 from corpus import boards, family, which_set
 from exact_pads import approximated, real_faults
@@ -38,7 +48,7 @@ def pick(a):
         wiring = text.split("(wiring")[1] if "(wiring" in text else ""
         if nets >= 20 and a.min_pins <= pins <= a.max_pins and not re.search(r"\((wire|via)\b", wiring):
             found.setdefault(family(f.stem), (pins, f))
-    return [f for _, f in sorted(found.values())][a.offset :: a.step]
+    return sorted((f for _, f in found.values()), key=lambda f: hashlib.sha256(f.stem.encode()).digest())
 
 
 def freerouting(f, a):
@@ -51,7 +61,7 @@ def freerouting(f, a):
     ses = d / "out.ses"
     ses.unlink(missing_ok=True)
     cmd = [a.java, "-Djava.awt.headless=true", f"-XX:ActiveProcessorCount={CORES}", "-Xmx4g",
-           "-XX:+UseSerialGC", f"-Duser.home={d}", "-jar", str(a.jar.resolve()), "-de", str(f.resolve()),
+           f"-Duser.home={d}", "-jar", str(a.jar.resolve()), "-de", str(f.resolve()),
            "-do", str(ses), "-mt", "1", "-dct", "1", "-da", "-mp", str(a.passes)]  # fmt: skip
     env = dict(os.environ, XDG_CONFIG_HOME=str(d / "config"), XDG_DATA_HOME=str(d / "data"))
     t = time.time()
@@ -60,109 +70,148 @@ def freerouting(f, a):
             subprocess.run(cmd, cwd=d, env=env, stdout=log, stderr=log, timeout=a.limit + 30)
         except subprocess.TimeoutExpired:
             pass
-    log = (d / "log").read_text(errors="replace")
-    return {"seconds": round(time.time() - t, 1), "limit": "with timeout" in log, "ses": str(ses) if ses.exists() else None}
+    return {"wall": round(time.time() - t, 1), "ses": str(ses) if ses.exists() else None} | read_log(d / "log")
 
 
-def sigil(f, ses, a):
-    cmd = [str(a.sigil), "bench", str(f), "--threads", str(CORES), "--time-limit", str(a.limit)]
+def read_log(path):
+    """What Freerouting says itself: seconds without the start of Java, seconds until its router
+    was done (before the optimizer), open connections at the end."""
+    log = path.read_text(errors="replace")
+    number = lambda pattern: next((float(x) for x in reversed(re.findall(pattern, log))), None)  # noqa: E731
+    return {
+        "seconds": number(r"elapsed: ([\d.]+) seconds"),
+        "routed_after": number(r"Auto-routing stage completed.*?completed in ([\d.]+) seconds"),
+        "open": number(r"final score: [\d.]+ \((\d+) unrouted"),
+        "limit": "TIMED_OUT" in log or "with timeout" in log,
+    }
+
+
+def sigil(f, ses, seed, a):
+    cmd = [str(a.sigil), "bench", str(f), "--threads", str(CORES), "--time-limit", str(a.limit), "--seed", str(seed)]
     p = subprocess.run(cmd + (["--reference", ses] if ses else []), capture_output=True, text=True)
     if p.returncode:
         return {"error": (p.stderr.strip().splitlines() or ["?"])[-1][:200]}
     return json.loads(p.stdout)
 
 
-def judge(rows, a):
-    """Check Freerouting's faults at pads again with the real pad outlines. Sigil's own count
-    stays as its DRC reports it: at worst too high."""
-    for r in rows:
-        dsn = r["sigil"].get("board")
-        if dsn and r["fr"]["ses"]:
-            r["approximated"] = approximated(dsn)
-            r["fr_faults"] = real_faults(a.sigil, dsn, r["fr"]["ses"])
+def one(f, a):
+    fr = freerouting(f, a)
+    r = {"board": f.stem, "set": which_set(f.stem), "fr": fr}
+    r["sigil"] = [sigil(f, fr["ses"], s, a) for s in range(a.seeds)]
+    if fr["ses"]:
+        r["approximated"] = approximated(f)
+        # Sigil's own count stays as its DRC reports it: at worst too high.
+        r["fr_faults"] = real_faults(a.sigil, f, fr["ses"])
+    return r
 
 
-def faults(r, before, exact):
-    """Clearance faults and shorts that the router added. Errors by Sigil's own rules (edge,
-    drills, ...) are kept apart: a DSN does not tell Freerouting about them."""
-    clearance = exact[0] + exact[2] if exact else max(0, r["drc_violations"] - before["drc_violations"])
-    return [clearance, max(0, r["drc_errors"] - before["drc_errors"])]
+def added(result, before, kind):
+    return max(0, result[kind] - before[kind])
+
+
+def compact(r):
+    """The numbers of both routers for one board: (Sigil, Freerouting). Faults are clearance
+    faults and shorts that the router added; errors by Sigil's own rules (edge, drills, ...) are
+    kept apart, as a DSN does not tell Freerouting about them."""
+    runs, fr = r["sigil"], r["fr"]
+    mean = lambda get: statistics.mean(get(x) for x in runs)  # noqa: E731
+    ref, before = runs[0]["reference"]["result"], runs[0]["input"]
+    ours = {
+        "open": mean(lambda x: x["result"]["unconnected"]),
+        "faults": mean(lambda x: added(x["result"], x["input"], "drc_violations")),
+        "own": mean(lambda x: added(x["result"], x["input"], "drc_errors")),
+        "vias": mean(lambda x: x["result"]["vias"]),
+        "mm": mean(lambda x: x["result"]["length_mm"]),
+        "s": mean(lambda x: x["seconds"]["route"]),
+        "limit": any(x["router"]["stopped"] for x in runs),
+    }
+    exact = r["fr_faults"]
+    theirs = {
+        "open": ref["unconnected"] if fr["open"] is None else min(fr["open"], ref["unconnected"]),
+        "faults": exact[0] + exact[2],
+        "own": added(ref, before, "drc_errors"),
+        "vias": ref["vias"],
+        "mm": ref["length_mm"],
+        "s": fr["seconds"] or fr["wall"],
+        "limit": fr["limit"] or fr["seconds"] is None,
+    }
+    return ours, theirs
 
 
 def report(rows):
+    bad = lambda x: x["open"] + x["faults"]  # noqa: E731
     for s in ("dev", "holdout", "all"):
         part = [r for r in rows if s in ("all", r["set"])]
-        ok = [r for r in part if "error" not in r["sigil"] and r["fr"]["ses"]]
+        ok = [r for r in part if r["fr"]["ses"] and not any("error" in x for x in r["sigil"])]
         print(f"\n== {s}: {len(part)} boards, {len(ok)} with a result of both")
         if not ok:
             continue
-        table = []
-        for r in ok:
-            b = r["sigil"]
-            x, y = b["result"], b["reference"]["result"]
-            table.append((r, x, y, faults(x, b["input"], None), faults(y, b["input"], r.get("fr_faults")), b["seconds"]["route"], b["router"]["stopped"]))
+        table = [(r, *compact(r)) for r in ok]
         if s == "dev":
-            print(f"{'board':36} {'open S/F':>10} {'faults S/F':>10} {'own-rule S/F':>12} {'vias S/F':>10} {'mm S/F':>13} {'s S/F':>12}")
-            for r, x, y, fx, fy, t, stop in table:
-                print(f"{r['board'][:36]:36} {x['unconnected']:>4}/{y['unconnected']:<5} {fx[0]:>4}/{fy[0]:<5} {fx[1]:>5}/{fy[1]:<6} "
-                      f"{x['vias']:>4}/{y['vias']:<5} {x['length_mm']:>6.0f}/{y['length_mm']:<6.0f} "
-                      f"{t:>5.1f}{'*' if stop else ''}/{r['fr']['seconds']:.0f}{'*' if r['fr']['limit'] else ''}")
-        bad = lambda x, fx: (x["unconnected"], fx[0])  # noqa: E731
-        wins = sum(sum(bad(x, fx)) < sum(bad(y, fy)) for _, x, y, fx, fy, *_ in table)
-        loss = sum(sum(bad(x, fx)) > sum(bad(y, fy)) for _, x, y, fx, fy, *_ in table)
-        print(f"open+faults: Sigil better {wins}, worse {loss}, equal {len(table) - wins - loss}")
-        for name, i in (("Sigil", 1), ("Freerouting", 2)):
-            print(f"  {name:12} open {sum(t[i]['unconnected'] for t in table):>4}  faults {sum(t[i + 2][0] for t in table):>4}  "
-                  f"own-rule errors {sum(t[i + 2][1] for t in table):>4}  complete and no faults {sum(sum(bad(t[i], t[i + 2])) == 0 for t in table)}")
+            print(f"{'board':32} {'open S/F':>11} {'faults S/F':>11} {'own-rule S/F':>12} {'vias S/F':>11} {'mm S/F':>13} {'s S/F (* limit)':>16}")
+            for r, x, y in table:
+                star = lambda z: "*" if z["limit"] else ""  # noqa: E731
+                print(f"{r['board'][:32]:32} {x['open']:>5.1f}/{y['open']:<5.0f} {x['faults']:>5.1f}/{y['faults']:<5.0f} {x['own']:>6.1f}/{y['own']:<5.0f} "
+                      f"{x['vias']:>6.1f}/{y['vias']:<4} {x['mm']:>6.0f}/{y['mm']:<6.0f} {x['s']:>7.1f}{star(x)}/{y['s']:.0f}{star(y)}")
+        for name, group in (("all", table), ("nobody at the limit", [t for t in table if not (t[1]["limit"] or t[2]["limit"])])):
+            wins, loss = sum(bad(x) < bad(y) for _, x, y in group), sum(bad(x) > bad(y) for _, x, y in group)
+            print(f"  open+faults, {name}: Sigil better {wins}, worse {loss}, equal {len(group) - wins - loss}; "
+                  f"complete without faults {sum(bad(x) == 0 for _, x, _ in group)} / {sum(bad(y) == 0 for _, _, y in group)}")
+        print(f"  own-rule errors {sum(x['own'] for _, x, _ in table):.1f} / {sum(y['own'] for *_, y in table)}; "
+              f"at the time limit {sum(x['limit'] for _, x, _ in table)} / {sum(y['limit'] for *_, y in table)}")
         # Vias and length compare only where both did the whole job.
-        both = [t for t in table if sum(bad(t[1], t[3])) == sum(bad(t[2], t[4])) == 0]
+        both = [t for t in table if bad(t[1]) == bad(t[2]) == 0]
         if both:
-            v = [sum(t[i]["vias"] for t in both) for i in (1, 2)]
-            m = [t[1]["length_mm"] / t[2]["length_mm"] for t in both]
-            fewer = sum(t[1]["vias"] < t[2]["vias"] for t in both)
-            more = sum(t[1]["vias"] > t[2]["vias"] for t in both)
-            sp = [t[0]["fr"]["seconds"] / max(t[5], 0.01) for t in both]
-            print(f"  both complete: {len(both)} boards; vias {v[0]} / {v[1]} (Sigil fewer on {fewer}, more on {more}); "
-                  f"length ratio median {statistics.median(m):.3f}, worst {max(m):.3f}; speed-up median {statistics.median(sp):.1f}x")
-        rough = [t for t in table if t[0].get("approximated", (0,))[0]]
-        print(f"  boards with pads that Sigil only covers with a rectangle: {len(rough)}")
-        print(f"  hit the time limit: Sigil {sum(t[6] for t in table)}, Freerouting {sum(t[0]['fr']['limit'] for t in table)}")
+            fewer, more = sum(x["vias"] < y["vias"] for _, x, y in both), sum(x["vias"] > y["vias"] for _, x, y in both)
+            longer = [x["mm"] / y["mm"] for _, x, y in both]
+            print(f"  both complete: {len(both)} boards; vias {sum(x['vias'] for _, x, _ in both):.0f} / {sum(y['vias'] for *_, y in both)} "
+                  f"(fewer on {fewer}, more on {more}); length median {statistics.median(longer):.3f}, best {min(longer):.3f}, worst {max(longer):.3f}")
+        speed = [y["s"] / max(x["s"], 0.01) for _, x, y in table]
+        route = [r["fr"]["routed_after"] / max(x["s"], 0.01) for r, x, _ in table if r["fr"].get("routed_after")]
+        print(f"  speed-up median {statistics.median(speed):.1f}x, slower on {sum(v < 1 for v in speed)}; "
+              + (f"against Freerouting without its optimizer {statistics.median(route):.1f}x, slower on {sum(v < 1 for v in route)}" if route else ""))
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("dir")
-    p.add_argument("--jar", type=Path, required=True)
-    p.add_argument("--config", type=Path, required=True)
+    p.add_argument("--jar", type=Path)
+    p.add_argument("--config", type=Path)
     p.add_argument("--java", default="java")
     p.add_argument("--sigil", type=Path, default=Path("target/release/sigil"))
     p.add_argument("-o", "--output", type=Path, required=True)
-    p.add_argument("--limit", type=int, default=120, help="seconds per board and router")
-    p.add_argument("--passes", type=int, default=40)
-    p.add_argument("--jobs", type=int, default=4)
+    p.add_argument("--limit", type=int, default=120, help="seconds per run")
+    p.add_argument("--passes", type=int, default=9999, help="of Freerouting; it stops by itself when it gains nothing")
+    p.add_argument("--seeds", type=int, default=2, help="runs of Sigil per board")
+    p.add_argument("--jobs", type=int, default=2, help=f"boards at the same time, {CORES} cores each")
+    p.add_argument("--budget", type=float, default=240, help="start no new board after so many seconds")
     p.add_argument("--min-pins", type=int, default=40)
     p.add_argument("--max-pins", type=int, default=1000)
-    p.add_argument("--step", type=int, default=2)
-    p.add_argument("--offset", type=int, default=0)
-    p.add_argument("--report", action="store_true", help="judge the results in OUT again, route nothing")
-    p.add_argument("--list", action="store_true", help="only print how many boards are picked")
+    p.add_argument("--report", action="store_true", help="print the results in OUT, route nothing")
     a = p.parse_args()
+    out = a.output / "results.jsonl"
+    rows = [json.loads(line) for line in out.read_text().splitlines()] if out.exists() else []
     if a.report:
-        rows = [json.loads(line) for line in (a.output / "results.jsonl").read_text().splitlines()]
-        judge(rows, a)
         return report(rows)
-    todo = pick(a)
-    print(f"{len(todo)} boards", flush=True)
-    if a.list:
-        return
+    if not (a.jar and a.config):
+        p.error("--jar and --config are needed to route")
     a.output.mkdir(parents=True, exist_ok=True)
+    done = {r["board"] for r in rows}
+    picked = pick(a)
+    todo = [f for f in picked if f.stem not in done]
+    start, lock = time.time(), Lock()
+
+    def work(f):
+        if time.time() - start > a.budget:
+            return
+        r = one(f, a)
+        with lock, out.open("a") as file:
+            file.write(json.dumps(r) + "\n")
+            rows.append(r)
+
     with ThreadPoolExecutor(a.jobs) as pool:
-        fr = list(pool.map(lambda f: freerouting(f, a), todo))
-        print("Freerouting done", flush=True)
-        si = list(pool.map(lambda x: sigil(x[0], x[1]["ses"], a), zip(todo, fr)))
-    rows = [{"board": f.stem, "set": which_set(f.stem), "fr": r, "sigil": s} for f, r, s in zip(todo, fr, si)]
-    (a.output / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
-    judge(rows, a)
+        list(pool.map(work, todo))
+    print(f"{len(rows)} of {len(picked)} boards done, {time.time() - start:.0f} s")
     report(rows)
 
 
