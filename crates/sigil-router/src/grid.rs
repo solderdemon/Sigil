@@ -53,6 +53,8 @@ pub struct Stroke {
     pub layers: Vec<u32>,
     /// `0` for a track.
     pub drill: Nm,
+    /// What copper of other nets keeps from it, if it does not ask for more.
+    pub clearance: Nm,
 }
 
 /// Tracks, then vias of `board`, in board order.
@@ -64,6 +66,7 @@ pub fn existing_copper(board: &Board) -> impl Iterator<Item = Stroke> + '_ {
         width: t.width,
         layers: vec![t.layer.0 as u32],
         drill: 0,
+        clearance: board.clearance_of(t.net),
     });
     let vias = board.vias.iter().map(|v| Stroke {
         net: v.net,
@@ -74,6 +77,7 @@ pub fn existing_copper(board: &Board) -> impl Iterator<Item = Stroke> + '_ {
             .map(u32::from)
             .collect(),
         drill: v.drill,
+        clearance: board.via_clearance(v),
     });
     tracks.chain(vias)
 }
@@ -184,9 +188,7 @@ impl RoutingGrid {
         // Owned cells are pad copper so far; net-less rings block everything else.
         let copper: Vec<bool> = g.owner.iter().map(|&o| o != NO_OWNER).collect();
         for pad in &board.pads {
-            let clearance = pad
-                .net
-                .map_or(board.rules.clearance, |n| board.clearance_of(n));
+            let clearance = board.pad_clearance(pad);
             let exact = (clearance + board.rules.track_width / 2) as f64;
             let keepout = g.track_keepout(clearance + board.rules.track_width / 2);
             for &layer in &pad.layers {
@@ -215,7 +217,7 @@ impl RoutingGrid {
             }
         }
         for s in existing_copper(board) {
-            let exact = board.clearance_of(s.net) + board.rules.track_width / 2;
+            let exact = s.clearance + board.rules.track_width / 2;
             for &layer in &s.layers {
                 let cells: Vec<_> = g
                     .cells_near_stroke(&s, g.track_keepout(exact), layer)
@@ -496,6 +498,7 @@ mod tests {
                 layers: vec![LayerId(0)],
                 net: Some(NetId(net)),
                 drill: None,
+                clearance: None,
             });
         }
         let g = RoutingGrid::from_board(&b, mm(0.1)).unwrap();

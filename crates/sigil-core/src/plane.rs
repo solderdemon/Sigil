@@ -143,16 +143,13 @@ impl Fill {
         }
 
         let own = board.clearance_of(net).max(board.rules.plane_clearance);
-        let clearance = |n: Option<NetId>| match n {
-            Some(n) => board.clearance_of(n).max(own),
-            None => board.rules.clearance.max(own),
-        };
+        let clearance = |n: NetId| board.clearance_of(n).max(own);
         for p in &board.pads {
             if p.layers.contains(&layer) {
                 let d = reach(if p.net == Some(net) {
                     board.rules.thermal_gap
                 } else {
-                    clearance(p.net)
+                    board.pad_clearance(p).max(own)
                 });
                 fill.clear(&mut open, p.shape.bbox(p.at), d, |q| {
                     p.shape.distance(p.at, q)
@@ -161,13 +158,13 @@ impl Fill {
         }
         for t in board.tracks.iter().filter(|t| t.net != net) {
             if t.layer == layer {
-                let d = reach(clearance(Some(t.net)) + t.width / 2);
+                let d = reach(clearance(t.net) + t.width / 2);
                 fill.clear_segment(&mut open, t.start, t.end, d);
             }
         }
         for v in board.vias.iter().filter(|v| v.net != net) {
             if (v.from.0.min(v.to.0)..=v.from.0.max(v.to.0)).contains(&layer.0) {
-                let d = reach(clearance(Some(v.net)) + v.diameter / 2);
+                let d = reach(board.via_clearance(v).max(own) + v.diameter / 2);
                 fill.clear_segment(&mut open, v.at, v.at, d);
             }
         }
@@ -183,7 +180,7 @@ impl Fill {
                 continue;
             }
             if let Some(b) = other.bbox() {
-                let d = reach(clearance(Some(other.net)));
+                let d = reach(clearance(other.net));
                 fill.clear(
                     &mut open,
                     b,
@@ -557,6 +554,7 @@ mod tests {
             layers: vec![LayerId(0)],
             net: Some(NetId(net)),
             drill: None,
+            clearance: None,
         };
         b.rules.plane_clearance = mm(0.5);
         b.pads = vec![pad(10.0, 5.0, 1)];

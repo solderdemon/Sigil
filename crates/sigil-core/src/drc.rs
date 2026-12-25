@@ -199,6 +199,8 @@ struct Item<'a> {
     layers: u64,
     shape: Shape<'a>,
     bbox: Rect,
+    /// What copper of other nets keeps from it, if it does not ask for more.
+    clearance: Nm,
 }
 
 impl Item<'_> {
@@ -310,10 +312,6 @@ fn for_each_touch(
 /// Run the DRC on everything currently on `board` (pads, tracks, vias).
 pub fn check(board: &Board) -> DrcReport {
     let items = collect(board);
-    let clearance = |n: Option<NetId>| match n {
-        Some(n) => board.clearance_of(n),
-        None => board.rules.clearance,
-    };
     let max_clear = board
         .nets
         .iter()
@@ -321,9 +319,14 @@ pub fn check(board: &Board) -> DrcReport {
         .chain([board.rules.clearance])
         .max()
         .unwrap_or(0);
-    // Two items within `max_clear` of each other have overlapping inflated boxes.
+    // Two items within `max_clear` of each other have overlapping inflated boxes; the few that ask
+    // for more than any net bring all of it themselves.
     let half = max_clear / 2 + 1;
-    let boxes: Vec<Rect> = items.iter().map(|i| i.bbox.inflate(half)).collect();
+    let room = |c: Nm| if c > max_clear { c + 1 } else { half };
+    let boxes: Vec<Rect> = items
+        .iter()
+        .map(|i| i.bbox.inflate(room(i.clearance)))
+        .collect();
 
     let fills = Fill::all(board);
     let n = items.len() + fills.iter().map(Fill::parts).sum::<usize>();
@@ -378,7 +381,7 @@ pub fn check(board: &Board) -> DrcReport {
         if a.kind == ItemKind::Pad && b.kind == ItemKind::Pad {
             return;
         }
-        let required = clearance(a.net).max(clearance(b.net));
+        let required = a.clearance.max(b.clearance);
         let gap = distance(a.shape, b.shape);
         if gap < required as f64 - GAP_TOL {
             let (mut a, mut b) = (a, b);
@@ -585,12 +588,18 @@ fn keepout_issues(board: &Board, issues: &mut Vec<Issue>) {
             .filter(|t| k.tracks && k.on_layer(t.layer))
         {
             let r = t.width as f64 / 2.0;
-            check(track_item(t), t.start, t.end, r, Some(t.layer));
+            check(track_item(board, t), t.start, t.end, r, Some(t.layer));
         }
         for v in board.vias.iter().filter(|_| k.vias) {
             let (lo, hi) = (v.from.0.min(v.to.0), v.from.0.max(v.to.0));
             if (lo..=hi).any(|l| k.on_layer(LayerId(l))) {
-                check(via_item(v), v.at, v.at, v.diameter as f64 / 2.0, None);
+                check(
+                    via_item(board, v),
+                    v.at,
+                    v.at,
+                    v.diameter as f64 / 2.0,
+                    None,
+                );
             }
         }
     }
@@ -864,43 +873,48 @@ fn layer_bits(from: LayerId, to: LayerId) -> u64 {
     (lo..=hi).fold(0, |m, l| m | 1u64 << l)
 }
 
+fn pad_copper(p: &Pad) -> Shape<'_> {
+    match &p.shape {
+        PadShape::Rect { .. } => Shape::Rect {
+            rect: p.shape.bbox(p.at),
+            r: 0.0,
+        },
+        &PadShape::RoundRect { r, .. } => Shape::Rect {
+            rect: p.shape.bbox(p.at).inflate(-r),
+            r: r as f64,
+        },
+        &PadShape::Circle { d } => Shape::Capsule {
+            a: p.at,
+            b: p.at,
+            r: d as f64 / 2.0,
+        },
+        PadShape::Polygon { points, grow } => Shape::Polygon {
+            points,
+            at: p.at,
+            r: *grow as f64,
+        },
+    }
+}
+
 fn collect(board: &Board) -> Vec<Item<'_>> {
     let mut items: Vec<Item> =
         Vec::with_capacity(board.pads.len() + board.tracks.len() + board.vias.len());
     for p in &board.pads {
-        let shape = match &p.shape {
-            PadShape::Rect { .. } => Shape::Rect {
-                rect: p.shape.bbox(p.at),
-                r: 0.0,
-            },
-            &PadShape::RoundRect { r, .. } => Shape::Rect {
-                rect: p.shape.bbox(p.at).inflate(-r),
-                r: r as f64,
-            },
-            &PadShape::Circle { d } => Shape::Capsule {
-                a: p.at,
-                b: p.at,
-                r: d as f64 / 2.0,
-            },
-            PadShape::Polygon { points, grow } => Shape::Polygon {
-                points,
-                at: p.at,
-                r: *grow as f64,
-            },
-        };
+        let shape = pad_copper(p);
         items.push(Item {
             kind: ItemKind::Pad,
             net: p.net,
             layers: p.layers.iter().fold(0, |m, l| m | 1u64 << l.0),
             shape,
             bbox: p.shape.bbox(p.at),
+            clearance: board.pad_clearance(p),
         });
     }
     for t in &board.tracks {
-        items.push(track_item(t));
+        items.push(track_item(board, t));
     }
     for v in &board.vias {
-        items.push(via_item(v));
+        items.push(via_item(board, v));
     }
     items
 }
@@ -1041,6 +1055,11 @@ fn seg_rect(a: Point, b: Point, r: Rect) -> f64 {
         .fold(f64::INFINITY, f64::min)
 }
 
+/// Distance between the copper of two pads (`<= 0` if they touch), whatever their layers.
+pub fn pad_gap(a: &Pad, b: &Pad) -> f64 {
+    distance(pad_copper(a), pad_copper(b))
+}
+
 /// Clearance queries for copper that is being edited (e.g. a router's post-pass): an
 /// index of the pads, tracks and vias of a board, to which tracks can be added and from
 /// which they can be removed, and that answers "may this track go here?" with exactly the
@@ -1052,6 +1071,8 @@ pub struct ClearanceIndex<'a> {
     max_clear: Nm,
     /// Board edge as closed polygon edges.
     edges: Vec<(Point, Point)>,
+    /// Keep-out areas for tracks with the box that is too close to them, and that distance.
+    keepouts: Vec<(&'a crate::Keepout, Rect, Nm)>,
 }
 
 impl<'a> ClearanceIndex<'a> {
@@ -1065,12 +1086,18 @@ impl<'a> ClearanceIndex<'a> {
             .max()
             .unwrap_or(0);
         let edges = board_edges(board);
+        let areas = board.keepouts.iter().filter(|k| k.tracks);
+        let keepouts = areas.filter_map(|k| {
+            let clearance = k.clearance(&board.rules);
+            Some((k, k.bbox()?.inflate(clearance), clearance))
+        });
         let mut index = Self {
             board,
             items: Vec::new(),
             buckets: Default::default(),
             max_clear,
             edges,
+            keepouts: keepouts.collect(),
         };
         for item in collect(board) {
             index.push(item);
@@ -1080,11 +1107,17 @@ impl<'a> ClearanceIndex<'a> {
 
     fn push(&mut self, item: Item<'a>) -> usize {
         let id = self.items.len();
-        for key in Self::keys(item.bbox) {
+        for key in Self::keys(self.reach(&item)) {
             self.buckets.entry(key).or_default().push(id as u32);
         }
         self.items.push(Some(item));
         id
+    }
+
+    /// Where an item is looked for: farther out than its copper if it asks for more room than any
+    /// net does.
+    fn reach(&self, item: &Item) -> Rect {
+        item.bbox.inflate((item.clearance - self.max_clear).max(0))
     }
 
     fn keys(b: Rect) -> impl Iterator<Item = (Nm, Nm)> {
@@ -1095,18 +1128,18 @@ impl<'a> ClearanceIndex<'a> {
 
     /// Add a track; returns its id for [`Self::remove`].
     pub fn insert_track(&mut self, t: &Track) -> usize {
-        self.push(track_item(t))
+        self.push(track_item(self.board, t))
     }
 
     /// Add a via (on every layer it spans).
     pub fn insert_via(&mut self, v: &Via) -> usize {
-        self.push(via_item(v))
+        self.push(via_item(self.board, v))
     }
 
     /// Remove an item added by [`Self::insert_track`] or [`Self::insert_via`].
     pub fn remove(&mut self, id: usize) {
         if let Some(item) = self.items[id].take() {
-            for key in Self::keys(item.bbox) {
+            for key in Self::keys(self.reach(&item)) {
                 if let Some(v) = self.buckets.get_mut(&key) {
                     v.retain(|&i| i as usize != id);
                 }
@@ -1117,7 +1150,7 @@ impl<'a> ClearanceIndex<'a> {
     /// Indices (into `board.pads`) of the pads of `t`'s net on its layer that `t` strongly
     /// touches (centreline reaches copper, matching [`connected_groups`] / [`IssueKind::WeakConnection`]).
     pub fn own_pads_touched(&self, t: &Track) -> Vec<usize> {
-        let item = track_item(t);
+        let item = track_item(self.board, t);
         let mut out = Vec::new();
         for key in Self::keys(item.bbox) {
             for &id in self.buckets.get(&key).into_iter().flatten() {
@@ -1160,8 +1193,12 @@ impl<'a> ClearanceIndex<'a> {
     /// Would `t` keep its clearance from every item of another net on its layer and from
     /// keep-out areas, and `edge_clearance` from the board edge (inside it)?
     pub fn track_fits(&self, t: &Track) -> bool {
-        let item = track_item(t);
-        let own = self.board.clearance_of(t.net);
+        self.track_fits_with(t, self.board.clearance_of(t.net))
+    }
+
+    /// The same if other nets have to keep `own` from it.
+    fn track_fits_with(&self, t: &Track, own: Nm) -> bool {
+        let item = track_item(self.board, t);
         let r = t.width as f64 / 2.0;
         if !self.board.contains_point(t.start) || !self.board.contains_point(t.end) {
             return false;
@@ -1178,17 +1215,14 @@ impl<'a> ClearanceIndex<'a> {
         }) {
             return false;
         }
-        if self.board.keepouts.iter().any(|k| {
-            let clearance = k.clearance(&self.board.rules);
-            k.tracks
+        if self.keepouts.iter().any(|&(k, near, clearance)| {
+            overlap(near, item.bbox)
                 && k.on_layer(t.layer)
-                && k.bbox()
-                    .is_some_and(|b| overlap(b.inflate(clearance), item.bbox))
                 && k.distance(t.start, t.end) - r < clearance as f64 - GAP_TOL
         }) {
             return false;
         }
-        let reach = item.bbox.inflate(self.max_clear + 1);
+        let reach = item.bbox.inflate(own.max(self.max_clear) + 1);
         let mut seen = std::collections::HashSet::new();
         for key in Self::keys(reach) {
             for &id in self.buckets.get(&key).into_iter().flatten() {
@@ -1201,12 +1235,7 @@ impl<'a> ClearanceIndex<'a> {
                 if o.layers & item.layers == 0 || o.net == Some(t.net) {
                     continue;
                 }
-                let required = match o.net {
-                    Some(n) => self.board.clearance_of(n),
-                    None => self.board.rules.clearance,
-                }
-                .max(own);
-                if distance(item.shape, o.shape) < required as f64 - GAP_TOL {
+                if distance(item.shape, o.shape) < o.clearance.max(own) as f64 - GAP_TOL {
                     return false;
                 }
             }
@@ -1223,13 +1252,14 @@ impl<'a> ClearanceIndex<'a> {
         let layers = || (0..board.copper_layer_count()).map(|l| LayerId(l as u8));
         // As wide as a track on every layer.
         let clear = |l| {
-            self.track_fits(&Track {
+            let ring = Track {
                 start: v.at,
                 end: v.at,
                 width: v.diameter,
                 layer: l,
                 net: v.net,
-            })
+            };
+            self.track_fits_with(&ring, board.via_clearance(v))
         };
         // The hole in a pad: exact where the input gives the drill, any net; else at most as
         // big as its ring allows (a DSN does not say), for pads of the via's own net.
@@ -1256,7 +1286,7 @@ impl<'a> ClearanceIndex<'a> {
     }
 }
 
-fn via_item(v: &Via) -> Item<'static> {
+fn via_item(board: &Board, v: &Via) -> Item<'static> {
     Item {
         kind: ItemKind::Via,
         net: Some(v.net),
@@ -1267,10 +1297,11 @@ fn via_item(v: &Via) -> Item<'static> {
             r: v.diameter as f64 / 2.0,
         },
         bbox: Rect::from_center(v.at, 0, 0).inflate(v.diameter / 2 + 1),
+        clearance: board.via_clearance(v),
     }
 }
 
-fn track_item(t: &Track) -> Item<'static> {
+fn track_item(board: &Board, t: &Track) -> Item<'static> {
     Item {
         kind: ItemKind::Track,
         net: Some(t.net),
@@ -1285,6 +1316,7 @@ fn track_item(t: &Track) -> Item<'static> {
             Point::new(t.start.x.max(t.end.x), t.start.y.max(t.end.y)),
         )
         .inflate(t.width / 2 + 1),
+        clearance: board.clearance_of(t.net),
     }
 }
 
@@ -1338,6 +1370,7 @@ mod tests {
                 layers: vec![LayerId(0)],
                 net: Some(NetId(net)),
                 drill: None,
+                clearance: None,
             });
         }
         b
@@ -1436,6 +1469,7 @@ mod tests {
                 layers: vec![LayerId(0)],
                 net: Some(NetId(2)),
                 drill: None,
+                clearance: None,
             });
             let v = check(&b).violations;
             assert_eq!(v.len(), faults, "{off}: {v:?}");
@@ -1510,6 +1544,7 @@ mod tests {
             layers: vec![LayerId(0)],
             net: Some(NetId(1)),
             drill: None,
+            clearance: None,
         }];
         // Track centre line x + y = 22.2: 0.04 mm from the bbox corner (11.2, 10.8) after
         // half the width, but 0.37 mm from the round end (centre (10.4, 10), radius 0.8).
@@ -1590,6 +1625,7 @@ mod tests {
             tracks: true,
             vias: true,
             cutout: false,
+            hole: None,
         }];
         let found = |b: &Board| {
             let k = kinds(&check(b));
@@ -1679,6 +1715,7 @@ mod tests {
             layers: vec![LayerId(0)],
             net: Some(NetId(1)),
             drill: None,
+            clearance: None,
         });
         let r = check(&b);
         assert_eq!(kinds(&r), vec![IssueKind::AcuteAngle], "{r:#?}");
@@ -1715,6 +1752,7 @@ mod tests {
                 layers: vec![LayerId(0)],
                 net: Some(NetId(1)),
                 drill: None,
+                clearance: None,
             });
         }
         let r = check(&b);
@@ -1882,6 +1920,7 @@ mod tests {
             layers: vec![LayerId(0), LayerId(1)],
             net: Some(NetId(2)),
             drill: Some(mm(1.0)),
+            clearance: None,
         };
         // Wall to wall: 0.85 - (1.0 + 0.3) / 2 = 0.2 mm < 0.25.
         b.vias = vec![via(10.85, 6.0, 2)];

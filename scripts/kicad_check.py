@@ -15,10 +15,14 @@ Needs the Python that comes with KiCad. On macOS:
 
 Sigil gets the copper-to-edge clearance, the zone clearance and the thermal gap of the board,
 because a DSN does not carry them.
+
+`--freerouting JAR --config FILE` routes the same DSN with Freerouting instead, so that KiCad can
+judge both. FILE is as for `compare_freerouting.py`; `--limit` is its time limit in seconds.
 """
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -153,7 +157,8 @@ def import_ses(pcb, ses, out):
         raise RuntimeError("SES import failed")
     board.Save(str(out))
     kinds = Counter(t.GetClass() for t in board.GetTracks())
-    return kinds["PCB_VIA"], len(board.GetTracks()) - kinds["PCB_VIA"]
+    length = sum(t.GetLength() for t in board.GetTracks() if t.GetClass() != "PCB_VIA") / 1e6
+    return kinds["PCB_VIA"], len(board.GetTracks()) - kinds["PCB_VIA"], round(length)
 
 
 def drc(cli, pcb, report):
@@ -192,15 +197,31 @@ def best_of(args, src, extra):
     return best | {"tries": [[r["unconnected"], sum(r["errors"].values()), r["vias"]] for r in results]}
 
 
-def check(args, src, extra):
-    if args.tries > 1:
-        return best_of(args, src, extra)
-    work = args.out / src.stem
-    work.mkdir(parents=True, exist_ok=True)
-    bare, dsn, ses = work / "bare.kicad_pcb", work / "bare.dsn", work / "sigil.ses"
-    routed = work / "routed.kicad_pcb"
-    rules = prepare(src, bare, dsn)
-    cmd = [args.sigil, "route", str(dsn), "-o", str(ses), *extra]
+def freerouting(args, dsn, ses, work):
+    """Route `dsn` with Freerouting, in a home of its own and without analytics."""
+    home = work.resolve() / "home"
+    settings = json.loads(args.config.read_text())
+    settings["router"]["job_timeout"] = time.strftime("%H:%M:%S", time.gmtime(args.limit))
+    for c in (home / "config/freerouting", home / "Library/Application Support/freerouting"):
+        c.mkdir(parents=True, exist_ok=True)
+        (c / "freerouting.json").write_text(json.dumps(settings))
+    cmd = [args.java, "-Djava.awt.headless=true", "-XX:ActiveProcessorCount=2", "-Xmx4g",
+           f"-Duser.home={home}", "-jar", str(args.freerouting.resolve()), "-de", str(dsn.resolve()),
+           "-do", str(ses.resolve()), "-mt", "1", "-dct", "1", "-da", "-mp", "9999"]  # fmt: skip
+    env = dict(os.environ, XDG_CONFIG_HOME=str(home / "config"), XDG_DATA_HOME=str(home / "data"))
+    with (work / "freerouting.log").open("w") as log:
+        subprocess.run(cmd, cwd=home, env=env, stdout=log, stderr=log, timeout=args.limit + 60)
+    if not ses.exists():
+        raise RuntimeError("Freerouting wrote no SES")
+    text = (work / "freerouting.log").read_text(errors="replace")
+    elapsed = re.findall(r"elapsed: ([\d.]+) seconds", text)
+    return float(elapsed[-1]) if elapsed else float(args.limit)
+
+
+def sigil(args, dsn, ses, work, rules, extra):
+    # The clearances of single pads and the room around holes, which a DSN does not carry.
+    pads = ["--kicad-board", str(dsn.with_suffix(".kicad_pcb"))]
+    cmd = [args.sigil, "route", str(dsn), "-o", str(ses), *pads, *extra]
     for option, value in rules.items():
         if option not in extra:
             cmd += [option, f"{value:g}"]
@@ -211,10 +232,26 @@ def check(args, src, extra):
     if not ses.exists():
         raise RuntimeError("Sigil wrote no SES: " + run.stderr.strip()[-300:])
     own = subprocess.run(
-        [args.sigil, "drc", str(dsn), "--ses", str(ses)], capture_output=True, text=True
+        [args.sigil, "drc", str(dsn), "--ses", str(ses), *pads], capture_output=True, text=True
     )
     (work / "sigil-drc.log").write_text(own.stdout + own.stderr)
-    vias, segments = import_ses(bare, ses, routed)
+    return seconds
+
+
+def check(args, src, extra):
+    if args.tries > 1:
+        return best_of(args, src, extra)
+    work = args.out / src.stem
+    work.mkdir(parents=True, exist_ok=True)
+    bare, dsn, ses = work / "bare.kicad_pcb", work / "bare.dsn", work / "out.ses"
+    routed = work / "routed.kicad_pcb"
+    rules = prepare(src, bare, dsn)
+    ses.unlink(missing_ok=True)
+    if args.freerouting:
+        seconds = freerouting(args, dsn, ses, work)
+    else:
+        seconds = sigil(args, dsn, ses, work, rules, extra)
+    vias, segments, length = import_ses(bare, ses, routed)
     before = drc(args.cli, bare, work / "bare.json")
     after = drc(args.cli, routed, work / "routed.json")
     old = {key(v) for v in before["violations"]}
@@ -225,6 +262,7 @@ def check(args, src, extra):
         "seconds": round(seconds, 1),
         "vias": vias,
         "segments": segments,
+        "mm": length,
         "to_connect": len(before["unconnected_items"]),
         "unconnected": len(after["unconnected_items"]),
         "errors": Counter(v["type"] for v in new if v["severity"] == "error"),
@@ -245,7 +283,13 @@ def main():
     p.add_argument("--timeout", type=float, default=600)
     p.add_argument("--tries", type=int, default=1, help="route so many times, keep KiCad's best")
     p.add_argument("--jobs", type=int, default=4, help="tries at the same time")
+    p.add_argument("--freerouting", type=Path, metavar="JAR", help="route with this instead of Sigil")
+    p.add_argument("--config", type=Path, help="settings file for Freerouting")
+    p.add_argument("--java", default="java")
+    p.add_argument("--limit", type=int, default=120, help="time limit of Freerouting in seconds")
     args = p.parse_args(argv)
+    if args.freerouting and not args.config:
+        p.error("--freerouting needs --config")
     bad = False
     for src in args.boards:
         try:

@@ -40,11 +40,13 @@ pub(crate) fn grid_shift(board: &Board, pitch: Nm, keepout: impl Fn(Nm) -> Nm, e
             .iter()
             .map(|p| {
                 let r = p.shape.bbox(p.at);
-                let clearance = p
-                    .net
-                    .map_or(board.rules.clearance, |n| board.clearance_of(n));
                 let layers = p.layers.iter().fold(0, |m, l| m | 1u64 << l.0.min(63));
-                wall(r.min, r.max, keepout(clearance), layers & signal)
+                wall(
+                    r.min,
+                    r.max,
+                    keepout(board.pad_clearance(p)),
+                    layers & signal,
+                )
             })
             .collect();
         let o = board.outline;

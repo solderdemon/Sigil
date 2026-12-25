@@ -195,6 +195,7 @@ mod tests {
                 layers: vec![LayerId(0)],
                 net: Some(NetId(1)),
                 drill: None,
+                clearance: None,
             })
             .to_vec();
         b.planes = vec![Plane {

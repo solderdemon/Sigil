@@ -458,6 +458,7 @@ pub fn dsn_from_str(src: &str) -> Result<Board, IoError> {
             tracks: true,
             vias: true,
             cutout: false,
+            hole: None,
         };
         tracks.retain(|t| {
             if t.net == nobody {
@@ -565,6 +566,7 @@ impl LocalKeepout {
             tracks: self.tracks,
             vias: self.vias,
             cutout: false,
+            hole: None,
         }
     }
 }
@@ -763,6 +765,7 @@ fn make_pad(
         layers,
         net: None,
         drill: None,
+        clearance: None,
     }
 }
 

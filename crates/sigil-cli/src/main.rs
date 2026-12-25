@@ -108,6 +108,11 @@ struct RuleArgs {
     /// here (KiCad: Board Setup > Constraints).
     #[arg(long)]
     edge_clearance_mm: Option<f64>,
+    /// The board that the DSN was exported from. Takes from it (and from the `.kicad_pro` next to
+    /// it) what a DSN does not say: clearances of single pads and footprints, room for the
+    /// solder mask, drills, and the distance of copper to holes.
+    #[arg(long, value_name = "FILE.kicad_pcb")]
+    kicad_board: Option<PathBuf>,
 }
 
 impl RuleArgs {
@@ -117,6 +122,24 @@ impl RuleArgs {
                 bail!("--plane-layer: no layer {name}");
             };
             layer.kind = LayerKind::Plane;
+        }
+        if let Some(path) = &self.kicad_board {
+            let kicad = load(path)?;
+            let found = sigil_io::kicad::add_pad_rules(board, &kicad);
+            if found == 0 {
+                bail!(
+                    "--kicad-board: no pad of {} is where the board has one",
+                    path.display()
+                );
+            }
+            tracing::info!(found, pads = board.pads.len(), "rules of pads read");
+            let (ours, theirs) = (&mut board.rules, &kicad.rules);
+            // Without a `.kicad_pro` next to it the board does not know them.
+            if path.with_extension("kicad_pro").exists() {
+                ours.hole_clearance = theirs.hole_clearance;
+                ours.hole_to_hole = theirs.hole_to_hole;
+                ours.min_track_width = theirs.min_track_width.or(ours.min_track_width);
+            }
         }
         let rules = &mut board.rules;
         for (option, value, rule) in [
@@ -654,6 +677,10 @@ fn load(path: &PathBuf) -> Result<Board> {
         if pro.is_file() {
             let pro_src = std::fs::read_to_string(&pro)
                 .with_context(|| format!("reading {}", pro.display()))?;
+            if matches!(format, Format::KicadPcb) {
+                sigil_io::kicad::apply_net_classes(&mut board, &pro_src)
+                    .with_context(|| format!("parsing {}", pro.display()))?;
+            }
             sigil_io::kicad::apply_kicad_pro(&mut board, &pro_src)
                 .with_context(|| format!("parsing {}", pro.display()))?;
         }

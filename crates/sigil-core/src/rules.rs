@@ -15,6 +15,10 @@ pub struct DesignRules {
     /// Minimum gap between the walls of two drilled holes (vias), any nets.
     #[cfg_attr(feature = "serde", serde(default = "default_hole_to_hole"))]
     pub hole_to_hole: Nm,
+    /// Minimum gap between a drilled hole and copper of another net. 0 = no such rule, or not
+    /// known: a DSN does not carry it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub hole_clearance: Nm,
     /// Minimum via ring: `(diameter - drill) / 2`.
     #[cfg_attr(feature = "serde", serde(default = "default_annular_ring"))]
     pub min_annular_ring: Nm,
@@ -89,6 +93,7 @@ impl Default for DesignRules {
             via_drill: mm(0.3),
             edge_clearance: default_edge_clearance(),
             hole_to_hole: default_hole_to_hole(),
+            hole_clearance: 0,
             min_annular_ring: default_annular_ring(),
             plane_clearance: default_plane_clearance(),
             thermal_gap: default_thermal_gap(),

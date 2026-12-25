@@ -22,11 +22,38 @@ fn min_piece() -> Nm {
 /// Widen the supply tracks of a routing result (`tracks`, `vias`: not yet on `board`), but for the
 /// nets in `stay`. Returns how many of them grew.
 pub fn widen(board: &Board, tracks: &mut Vec<Track>, vias: &[Via], stay: &HashSet<NetId>) -> usize {
-    let is_supply = |n: NetId| {
-        let role = board.net(n).map(|n| n.role);
-        matches!(role, Some(NetRole::Ground | NetRole::Power)) && !stay.contains(&n)
+    let is_supply = |t: &Track| {
+        let role = board.net(t.net).map(|n| n.role);
+        matches!(role, Some(NetRole::Ground | NetRole::Power)) && !stay.contains(&t.net)
     };
-    if !tracks.iter().any(|t| is_supply(t.net)) {
+    let factors = |t: &Track| is_supply(t).then(|| FACTORS.to_vec());
+    grow_all(board, tracks, vias, factors)
+}
+
+/// Give tracks that are narrower than their net asks for that width where there is room for it.
+/// Otherwise like [`widen`].
+pub fn to_class(
+    board: &Board,
+    tracks: &mut Vec<Track>,
+    vias: &[Via],
+    stay: &HashSet<NetId>,
+) -> usize {
+    let factors = |t: &Track| {
+        let asked = board.track_width_of(t.net);
+        let narrow = t.width < asked && !stay.contains(&t.net);
+        narrow.then(|| vec![asked as f64 / t.width as f64])
+    };
+    grow_all(board, tracks, vias, factors)
+}
+
+/// Widen `tracks` by the first of their `factors` that fits; `None` = as it is.
+fn grow_all(
+    board: &Board,
+    tracks: &mut Vec<Track>,
+    vias: &[Via],
+    factors: impl Fn(&Track) -> Option<Vec<f64>>,
+) -> usize {
+    if !tracks.iter().any(|t| factors(t).is_some()) {
         return 0;
     }
     let mut index = ClearanceIndex::new(board);
@@ -37,12 +64,12 @@ pub fn widen(board: &Board, tracks: &mut Vec<Track>, vias: &[Via], stay: &HashSe
     let mut grown = 0;
     let mut out: Vec<Track> = Vec::with_capacity(tracks.len());
     for (t, id) in tracks.drain(..).zip(ids) {
-        if !is_supply(t.net) || t.start == t.end {
+        let Some(factors) = factors(&t).filter(|_| t.start != t.end) else {
             out.push(t);
             continue;
-        }
+        };
         let mut pieces: Vec<Track> = Vec::new();
-        grow(&index, &t, &mut pieces);
+        grow(&index, &t, &factors, &mut pieces);
         if pieces.iter().any(|p| p.width > t.width) {
             grown += 1;
             // The next supply has to keep clear of the new width.
@@ -58,17 +85,17 @@ pub fn widen(board: &Board, tracks: &mut Vec<Track>, vias: &[Via], stay: &HashSe
 }
 
 /// `t` as wide as it can be, in halves where not all of it can have the full width.
-fn grow(index: &ClearanceIndex, t: &Track, out: &mut Vec<Track>) {
+fn grow(index: &ClearanceIndex, t: &Track, factors: &[f64], out: &mut Vec<Track>) {
     let fits = |f: f64| {
         let wide = Track {
-            width: (t.width as f64 * f) as Nm / 2 * 2,
+            width: (t.width as f64 * f).round() as Nm / 2 * 2,
             ..t.clone()
         };
         // Not wider than the pad it enters, unless it was before.
         let ok = index.track_fits(&wide) && index.overhung_pads(&wide) <= index.overhung_pads(t);
         ok.then_some(wide)
     };
-    if let Some(wide) = fits(MAX_FACTOR) {
+    if let Some(wide) = factors.first().and_then(|&f| fits(f)) {
         return push(out, wide);
     }
     let (dx, dy) = (t.end.x - t.start.x, t.end.y - t.start.y);
@@ -85,15 +112,14 @@ fn grow(index: &ClearanceIndex, t: &Track, out: &mut Vec<Track>) {
             end,
             ..t.clone()
         };
-        grow(index, &part(t.start, half), out);
-        grow(index, &part(half, t.end), out);
+        grow(index, &part(t.start, half), factors, out);
+        grow(index, &part(half, t.end), factors, out);
         return;
     }
     push(
         out,
-        FACTORS
-            .into_iter()
-            .find_map(fits)
+        (factors.iter())
+            .find_map(|&f| fits(f))
             .unwrap_or_else(|| t.clone()),
     );
 }
@@ -134,6 +160,7 @@ mod tests {
                 layers: vec![LayerId(0)],
                 net: Some(NetId(net)),
                 drill: None,
+                clearance: None,
             });
         }
         let track = Track {

@@ -46,6 +46,9 @@ pub(super) enum Move {
     /// Take out the paths of all nets within some cells of this via of a net, and join what
     /// falls apart, this net first.
     Around(usize, CellIdx, u32),
+    /// As `Join`, but first take out the paths of all nets within some cells of this cell: they
+    /// are laid again around the new connection.
+    Open(usize, CellIdx, u32),
 }
 
 /// What a move is for. Better is: fewer missing connections, then a lower sum of vias and
@@ -138,12 +141,12 @@ fn better((open, cost): (i64, f64), slack: f64) -> bool {
 
 /// The pieces that `net` is in, biggest first; plane terminals are not listed cell by
 /// cell but by their index.
-struct Piece {
+pub(super) struct Piece {
     cells: Vec<CellIdx>,
     planes: Vec<usize>,
 }
 
-fn pieces(net: &NetState) -> Vec<Piece> {
+pub(super) fn pieces(net: &NetState) -> Vec<Piece> {
     let groups: Vec<&Vec<CellIdx>> = net.terminals.iter().chain(&net.paths).collect();
     let mut root: Vec<usize> = (0..groups.len()).collect();
     fn find(root: &mut [usize], mut a: usize) -> usize {
@@ -317,7 +320,8 @@ impl<S: WavefrontSolver> Router<S> {
         let (Move::Net(first)
         | Move::Join(first, _)
         | Move::Via(first, _)
-        | Move::Around(first, ..)) = what;
+        | Move::Around(first, ..)
+        | Move::Open(first, ..)) = what;
         let search = Search {
             via_cost: goal.search_via,
             margin: None,
@@ -327,11 +331,15 @@ impl<S: WavefrontSolver> Router<S> {
         let mut queue = VecDeque::from([first]);
         let mut start = true;
         let mut together = 0;
-        if let Move::Around(_, via, radius) = what {
-            if !draft.nets[first].vias.contains(&via) {
+        // The connection that this is for. It counts while its net waits to move again, too: pushed
+        // back by a net that it pushed, it has to find another way, not to be given up.
+        let gain = matches!(what, Move::Join(..) | Move::Open(..)) as usize;
+        if let Move::Around(_, at, radius) | Move::Open(_, at, radius) = what {
+            let open = matches!(what, Move::Open(..));
+            if !open && !draft.nets[first].vias.contains(&at) {
                 return Ok(false);
             }
-            for (k, net) in clear_around(grid, board, draft.nets, first, via, radius) {
+            for (k, net) in clear_around(grid, board, draft.nets, first, at, radius) {
                 cong.add(grid, &draft.nets[k], -1);
                 cong.add(grid, &net, PLACED);
                 draft.changed.insert(
@@ -346,7 +354,7 @@ impl<S: WavefrontSolver> Router<S> {
                 }
             }
             together = queue.len();
-            start = false;
+            start = open;
         }
         while let Some(k) = queue.pop_front() {
             // Take the net out. The entry in `changed` always says what is in `cong`.
@@ -367,7 +375,10 @@ impl<S: WavefrontSolver> Router<S> {
                 vias: Vec::new(),
                 ..old
             };
-            let may_miss = draft.nets[k].open;
+            let mut may_miss = draft.nets[k].open;
+            if k == first && !start {
+                may_miss = may_miss.saturating_sub(gain);
+            }
             draft.changed.insert(
                 k,
                 Placed {
@@ -382,6 +393,16 @@ impl<S: WavefrontSolver> Router<S> {
                     if !self.join(grid, cong, &mut net, from, via, out).await? {
                         return Ok(false);
                     }
+                }
+                Move::Open(_, from, _) if start => {
+                    // This one first: it had no way when its turn came last.
+                    let via = goal.search_via;
+                    if !self.join(grid, cong, &mut net, from, via, out).await? {
+                        return Ok(false);
+                    }
+                    let fewer = may_miss.saturating_sub(1);
+                    self.join_all(grid, cong, &mut net, fewer, goal, out)
+                        .await?;
                 }
                 Move::Via(_, via) if start => {
                     if !net.paths.iter().any(|p| p.contains(&via)) {
@@ -399,7 +420,7 @@ impl<S: WavefrontSolver> Router<S> {
                     (net.paths, net.open) = (paths, open);
                 }
                 _ => {
-                    self.repair(grid, board, cong, draft, k, &mut net, goal, out)
+                    self.repair(grid, board, cong, draft, k, &mut net, may_miss, goal, out)
                         .await?;
                 }
             }
@@ -420,8 +441,12 @@ impl<S: WavefrontSolver> Router<S> {
             let moved = draft.changed.len() + new.count();
             // The nets that still have to move will hardly gain by it.
             together = together.saturating_sub(1);
+            let (mut open, cost) = draft.change(grid, goal, &queue);
+            if queue.contains(&first) {
+                open -= gain as i64;
+            }
             if moved > goal.max_nets
-                || (together == 0 && !better(draft.change(grid, goal, &queue), goal.slack))
+                || (together == 0 && !better((open, cost), goal.slack))
                 || (!queue.is_empty() && out.expansions as usize >= budget)
             {
                 return Ok(false);
@@ -440,10 +465,10 @@ impl<S: WavefrontSolver> Router<S> {
         draft: &Draft<'_>,
         k: usize,
         net: &mut NetState,
+        may_miss: usize,
         goal: Goal,
         out: &mut RouteResult,
     ) -> Result<(), RouteError> {
-        let may_miss = draft.nets[k].open;
         let others = || draft.changed.iter().filter(|&(&o, _)| o != k);
         let lines: HashSet<CellIdx> = others()
             .flat_map(|(_, p)| p.net.paths.iter().flatten().copied())
@@ -642,19 +667,19 @@ fn commit(
     false
 }
 
-/// The nets with paths within `radius` cells of `via` (on any layer), without those paths:
+/// The nets with paths within `radius` cells of `at` (on any layer), without those paths:
 /// `first`, then the others, those with the least to lay again first. Nets with planes stay.
 fn clear_around(
     grid: &RoutingGrid,
     board: &Board,
     nets: &[NetState],
     first: usize,
-    via: CellIdx,
+    at: CellIdx,
     radius: u32,
 ) -> Vec<(usize, NetState)> {
     let (nx, plane) = (grid.nx, grid.nx * grid.ny);
     let xy = |c: CellIdx| ((c % plane) % nx, (c % plane) / nx);
-    let (x, y) = xy(via);
+    let (x, y) = xy(at);
     let near = |&c: &CellIdx| {
         let (a, b) = xy(c);
         a.abs_diff(x) <= radius && b.abs_diff(y) <= radius

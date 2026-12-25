@@ -4,7 +4,15 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-25
+
+First version. Results against Freerouting 2.6.0 on sixteen boards: README.
+
 ### Added
+- Rules that a DSN does not carry (ADR-0024). Board JSON: optional `clearance` (nm) on a pad and `hole_clearance` in `rules`, and optional `hole` (nm) on
+  a keep-out: a drilled hole without copper, with the clearance it asks for itself. Without them nothing changes. CLI: `--kicad-board FILE.kicad_pcb` for `route`, `bench` and `drc` takes them from the board. The `.kicad_pcb` importer reads clearances of
+  pads and footprints and solder mask margins, and `sigil` takes the net classes from the `.kicad_pro`. Rust: `Pad::clearance`,
+  `DesignRules::hole_clearance`, `Keepout::hole`, `Board::{pad_clearance, via_clearance}`, `kicad::{apply_net_classes, add_pad_rules}`.
 - Without `pitchMm` / `--pitch-mm` the router takes a finer grid by itself on boards with pins that the usual one does not reach (ADR-0023).
 - Optional `role` on a net in the board JSON (`ground`, `power`, `differential`, …; ADR-0021). CLI: `--intent auto|FILE`, `sigil intent`. With
   roles, supplies get wider tracks and differential pairs run side by side (ADR-0022; `--no-pairs`).
@@ -42,6 +50,11 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
   classes name other vias than the first one route differently.
 
 ### Changed
+- Holes without copper in a `.kicad_pcb` keep the hole clearance of the board; they were cut-outs with the clearance of the board edge.
+- `min_hole_clearance` of a `.kicad_pro` was read as `hole_to_hole`; it is `hole_clearance` now, and `min_hole_to_hole` is read.
+- Boards that stay incomplete for lack of room are routed again with tracks up to a fifth narrower, where the minimum width of the board is known and
+  allows it (ADR-0024). Open connections are tried once more after the clean-up. Both take time only on boards with open connections.
+- Routing results differ from before: moves that push nets aside no longer give up where touching pads were counted as apart (ADR-0024).
 - Faster on boards with inner layers closed to tracks (planes), with the same results: 30 % less time on one such board (ADR-0015).
 - The clean-up skips rounds of moves that no longer gain anything (ADR-0013): less time on some boards, the same number of vias
   on the test boards.

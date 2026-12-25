@@ -11,9 +11,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 /// An area routed copper must stay out of, with the board's default clearance (as
-/// Freerouting treats DSN keep-outs, and as a non-plated hole needs) or, around a cut-out,
-/// the edge clearance. Pads are placement
-/// and are not affected.
+/// Freerouting treats DSN keep-outs) or, around a cut-out, the edge clearance, around a hole the
+/// hole clearance. Pads are placement and are not affected.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct Keepout {
@@ -44,6 +43,13 @@ pub struct Keepout {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub cutout: bool,
+    /// The area is a drilled hole without copper: `hole_clearance` counts, where it is known, and
+    /// at least this much, which the hole asks for itself (0 = nothing).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub hole: Option<Nm>,
 }
 
 #[cfg(feature = "serde")]
@@ -56,8 +62,10 @@ impl Keepout {
     pub fn clearance(&self, rules: &DesignRules) -> Nm {
         if self.cutout {
             rules.edge_clearance
+        } else if let Some(own) = self.hole.filter(|_| rules.hole_clearance > 0) {
+            rules.hole_clearance.max(own)
         } else {
-            rules.clearance
+            rules.clearance.max(self.hole.unwrap_or(0))
         }
     }
 
@@ -118,6 +126,7 @@ mod tests {
             tracks: true,
             vias: true,
             cutout: false,
+            hole: None,
         };
         let p = Point::new;
         assert_eq!(k.distance(p(10, 10), p(10, 10)), 0.0);

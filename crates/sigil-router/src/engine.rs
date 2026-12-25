@@ -171,6 +171,40 @@ impl<S: WavefrontSolver> Router<S> {
     }
 
     pub async fn route(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
+        let out = self.route_view(board).await?;
+        // Whether it is room that is missing.
+        let short = out.conflicts > 0 && !self.stopped;
+        let Some(narrow) = narrower(board).filter(|_| short) else {
+            return Ok(out);
+        };
+        let left = unconnected(board, &out.tracks, &out.vias);
+        if left == 0 {
+            return Ok(out);
+        }
+        info!(
+            left,
+            width = narrow.rules.track_width,
+            "not complete: again with narrower tracks"
+        );
+        let mut thin = self.route_view(&narrow).await?;
+        if unconnected(board, &thin.tracks, &thin.vias) >= left {
+            return Ok(RouteResult {
+                stopped: self.stopped,
+                ..out
+            });
+        }
+        widen(board, &mut thin, crate::widen::to_class);
+        Ok(thin)
+    }
+
+    async fn route_view(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
+        let view = crate::view::RouterView::new(board);
+        let mut out = self.route_all(&view.board).await?;
+        view.restore(board, &mut out.vias);
+        Ok(out)
+    }
+
+    async fn route_all(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         self.stopped = false;
         self.finer = self.options.pitch.map(|_| 1);
         let mut laid = if self.options.pairs {
@@ -471,6 +505,31 @@ impl<S: WavefrontSolver> Router<S> {
             &mut out,
         )
         .await?;
+        let joined = self
+            .join_open(
+                &mut grid,
+                board,
+                &mut nets,
+                &mut cong,
+                &mut workers,
+                &mut out,
+            )
+            .await?;
+        if joined {
+            out.conflicts = out
+                .conflicts
+                .min(nets.iter().filter(|n| n.missing() > 0).count());
+            self.cleanup(
+                &mut grid,
+                board,
+                &mut nets,
+                &mut cong,
+                &mut workers,
+                0,
+                &mut out,
+            )
+            .await?;
+        }
         self.lanes.clear();
         emit(&grid, board, &nets, &self.options, &mut out);
         out.sweep = self.solver.sweep_stats();
@@ -781,7 +840,7 @@ fn emit(
     if options.smooth && options.slide {
         slide(board, options, out);
     }
-    widen(board, out);
+    widen(board, out, crate::widen::widen);
     if options.add_spokes {
         let pads = crate::spokes::add_spokes(board, &mut out.tracks, &mut out.vias);
         if pads > 0 {
@@ -835,9 +894,25 @@ fn judge(board: &Board, tracks: &[Track], vias: &[Via]) -> ([usize; 3], DrcRepor
     ([r.unconnected, r.violations.len(), r.errors()], r)
 }
 
-/// Widen the supplies ([`crate::widen`]). As in [`slide`] the DRC has the last word: a wider track
+/// `board` with a default track that is up to a fifth narrower, as far as its minimum allows it
+/// (ADR-0024). The width of a net class is what the designer would like, not a limit: people leave
+/// it between fine pins, too. `None` if the minimum is not known, or not lower.
+fn narrower(board: &Board) -> Option<Board> {
+    let wide = board.rules.track_width;
+    let width = board.rules.min_track_width?.max(wide * 4 / 5);
+    (width < wide).then(|| {
+        let mut b = board.clone();
+        b.rules.track_width = width;
+        b
+    })
+}
+
+/// A pass that makes tracks wider, without those of some nets; returns how many.
+type Widen = fn(&Board, &mut Vec<Track>, &[Via], &HashSet<NetId>) -> usize;
+
+/// Make tracks wider ([`crate::widen`]). As in [`slide`] the DRC has the last word: a wider track
 /// takes more out of the fill of another net, and more of the thermal spokes of its own pads.
-fn widen(board: &Board, out: &mut RouteResult) {
+fn widen(board: &Board, out: &mut RouteResult, pass: Widen) {
     let faults = |tracks: &[Track]| {
         let ([open, violations, errors], report) = judge(board, tracks, &out.vias);
         let starved = |i: &&Issue| i.kind == IssueKind::StarvedThermal;
@@ -848,13 +923,13 @@ fn widen(board: &Board, out: &mut RouteResult) {
     let mut old = None;
     for _ in 0..POST_TRIES {
         let mut tracks = out.tracks.clone();
-        let grown = crate::widen::widen(board, &mut tracks, &out.vias, &stay);
+        let grown = pass(board, &mut tracks, &out.vias, &stay);
         if grown == 0 {
             return;
         }
         let old = old.get_or_insert_with(|| faults(&out.tracks).0);
         let (new, report) = faults(&tracks);
-        info!(grown, ?old, ?new, "supply tracks widened");
+        info!(grown, ?old, ?new, "tracks widened");
         if (0..new.len()).all(|k| new[k] <= old[k]) {
             out.tracks = tracks;
             return;

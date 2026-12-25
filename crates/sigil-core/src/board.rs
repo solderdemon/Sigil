@@ -180,6 +180,14 @@ pub struct Pad {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub drill: Option<Nm>,
+    /// Distance that tracks and vias of other nets keep from this pad where that is more than
+    /// the nets ask for: a rule of the pad or its footprint, room for the solder mask or for the
+    /// hole. A Specctra DSN does not carry it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub clearance: Option<Nm>,
 }
 
 impl Pad {
@@ -337,6 +345,36 @@ impl Board {
         self.net(id)
             .and_then(|n| n.clearance)
             .unwrap_or(self.rules.clearance)
+    }
+
+    /// The distance that copper of other nets keeps from `pad`, if it does not ask for more.
+    pub fn pad_clearance(&self, pad: &Pad) -> Nm {
+        pad.net
+            .map_or(self.rules.clearance, |n| self.clearance_of(n))
+            .max(pad.clearance.unwrap_or(0))
+            .max(self.room_for_hole(pad))
+    }
+
+    /// What `hole_clearance` asks for around the copper of a pad with a round hole. Of a slot only
+    /// the longer side is known: 0.
+    fn room_for_hole(&self, pad: &Pad) -> Nm {
+        let Some(drill) = pad.drill.filter(|_| self.rules.hole_clearance > 0) else {
+            return 0;
+        };
+        let b = pad.shape.bbox(pad.at);
+        let ring = (b.width().min(b.height()) - drill) / 2;
+        if ring < 0 {
+            0
+        } else {
+            self.rules.hole_clearance - ring
+        }
+    }
+
+    /// The distance that copper of other nets keeps from `via`, if it does not ask for more.
+    pub fn via_clearance(&self, via: &Via) -> Nm {
+        let ring = (via.diameter - via.drill) / 2;
+        self.clearance_of(via.net)
+            .max(self.rules.hole_clearance - ring)
     }
 
     /// The via that the router uses for this net.

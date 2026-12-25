@@ -121,13 +121,13 @@ fn via_bans(
         |c: CellIdx, v: u32| (0..grid.nl).for_each(|l| mark(via, c + l * plane, v));
     for pad in &board.pads {
         let v = pad.net.map_or(MULTI, |n| n.0);
-        let clr = pad_clearance(board, pad).max(clearance);
+        let clr = board.pad_clearance(pad).max(clearance);
         for c in grid.cells_near_pad(pad, clr + size.diameter / 2, 0) {
             all_layers(c, v);
         }
     }
     for s in existing_copper(board) {
-        let clr = board.clearance_of(s.net).max(clearance);
+        let clr = s.clearance.max(clearance);
         for (c, _) in grid.cells_near_stroke(&s, clr + size.diameter / 2, 0) {
             all_layers(c, s.net.0);
         }
@@ -199,7 +199,7 @@ fn track_bans(
     let plane = grid.nx * grid.ny;
     for pad in &board.pads {
         let v = pad.net.map_or(MULTI, |n| n.0);
-        let clr = pad_clearance(board, pad).max(clearance);
+        let clr = board.pad_clearance(pad).max(clearance);
         let keepout = grid.track_keepout(clr + width / 2);
         for &l in &pad.layers {
             for c in grid.cells_near_pad(pad, keepout, l.0 as u32) {
@@ -208,7 +208,7 @@ fn track_bans(
         }
     }
     for s in existing_copper(board) {
-        let clr = board.clearance_of(s.net).max(clearance);
+        let clr = s.clearance.max(clearance);
         let keepout = grid.track_keepout(clr + width / 2);
         for &l in &s.layers {
             for (c, _) in grid.cells_near_stroke(&s, keepout, l) {
@@ -230,11 +230,6 @@ fn track_bans(
             track[(i as CellIdx + l * plane) as usize] = MULTI;
         }
     }
-}
-
-fn pad_clearance(board: &Board, pad: &Pad) -> Nm {
-    pad.net
-        .map_or(board.rules.clearance, |n| board.clearance_of(n))
 }
 
 fn open_in(bans: &[(CellIdx, u32)], net: NetId, c: CellIdx) -> bool {
@@ -297,8 +292,8 @@ impl PadBans {
         // The grid and `via` keep the clearance of the obstacle's net, for the default
         // width. That is enough for a net unless it is wider or asks for more clearance
         // than some obstacle. `via` is for the smallest via of all nets.
-        let least = (board.pads.iter().map(|p| pad_clearance(board, p)))
-            .chain(existing_copper(board).map(|s| board.clearance_of(s.net)))
+        let least = (board.pads.iter().map(|p| board.pad_clearance(p)))
+            .chain(existing_copper(board).map(|s| s.clearance))
             .fold(r.clearance, Nm::min);
         let mut classes: Vec<RuleClass> = Vec::new();
         let mut class_of = HashMap::new();

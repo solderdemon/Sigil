@@ -28,6 +28,8 @@ export interface Pad {
   net: number | null;
   /** Diameter (nm) of the hole of a through-hole pad, if known (`.kicad_pcb`, not DSN). */
   drill?: number;
+  /** Room (nm) that the pad asks for itself; between two things the largest one counts. */
+  clearance?: number;
 }
 
 export interface Track { start: Point; end: Point; width: number; layer: number; net: number; }
@@ -52,6 +54,8 @@ export interface Keepout {
   vias?: boolean;
   /** A hole in the board: copper keeps the edge clearance from it. */
   cutout?: boolean;
+  /** A drilled hole without copper: `hole_clearance` counts, and at least this (nm; 0 = nothing of its own). */
+  hole?: number;
 }
 
 /** An area filled with copper of a net (a zone). */
@@ -64,6 +68,8 @@ export interface DesignRules {
   via_drill: number;
   edge_clearance?: number;
   hole_to_hole?: number;
+  /** Copper to the holes of other nets (nm); 0 = unknown, not checked. */
+  hole_clearance?: number;
   min_annular_ring?: number;
   plane_clearance?: number;
   thermal_gap?: number;

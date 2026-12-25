@@ -188,6 +188,7 @@ pub(super) fn footprints(
             width: 0,
             layers: Vec::new(),
             drill: 0,
+            clearance: 0,
         };
         // An escape may be narrower than the net's other tracks.
         let thinner = (w - t.width) / 2;
@@ -445,6 +446,7 @@ mod tests {
                     width: 0,
                     layers: Vec::new(),
                     drill: 0,
+                    clearance: 0,
                 };
                 let dist = 150_000 + rnd(250_000);
                 let near: std::collections::HashSet<CellIdx> = grid

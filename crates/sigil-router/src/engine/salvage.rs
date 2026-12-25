@@ -10,16 +10,28 @@ use super::{
     At, Router,
     congestion::Congestion,
     geometry::footprints,
+    missing,
     nets::{Found, NetState, install},
     options::RouteResult,
     search::Search,
-    shove::{Goal, Move, loose_ends},
+    shove::{Goal, Move, loose_ends, pieces},
     workers::Worker,
 };
 use crate::{CellIdx, RouteError, RoutingGrid, Stage, WavefrontSolver};
 
 /// Rounds over the nets that lost connections; stops earlier when a round gains nothing.
 const ROUNDS: usize = 4;
+
+/// Tries of [`Router::join_open`]: what the copper of other nets costs, and half the size (in
+/// cells) of the square around the loose end that is cleared before (`None` = nothing is).
+const TRIES: [(f32, Option<u32>); 6] = [
+    (50.0, None),
+    (50.0, Some(8)),
+    (15.0, None),
+    (30.0, Some(16)),
+    (15.0, Some(8)),
+    (15.0, Some(30)),
+];
 
 /// Centre-line and via cells of all nets, counted once per net: to find someone else's
 /// line (via) inside our track (via) footprint.
@@ -104,10 +116,10 @@ impl<S: WavefrontSolver> Router<S> {
             install(grid, board, cong, &mut nets[k], Some(kept));
             lost.push((k, reachable_open));
         }
-        let missing = |nets: &[NetState], lost: &[(usize, usize)]| -> usize {
+        let lacking = |nets: &[NetState], lost: &[(usize, usize)]| -> usize {
             lost.iter().map(|&(k, open)| nets[k].open - open).sum()
         };
-        let given_up = missing(nets, &lost);
+        let given_up = lacking(nets, &lost);
 
         cong.hard = true;
         cong.refresh_all(grid);
@@ -168,7 +180,7 @@ impl<S: WavefrontSolver> Router<S> {
         }
         cong.hard = false;
         cong.refresh_all(grid);
-        let around = missing(nets, &lost);
+        let around = lacking(nets, &lost);
         let goal = Goal {
             search_via: self.options.via_cost,
             via_value: self.options.via_cost as f64,
@@ -202,7 +214,7 @@ impl<S: WavefrontSolver> Router<S> {
                 break;
             }
         }
-        let left = missing(nets, &lost);
+        let left = lacking(nets, &lost);
         out.conflicts = lost
             .iter()
             .filter(|&&(k, open)| nets[k].open > open)
@@ -215,6 +227,59 @@ impl<S: WavefrontSolver> Router<S> {
             "conflicts salvaged"
         );
         Ok(())
+    }
+
+    /// Try the connections that are still open once more, on the routing as the clean-up left
+    /// it: with fewer vias and shorter tracks there is more room than when they were given up.
+    /// Returns whether any was joined.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn join_open(
+        &mut self,
+        grid: &mut RoutingGrid,
+        board: &Board,
+        nets: &mut [NetState],
+        cong: &mut Congestion,
+        workers: &mut [Worker],
+        out: &mut RouteResult,
+    ) -> Result<bool, RouteError> {
+        let open = |nets: &[NetState]| nets.iter().map(NetState::missing).sum::<usize>();
+        let before = open(nets);
+        if before == 0 || self.options.push_passes == 0 {
+            return Ok(false);
+        }
+        let planes = nets.iter().any(|n| n.planes > 0);
+        // Since the last one that was joined.
+        let mut failed = 0;
+        for pass in 0.. {
+            if failed == TRIES.len() || open(nets) == 0 || self.stopped {
+                break;
+            }
+            let (present, radius) = TRIES[pass % TRIES.len()];
+            let goal = Goal {
+                search_via: self.options.via_cost,
+                via_value: self.options.via_cost as f64,
+                present,
+                max_searches: 300,
+                max_nets: 60,
+                slack: 0.0,
+                max_missing: planes.then(|| missing(grid, board, nets).connections),
+            };
+            let mut moves = Vec::new();
+            for (k, net) in nets.iter().enumerate().filter(|(_, n)| n.missing() > 0) {
+                moves.extend(loose_ends(net).into_iter().map(|c| match radius {
+                    Some(r) => Move::Open(k, c, r),
+                    None => Move::Join(k, c),
+                }));
+            }
+            let at = (Stage::Pushing, self.options.push_passes + pass as u32);
+            let taken = self
+                .push_all(grid, board, nets, cong, workers, moves, goal, at, out)
+                .await?;
+            failed = if taken > 0 { 0 } else { failed + 1 };
+        }
+        let now = open(nets);
+        info!(before, now, "open connections tried again");
+        Ok(now < before)
     }
 }
 
@@ -238,6 +303,14 @@ pub(super) fn prune(net: &NetState, keep: impl Fn(usize) -> bool) -> Found {
         } else {
             found.open += 1;
         }
+    }
+    if found.paths.len() < net.paths.len() {
+        // Pads can touch each other: between them a path joins what is one piece without it.
+        let rest = NetState {
+            paths: found.paths.clone(),
+            ..net.clone()
+        };
+        found.open = found.open.min(pieces(&rest).len().saturating_sub(1));
     }
     found
 }

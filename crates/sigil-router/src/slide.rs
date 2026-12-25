@@ -523,6 +523,7 @@ mod tests {
             layers: vec![LayerId(layer)],
             net: Some(NetId(net)),
             drill: None,
+            clearance: None,
         }
     }
 

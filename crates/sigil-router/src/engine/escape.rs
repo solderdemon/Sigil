@@ -485,6 +485,9 @@ fn detour(
     let q = grid.pitch / FINE;
     let reach = (pad.max_reach() + DETOUR_REACH) / q;
     let at = |(x, y): (Nm, Nm)| Point::new(pad.at.x + x * q, pad.at.y + y * q);
+    // Many steps end in each cell.
+    let mut opened: HashMap<CellIdx, bool> = HashMap::new();
+    let mut open = |c| *opened.entry(c).or_insert_with(|| open(c));
     for &width in widths {
         let fits = |start: Point, end: Point| {
             let t = Track {
@@ -505,6 +508,8 @@ fn detour(
             best.insert(((0, 0), d), (0, None));
             heap.push(Reverse((0, (0, 0), d)));
         }
+        // Every step is asked for from up to eight directions.
+        let mut free: HashMap<State, bool> = HashMap::new();
         let mut visits = 0;
         while let Some(Reverse((cost, p, d))) = heap.pop() {
             if cost > best[&(p, d)].0 {
@@ -569,7 +574,11 @@ fn detour(
                 let step = if dx != 0 && dy != 0 { 14 } else { 10 };
                 let c = cost + step + if turn == 0 { 0 } else { 10 };
                 let seen = best.get(&(n, nd)).is_some_and(|b| b.0 <= c);
-                if !seen && fits(here, at(n)).is_some() {
+                let mut free = || {
+                    let known = free.entry((p, nd));
+                    *known.or_insert_with(|| fits(here, at(n)).is_some())
+                };
+                if !seen && free() {
                     best.insert((n, nd), (c, Some((p, d))));
                     heap.push(Reverse((c, n, nd)));
                 }

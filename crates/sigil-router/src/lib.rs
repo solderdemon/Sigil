@@ -26,6 +26,7 @@ pub mod solver;
 pub mod spokes;
 pub mod sweep;
 pub mod vias;
+mod view;
 pub mod widen;
 pub mod window;
 

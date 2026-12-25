@@ -24,7 +24,7 @@ use crate::{
 
 /// Tolerance for chaining `Edge.Cuts` line/arc endpoints (10 µm).
 const CHAIN_TOL: Nm = 10_000;
-/// Segments used to approximate circles on `Edge.Cuts` or `np_thru_hole` cutouts.
+/// Segments used to approximate circles on `Edge.Cuts`.
 const CIRCLE_SEGS: usize = 32;
 /// Segments used to approximate an arc on `Edge.Cuts`.
 const ARC_SEGS: usize = 16;
@@ -286,9 +286,13 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
     let mut zone_clearances: Option<Nm> = None;
     let mut zone_thermal_gaps: Option<Nm> = None;
 
+    let mask_margin = root
+        .child("setup")
+        .and_then(|s| length(s, "pad_to_mask_clearance"));
     for fp in root.children("footprint").chain(root.children("module")) {
         parse_footprint(
             fp,
+            mask_margin,
             &layer_map,
             &mut nets,
             &mut edge_cuts,
@@ -309,6 +313,7 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
         tracks: true,
         vias: true,
         cutout: false,
+        hole: None,
     };
 
     for seg in root.children("segment") {
@@ -480,6 +485,7 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
                     tracks: true,
                     vias: true,
                     cutout: true,
+                    hole: None,
                 });
             }
         }
@@ -572,6 +578,7 @@ fn apply_custom_net_classes(root: &Sexpr, nets: &NetTable, board: &mut Board) {
 #[allow(clippy::too_many_arguments)]
 fn parse_footprint(
     fp: &Sexpr,
+    mask_margin: Option<Nm>,
     layer_map: &LayerMap,
     nets: &mut NetTable,
     edge_cuts: &mut EdgeCuts,
@@ -624,19 +631,28 @@ fn parse_footprint(
         let at = to_board((px, py));
 
         if pad_type == "np_thru_hole" {
-            if let Some(drill) = pad
-                .child("drill")
-                .and_then(|d| num(d, 0))
-                .filter(|&v| v > 0.0)
-            {
+            if let Some((w, h)) = pad.child("drill").and_then(drill_size) {
+                // A slot is a line with round ends.
+                let half = (w.max(h) - w.min(h)) / 2.0;
+                let axis = if w > h { (half, 0.0) } else { (0.0, half) };
+                let (dx, dy) = rotate_kicad(axis, pa);
+                let (dx, dy) = (mm(dx), mm(dy));
                 board.keepouts.push(Keepout {
-                    outline: circle_polygon(at, mm(drill / 2.0), CIRCLE_SEGS),
+                    outline: if half > 0.0 {
+                        vec![
+                            Point::new(at.x - dx, at.y - dy),
+                            Point::new(at.x + dx, at.y + dy),
+                        ]
+                    } else {
+                        vec![at]
+                    },
                     holes: Vec::new(),
-                    grow: 0,
+                    grow: mm(w.min(h) / 2.0),
                     layers: Vec::new(),
                     tracks: true,
                     vias: true,
-                    cutout: true,
+                    cutout: false,
+                    hole: Some(own_clearance(pad, fp).unwrap_or(0).max(0)),
                 });
             }
             continue;
@@ -684,6 +700,7 @@ fn parse_footprint(
             } else {
                 None
             },
+            clearance: pad_room(pad, fp, mask_margin),
         });
     }
 
@@ -712,17 +729,47 @@ fn parse_footprint(
     );
 }
 
+/// The length in the child `name` of `node`, in mm there.
+fn length(node: &Sexpr, name: &str) -> Option<Nm> {
+    node.child(name).and_then(|c| num(c, 0)).map(mm)
+}
+
+/// The clearance of a pad, or that of its footprint.
+fn own_clearance(pad: &Sexpr, footprint: &Sexpr) -> Option<Nm> {
+    length(pad, "clearance").or_else(|| length(footprint, "clearance"))
+}
+
+/// The room that a pad asks for itself: its own clearance or that of its footprint, and at least
+/// the opening in the solder mask, where a track of another net would lie bare.
+///
+/// KiCad also takes a clearance here that is *smaller* than that of the nets. The model has only
+/// more ([`Pad::clearance`]), so such a pad keeps what the nets ask for.
+fn pad_room(pad: &Sexpr, footprint: &Sexpr, mask_margin: Option<Nm>) -> Option<Nm> {
+    let own = |name| length(pad, name).or_else(|| length(footprint, name));
+    let open = pad
+        .child("layers")
+        .is_some_and(|l| l.atoms().any(|n| n.ends_with(".Mask")));
+    let margin = own("solder_mask_margin").or(mask_margin).filter(|_| open);
+    own_clearance(pad, footprint).max(margin).filter(|&c| c > 0)
+}
+
 /// `(drill D)`, `(drill D (offset …))` or `(drill oval W H)`: the hole's diameter, the larger
 /// side of a slot (conservative for hole spacing).
 /// TODO(phase 2): slot shapes. The pad's position is the hole; [`pad_shape`] knows its offset.
 fn drill_diameter(node: &Sexpr) -> Option<Nm> {
-    let (first, second) = if node.atom(0) == Some("oval") {
-        (num(node, 1), num(node, 2))
+    drill_size(node).map(|(w, h)| mm(w.max(h)))
+}
+
+/// Width and height of a hole, in mm.
+fn drill_size(node: &Sexpr) -> Option<(f64, f64)> {
+    let (w, h) = if node.atom(0) == Some("oval") {
+        let w = num(node, 1)?;
+        (w, num(node, 2).unwrap_or(w))
     } else {
-        (num(node, 0), None)
+        let d = num(node, 0)?;
+        (d, d)
     };
-    let d = first?.max(second.unwrap_or(0.0));
-    (d > 0.0).then(|| mm(d))
+    (w > 0.0 && h > 0.0).then_some((w, h))
 }
 
 /// `offset`: of the copper from the pad's position, in the pad's own axes.
@@ -844,6 +891,7 @@ fn parse_zone(
                 tracks,
                 vias,
                 cutout: false,
+                hole: None,
             });
         }
         if no_pour {
@@ -1100,7 +1148,8 @@ fn points_bbox(pts: &[Point]) -> Option<Rect> {
 /// Apply design rules from a KiCad project file (`.kicad_pro`, JSON) onto `board`.
 ///
 /// Reads `board.design_settings.rules` (`min_track_width`, `min_copper_edge_clearance`,
-/// `min_hole_clearance`, `min_via_annular_width`) when present and positive.
+/// `min_hole_clearance`, `min_hole_to_hole`, `min_via_annular_width`) when present and positive.
+/// The net classes are [`apply_net_classes`].
 pub fn apply_kicad_pro(board: &mut Board, src: &str) -> Result<(), IoError> {
     let doc: serde_json::Value = serde_json::from_str(src)?;
     let Some(rules) = doc
@@ -1122,12 +1171,173 @@ pub fn apply_kicad_pro(board: &mut Board, src: &str) -> Result<(), IoError> {
         board.rules.edge_clearance = c;
     }
     if let Some(h) = pos_mm("min_hole_clearance") {
+        board.rules.hole_clearance = h;
+    }
+    if let Some(h) = pos_mm("min_hole_to_hole") {
         board.rules.hole_to_hole = h;
     }
     if let Some(a) = pos_mm("min_via_annular_width") {
         board.rules.min_annular_ring = a;
     }
     Ok(())
+}
+
+/// Apply the net classes of a KiCad project file (`.kicad_pro`, JSON; KiCad 6 and later keep them
+/// there) onto a `board` read from the `.kicad_pcb`: the `Default` class becomes the rules of
+/// the board, other classes those of their nets. No class goes below the board's minimum.
+///
+/// Not for a board from a DSN: that brings its classes itself, and they may have been edited.
+pub fn apply_net_classes(board: &mut Board, src: &str) -> Result<(), IoError> {
+    let doc: serde_json::Value = serde_json::from_str(src)?;
+    let settings = &doc["net_settings"];
+    let limits = &doc["board"]["design_settings"]["rules"];
+    let length = |c: &serde_json::Value, key: &str, least: &str| -> Option<Nm> {
+        let v = c[key].as_f64().filter(|v| v.is_finite() && *v > 0.0)?;
+        Some(mm(v.max(limits[least].as_f64().unwrap_or(0.0))))
+    };
+    let mut classes: Vec<ProjectClass> = settings["classes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            Some(ProjectClass {
+                name: c["name"].as_str()?,
+                priority: c["priority"].as_i64().unwrap_or(0),
+                clearance: length(c, "clearance", "min_clearance"),
+                track_width: length(c, "track_width", "min_track_width"),
+                via_diameter: length(c, "via_diameter", "min_via_diameter"),
+                via_drill: length(c, "via_drill", "min_through_hole_diameter"),
+            })
+        })
+        .collect();
+    classes.sort_by_key(|c| c.priority);
+    if let Some(c) = classes.iter().find(|c| c.name == "Default") {
+        let r = &mut board.rules;
+        r.clearance = c.clearance.unwrap_or(r.clearance);
+        r.track_width = c.track_width.unwrap_or(r.track_width);
+        r.via_diameter = c.via_diameter.unwrap_or(r.via_diameter);
+        r.via_drill = c.via_drill.unwrap_or(r.via_drill);
+    }
+    let patterns: Vec<(&str, &str)> = settings["netclass_patterns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((p["pattern"].as_str()?, p["netclass"].as_str()?)))
+        .collect();
+    let rules = board.rules.clone();
+    for net in &mut board.nets {
+        // One name, or a list of them.
+        let given = &settings["netclass_assignments"][&net.name];
+        let by_name = given.as_array().into_iter().flatten().chain([given]);
+        let by_pattern = (patterns.iter())
+            .filter(|(p, _)| matches(p.as_bytes(), net.name.as_bytes()))
+            .map(|&(_, class)| class);
+        let names: Vec<&str> = (by_name.filter_map(|n| n.as_str()))
+            .chain(by_pattern)
+            .collect();
+        // Of several classes the first one that has the value.
+        let own: Vec<&ProjectClass> = (classes.iter())
+            .filter(|c| c.name != "Default" && names.contains(&c.name))
+            .collect();
+        let clearance = own.iter().find_map(|c| c.clearance);
+        let track_width = own.iter().find_map(|c| c.track_width);
+        let via = ViaSize {
+            diameter: (own.iter().find_map(|c| c.via_diameter)).unwrap_or(rules.via_diameter),
+            drill: (own.iter().find_map(|c| c.via_drill)).unwrap_or(rules.via_drill),
+        };
+        // Nets of no class keep what an old board file says.
+        if !own.is_empty() {
+            net.clearance = clearance.filter(|&c| c != rules.clearance);
+            net.track_width = track_width.filter(|&w| w != rules.track_width);
+            net.via = (via != rules.via()).then_some(via);
+        }
+    }
+    Ok(())
+}
+
+/// A net class of a `.kicad_pro`.
+struct ProjectClass<'a> {
+    name: &'a str,
+    /// The smaller one goes first.
+    priority: i64,
+    clearance: Option<Nm>,
+    track_width: Option<Nm>,
+    via_diameter: Option<Nm>,
+    via_drill: Option<Nm>,
+}
+
+/// Does `name` match `pattern` with `*` (anything) and `?` (one character)?
+fn matches(pattern: &[u8], name: &[u8]) -> bool {
+    match (pattern.split_first(), name.split_first()) {
+        (None, None) => true,
+        (Some((b'*', rest)), _) => {
+            matches(rest, name) || (!name.is_empty() && matches(pattern, &name[1..]))
+        }
+        (Some((b'?', p)), Some((_, n))) => matches(p, n),
+        (Some((a, p)), Some((b, n))) if a == b => matches(p, n),
+        _ => false,
+    }
+}
+
+/// Give the pads of `board`, read from a DSN, what only the `.kicad_pcb` it was exported from says
+/// about them: their clearance and their drill. Pads are found by where they are. Returns how
+/// many were found.
+///
+/// Holes without copper get their real size: KiCad writes them to a DSN as keep-outs that already
+/// contain the hole clearance, and a router would add its own to that.
+pub fn add_pad_rules(board: &mut Board, kicad: &Board) -> usize {
+    const NEAR: Nm = 2_000;
+    let cell = |p: Point| (p.x.div_euclid(NEAR), p.y.div_euclid(NEAR));
+    let mut at: HashMap<(Nm, Nm), Vec<&Pad>> = HashMap::new();
+    for p in &kicad.pads {
+        at.entry(cell(p.at)).or_default().push(p);
+    }
+    let mut found = 0;
+    for pad in &mut board.pads {
+        let (x, y) = cell(pad.at);
+        let near = (y - 1..=y + 1)
+            .flat_map(|y| (x - 1..=x + 1).map(move |x| (x, y)))
+            .filter_map(|c| at.get(&c))
+            .flatten()
+            .find(|o| {
+                (o.at.x - pad.at.x).abs() <= NEAR
+                    && (o.at.y - pad.at.y).abs() <= NEAR
+                    && o.layers.iter().any(|l| pad.layers.contains(l))
+            });
+        if let Some(o) = near {
+            pad.clearance = o.clearance;
+            pad.drill = o.drill;
+            found += 1;
+        }
+    }
+    let centre = |k: &Keepout| {
+        let b = k.bbox()?;
+        Some(Point::new((b.min.x + b.max.x) / 2, (b.min.y + b.max.y) / 2))
+    };
+    // Mounting holes with copper but without a net are keep-outs in a DSN, too.
+    let mounting = |p: &&Pad| p.net.is_none() && p.drill.is_some();
+    let mounting = kicad.pads.iter().filter(mounting).map(|p| Keepout {
+        outline: vec![p.at],
+        holes: Vec::new(),
+        grow: p.max_reach(),
+        layers: Vec::new(),
+        tracks: true,
+        vias: true,
+        cutout: false,
+        hole: Some(kicad.pad_clearance(p)),
+    });
+    let holes: Vec<_> = (kicad.keepouts.iter().filter(|k| k.hole.is_some()).cloned())
+        .chain(mounting)
+        .filter_map(|k| Some((centre(&k)?, k)))
+        .collect();
+    for k in board.keepouts.iter_mut().filter(|k| k.outline.len() == 1) {
+        let at = k.outline[0];
+        let near = |c: Point| (c.x - at.x).abs() <= NEAR && (c.y - at.y).abs() <= NEAR;
+        if let Some((_, hole)) = holes.iter().find(|(c, _)| near(*c)) {
+            (k.outline, k.grow, k.hole) = (hole.outline.clone(), hole.grow, hole.hole);
+        }
+    }
+    found
 }
 
 /// Write routed `tracks` and `vias` into an existing `.kicad_pcb` source string, inserting
@@ -1415,8 +1625,11 @@ mod tests {
 
         // 3 keep-outs: 1 track keepout zone + 1 Edge.Cuts hole + 1 NPTH hole.
         assert_eq!(b.keepouts.len(), 3);
-        assert_eq!(b.keepouts.iter().filter(|k| k.cutout).count(), 2);
-        let track_ko = b.keepouts.iter().find(|k| !k.cutout).unwrap();
+        assert_eq!(b.keepouts.iter().filter(|k| k.cutout).count(), 1);
+        assert_eq!(b.keepouts.iter().filter(|k| k.hole.is_some()).count(), 1);
+        let track_ko = (b.keepouts.iter())
+            .find(|k| !k.cutout && k.hole.is_none())
+            .unwrap();
         assert!(track_ko.tracks && !track_ko.vias);
         assert_eq!(track_ko.layers, vec![LayerId(0), LayerId(2)]);
     }
@@ -1552,6 +1765,7 @@ mod tests {
                         "min_track_width": 0.127,
                         "min_copper_edge_clearance": 0.5,
                         "min_hole_clearance": 0.3,
+                        "min_hole_to_hole": 0.35,
                         "min_via_annular_width": 0.125
                     }
                 }
@@ -1560,8 +1774,109 @@ mod tests {
         apply_kicad_pro(&mut board, pro).unwrap();
         assert_eq!(board.rules.min_track_width, Some(mm(0.127)));
         assert_eq!(board.rules.edge_clearance, mm(0.5));
-        assert_eq!(board.rules.hole_to_hole, mm(0.3));
+        assert_eq!(board.rules.hole_clearance, mm(0.3));
+        assert_eq!(board.rules.hole_to_hole, mm(0.35));
         assert_eq!(board.rules.min_annular_ring, mm(0.125));
+    }
+
+    /// Default class = rules of the board, not below its minimum; other classes by name or
+    /// pattern, the first by priority that has the value.
+    #[test]
+    fn net_classes_of_the_project_file() {
+        let outline = Rect::new(Point::new(0, 0), Point::new(mm(10.0), mm(10.0)));
+        let mut b = Board::with_signal_layers(outline, 2);
+        b.nets = (1..)
+            .zip(["GND", "/bus/D0", "/bus/D1", "X"])
+            .map(|(i, name)| Net::new(NetId(i), name))
+            .collect();
+        apply_net_classes(
+            &mut b,
+            r#"{
+            "board": {"design_settings": {"rules": {"min_clearance": 0.15}}},
+            "net_settings": {
+                "classes": [
+                    {"name": "Default", "priority": 2147483647, "clearance": 0.1,
+                     "track_width": 0.25, "via_diameter": 0.7, "via_drill": 0.4},
+                    {"name": "Bus", "priority": 1, "clearance": 0.3, "track_width": 0.12},
+                    {"name": "Power", "priority": 0, "track_width": 0.5, "via_diameter": 0.9}
+                ],
+                "netclass_assignments": {"GND": "Power", "/bus/D1": ["Bus", "Power"]},
+                "netclass_patterns": [{"netclass": "Bus", "pattern": "/bus/D?"},
+                                      {"netclass": "Bus", "pattern": "*Z"}]
+            }}"#,
+        )
+        .unwrap();
+        assert_eq!(b.rules.clearance, mm(0.15));
+        assert_eq!(b.rules.track_width, mm(0.25));
+        let of = |n| (b.track_width_of(NetId(n)), b.clearance_of(NetId(n)));
+        assert_eq!(of(1), (mm(0.5), mm(0.15)));
+        assert_eq!(of(2), (mm(0.12), mm(0.3)));
+        assert_eq!(of(3), (mm(0.5), mm(0.3)));
+        assert_eq!(of(4), (mm(0.25), mm(0.15)));
+        let wide = ViaSize {
+            diameter: mm(0.9),
+            drill: mm(0.4),
+        };
+        assert_eq!(
+            (b.via_of(NetId(1)), b.via_of(NetId(2))),
+            (wide, b.rules.via())
+        );
+    }
+
+    /// A pad's own clearance goes before that of its footprint; the solder mask opening counts
+    /// where there is one; a DSN's pads get both, and the drill, by position.
+    #[test]
+    fn room_that_pads_ask_for() {
+        let src = r#"(kicad_pcb
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (setup (pad_to_mask_clearance 0.05))
+            (footprint "a" (at 10 10) (clearance 0.4) (property "Reference" "U1")
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "A") (clearance 2.5))
+                (pad "2" smd rect (at 3 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "B"))
+                (pad "3" smd rect (at 6 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "C") (solder_mask_margin 1)))
+            (footprint "b" (at 10 20) (property "Reference" "U2")
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask") (net "A"))
+                (pad "2" thru_hole circle (at 3 0) (size 1 1) (drill 0.8) (layers "*.Cu") (net "B"))
+                (pad "" np_thru_hole circle (at 6 0) (size 2 2) (drill 2) (layers "*.Cu"))
+                (pad "" np_thru_hole oval (at 9 0 90) (size 2 1) (drill oval 2 1) (layers "*.Cu") (clearance 0.3)))
+        )"#;
+        let mut b = from_str(src).unwrap();
+        let rooms: Vec<_> = b.pads.iter().map(|p| p.clearance).collect();
+        let want = [Some(2.5), Some(0.4), Some(1.0), Some(0.05), None];
+        assert_eq!(rooms, want.map(|c| c.map(mm)));
+
+        let mut dsn = b.clone();
+        for p in &mut dsn.pads {
+            (p.clearance, p.drill, p.at.x) = (None, None, p.at.x + 900);
+        }
+        dsn.pads[0].at.x += mm(0.1);
+        assert_eq!(add_pad_rules(&mut dsn, &b), 4);
+        assert_eq!(dsn.pads[0].clearance, None);
+        assert_eq!(dsn.pads[1].clearance, Some(mm(0.4)));
+        assert_eq!(dsn.pads[4].drill, Some(mm(0.8)));
+        // 0.25 mm to a hole with a ring of 0.1 mm.
+        dsn.rules.hole_clearance = mm(0.25);
+        dsn.rules.clearance = mm(0.1);
+        assert_eq!(dsn.pad_clearance(&dsn.pads[4]), mm(0.15));
+
+        // Tracks may come up to the hole clearance to a hole without copper, also when the DSN has it in
+        // the size of the hole. A slot is as long as it is.
+        dsn.keepouts.iter_mut().for_each(|k| {
+            k.outline.truncate(1);
+            (k.grow, k.hole) = (k.grow + mm(0.25), None);
+        });
+        dsn.keepouts[1].outline[0].y -= mm(0.5);
+        add_pad_rules(&mut dsn, &b);
+        b.rules = dsn.rules.clone();
+        assert_eq!(dsn.keepouts, b.keepouts);
+        let room = |k: &Keepout, x, y| {
+            let p = Point::new(mm(x), mm(y));
+            k.distance(p, p) as Nm - k.clearance(&b.rules)
+        };
+        assert_eq!(room(&b.keepouts[0], 16.0, 21.5), mm(0.25));
+        // This one asks for more itself.
+        assert_eq!(room(&b.keepouts[1], 19.0, 21.5), mm(0.2));
+        assert_eq!(room(&b.keepouts[1], 20.0, 20.0), mm(0.2));
     }
 
     #[test]

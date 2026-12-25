@@ -25,6 +25,7 @@ fn pad(x: f64, y: f64, net: u32, layer: u8) -> Pad {
         layers: vec![LayerId(layer)],
         net: Some(NetId(net)),
         drill: None,
+        clearance: None,
     }
 }
 
@@ -278,6 +279,7 @@ fn keepout(x: (f64, f64), y: (f64, f64), layers: Vec<LayerId>) -> sigil_core::Ke
         tracks: true,
         vias: true,
         cutout: false,
+        hole: None,
     }
 }
 
@@ -447,6 +449,7 @@ fn wide_tracks_and_vias_keep_clear_of_pads() {
         layers,
         net: Some(NetId(net)),
         drill: None,
+        clearance: None,
     };
     let both = || vec![LayerId(0), LayerId(1)];
     b.pads = vec![
@@ -1043,6 +1046,7 @@ fn vias_keep_off_known_pad_holes() {
     let through = Pad {
         layers: vec![LayerId(0), LayerId(1)],
         drill: Some(mm(0.4)),
+        clearance: None,
         ..pad(10.0, 10.0, 1, 0)
     };
     b.pads = vec![through.clone(), pad(2.0, 10.0, 1, 0)];
@@ -1689,4 +1693,103 @@ fn a_finer_grid_reaches_through_a_narrow_gap() {
         assert_drc_clean(&b, &res);
     }
     assert!(needed > 0 && needed < 8, "{needed} gaps between the lines");
+}
+
+/// Pads that ask for more room than their nets, and holes that ask for more than the ring of a via
+/// gives: the router keeps both, the DRC sees both, and vias come out as big as they were asked for.
+#[test]
+fn room_of_pads_and_holes() {
+    let mut b = board(2);
+    b.nets = (1..=3)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    let mut wide = pad(10.0, 10.0, 3, 0);
+    wide.clearance = Some(mm(1.5));
+    b.pads = vec![
+        pad(4.0, 10.0, 1, 0),
+        pad(16.0, 10.0, 1, 0),
+        // Has to change the layer.
+        pad(7.0, 4.0, 2, 0),
+        pad(7.0, 16.0, 2, 1),
+        wide,
+    ];
+    b.rules.clearance = mm(0.15);
+    b.rules.via_diameter = mm(0.5);
+    b.rules.via_drill = mm(0.3);
+    let short = route(&b, RouteOptions::default());
+    b.rules.hole_clearance = mm(0.3);
+    let res = route(&b, RouteOptions::default());
+    assert!(res.failed.is_empty() && !res.vias.is_empty());
+    assert!(res.vias.iter().all(|v| v.diameter == mm(0.5)));
+    assert_drc_clean(&b, &res);
+
+    // The DRC does look at it.
+    let mut near = b.clone();
+    near.pads[4].clearance = None;
+    near.rules.hole_clearance = 0;
+    assert_drc_clean(&near, &short);
+    near.vias = vec![sigil_core::Via {
+        at: Point::new(mm(3.09), mm(10.0)),
+        diameter: mm(0.5),
+        drill: mm(0.3),
+        from: LayerId(0),
+        to: LayerId(1),
+        net: NetId(2),
+    }];
+    let clean = |b: &Board| drc::check(b).violations.is_empty();
+    assert!(clean(&near));
+    near.rules.hole_clearance = mm(0.3);
+    assert!(!clean(&near), "0.26 mm from the hole to the pad");
+}
+
+/// Two contacts that ask for more room than there is between them can still be reached.
+#[test]
+fn pads_closer_than_they_ask_for_are_reached() {
+    let mut b = board(1);
+    b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+    b.pads = vec![
+        pad(8.0, 10.0, 1, 0),
+        pad(10.0, 10.0, 2, 0),
+        pad(2.0, 10.0, 1, 0),
+        pad(18.0, 10.0, 2, 0),
+    ];
+    for p in &mut b.pads[..2] {
+        p.clearance = Some(mm(2.5));
+    }
+    let res = route(&b, RouteOptions::default());
+    assert_eq!(res.routed.len(), 2);
+}
+
+/// Three tracks through a gap for two: with a lower minimum on the board they are laid narrower,
+/// and have the width of the class again where there is room.
+#[test]
+fn narrower_tracks_where_room_is_missing() {
+    let mut b = board(1);
+    b.nets = (1..=3)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    for n in 1..=3 {
+        let x = 7.0 + n as f64 * 1.5;
+        b.pads.push(pad(x, 3.0, n, 0));
+        b.pads.push(pad(x, 17.0, n, 0));
+    }
+    let (wide, gap) = (mm(0.5), mm(0.2));
+    (b.rules.track_width, b.rules.clearance) = (wide, gap);
+    // Between tracks of 0.5 mm there is room for two, of 0.4 mm for three.
+    let half = (3 * mm(0.4) + 4 * gap + mm(0.28)) as f64 / 2e6;
+    b.keepouts = vec![
+        keepout((0.0, 10.0 - half), (8.0, 12.0), vec![LayerId(0)]),
+        keepout((10.0 + half, 20.0), (8.0, 12.0), vec![LayerId(0)]),
+    ];
+    let res = route(&b, RouteOptions::default());
+    assert_eq!(res.failed.len(), 1);
+    assert!(res.tracks.iter().all(|t| t.width == wide));
+
+    b.rules.min_track_width = Some(mm(0.3));
+    let res = route(&b, RouteOptions::default());
+    assert!(res.failed.is_empty(), "{:?}", res.failed);
+    assert_drc_clean(&b, &res);
+    let widths: Vec<_> = res.tracks.iter().map(|t| t.width).collect();
+    assert!(widths.contains(&mm(0.4)) && widths.contains(&wide));
+    assert!(widths.iter().all(|&w| w >= mm(0.4)));
 }

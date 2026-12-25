@@ -483,6 +483,7 @@ impl<'a> Section<'a> {
             layers: vec![layer],
             net: Some(self.nets[net]),
             drill: None,
+            clearance: None,
         }
     }
 
@@ -1034,6 +1035,7 @@ mod tests {
             layers: vec![LayerId(0)],
             net: net.map(NetId),
             drill: None,
+            clearance: None,
         }
     }
 
