@@ -37,7 +37,7 @@ It does not take a win on every board; the losses are published with the rest.
 - [x] Fix what the exam shows as lost, judged on holdout, **in at most two rounds** (one was used); what is left then is a known limit
 - [ ] Not done, known limit. Speed: with 8 threads 28 % of the clean-up is waiting for the slowest move of a group
 - [x] Exam again, table of results in the README
-- [ ] Commit, tag and publish 0.1 (waits for the owner)
+- [x] Commit, tag and publish 0.1: binaries from `.github/workflows/release.yml`
 
 Measured: quality is met on 15 of 16 boards (11 complete against 1), speed is met (median 50 s against 120 s). **Vias and length cannot be judged**:
 no board was completed by both. Several seeds were run on Corne and Ferris only, not in the exam.
@@ -995,3 +995,7 @@ Order matters: each step unblocks the next.
   KiCad board: the 172 boards that finish within 20 s route as before the hole fix; boards cut by the limit vary (unconnected 800 → 820 dev, 883 → 893 holdout).
   Left as known limits: dense boards (Glasgow 56, ULX3S 111 open), copper drawn in footprints without a net is not seen, `escape::detours` takes up to 10 s per
   grid on big coarse boards without KiCad rules (was 28 s), and the limit is overrun by up to 20 s when a second route follows (Corne).
+- 2026-12-25 — Release 0.1.0. A tag `v*` builds the command line for macOS, Windows and Linux into a draft release. First tests on Windows: everything but
+  the GPU passes. `gpu_grid_paths_with_deltas_and_slot_reuse_equal_cpu` ends there with an access violation, with one test thread as well; the other
+  parity tests pass. Whether that is the software adapter of the runner or our use of DX12 is open: it takes a Windows machine with a GPU.
+  Until then the Windows binary is built without the GPU.

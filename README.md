@@ -94,7 +94,7 @@ Full history: [progress table](examples/boards/solderdemon/README.md#sigil-progr
 ## Quick start
 
 Ready-made command-line binaries for macOS, Windows and Linux are on the [releases page](https://github.com/solderdemon/Sigil/releases); with one of
-them, `sigil` takes the place of `cargo run --release -p sigil-cli --` below. They are not signed: on macOS, run
+them, `sigil` takes the place of `cargo run --release -p sigil-cli --` below. The one for Windows has no GPU backend. They are not signed: on macOS, run
 `xattr -d com.apple.quarantine sigil` once after a download with the browser.
 
 ```bash
