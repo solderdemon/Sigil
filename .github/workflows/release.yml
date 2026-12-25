@@ -43,7 +43,7 @@ jobs:
         run: |
           bin=$(ls target/${{ matrix.target }}/release/sigil{,.exe} 2>/dev/null | head -1)
           "$bin" --version
-          "$bin" route examples/boards/solderdemon/z80.dsn -o z80.ses -b cpu | tee route.txt
+          "$bin" route examples/boards/solderdemon/z80.dsn -o z80.ses -b cpu 2>&1 | tee route.txt
           grep -q "DRC: 0 violations (0 shorts), 0 unconnected" route.txt
       - name: Pack
         run: |
