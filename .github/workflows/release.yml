@@ -1,0 +1,77 @@
+# Command-line binaries. A tag `v*` puts them into a draft release, to be checked and published by hand;
+# started by hand it only builds and tests them.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x86_64 }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, name: windows-x86_64 }
+          # The oldest one there is, so that the binary runs with older versions of glibc.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x86_64 }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: The tag is the version of the workspace
+        if: github.ref_type == 'tag'
+        run: grep -qx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: cargo test
+        if: matrix.name != 'macos-x86_64'
+      - run: cargo build --release --locked -p sigil-cli --target ${{ matrix.target }}
+      - name: Route a real board with it
+        if: matrix.name != 'macos-x86_64'
+        run: |
+          bin=$(ls target/${{ matrix.target }}/release/sigil{,.exe} 2>/dev/null | head -1)
+          "$bin" --version
+          "$bin" route examples/boards/solderdemon/z80.dsn -o z80.ses -b cpu | tee route.txt
+          grep -q "DRC: 0 violations (0 shorts), 0 unconnected" route.txt
+      - name: Pack
+        run: |
+          dir=sigil-${{ matrix.name }}
+          mkdir "$dir"
+          cp target/${{ matrix.target }}/release/sigil "$dir/" || cp target/${{ matrix.target }}/release/sigil.exe "$dir/"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$dir/"
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$dir.zip" "$dir"; else tar czf "$dir.tar.gz" "$dir"; fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sigil-${{ matrix.name }}
+          path: |
+            sigil-*.tar.gz
+            sigil-*.zip
+          if-no-files-found: error
+
+  draft:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - run: sha256sum sigil-* > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" sigil-* SHA256SUMS --draft --verify-tag --title "Sigil ${GITHUB_REF_NAME#v}" --notes "Draft"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
