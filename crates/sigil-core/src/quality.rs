@@ -150,7 +150,7 @@ pub struct Comparison {
 
 /// Score `result` against `reference` (both from [`measure`]).
 pub fn compare(result: &Metrics, reference: &Metrics, limits: Thresholds) -> Comparison {
-    let ratio = |a: f64, b: f64| (b > 0.0).then(|| a / b);
+    let ratio = |a: f64, b: f64| (b > 0.0).then_some(a / b);
     let vias_ratio = ratio(result.vias as f64, reference.vias as f64);
     let length_ratio = ratio(result.length as f64, reference.length as f64);
     let bends_ratio = ratio(result.bends as f64, reference.bends as f64);
