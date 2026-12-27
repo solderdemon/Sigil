@@ -181,6 +181,22 @@ impl<S: WavefrontSolver> Router<S> {
         if left == 0 {
             return Ok(out);
         }
+        // The last stages do not ask, so the time may be up without a sign of it.
+        let progress = Progress {
+            stage: Stage::Salvage,
+            pass: 0,
+            done: 0,
+            total: left,
+            open: left,
+            conflicts: out.conflicts,
+            vias: out.vias.len(),
+        };
+        if (self.watch.as_mut()).is_some_and(|watch| watch(&progress).is_break()) {
+            return Ok(RouteResult {
+                stopped: true,
+                ..out
+            });
+        }
         info!(
             left,
             width = narrow.rules.track_width,

@@ -82,6 +82,9 @@ pub fn existing_copper(board: &Board) -> impl Iterator<Item = Stroke> + '_ {
     tracks.chain(vias)
 }
 
+/// Side of the blocks of cells that are looked at together where a distance is slow to find.
+const BLOCK: usize = 16;
+
 impl RoutingGrid {
     pub fn new(area: Rect, pitch: Nm, layers: u32) -> Result<Self, RouteError> {
         if pitch <= 0 {
@@ -278,12 +281,43 @@ impl RoutingGrid {
         let Some(r) = k.bbox() else {
             return Vec::new();
         };
-        self.cells_in_rect(r.inflate(dist), layer)
-            .filter(|&c| {
-                let p = self.center_of(c).0;
-                k.distance(p, p) < dist as f64
-            })
-            .collect()
+        let cells: Vec<CellIdx> = self.cells_in_rect(r.inflate(dist), layer).collect();
+        let (Some(&first), Some(&last)) = (cells.first(), cells.last()) else {
+            return cells;
+        };
+        // A block at a time: most are wholly in the area or wholly away from it, which the
+        // distance of the middle tells.
+        let distance = |p: Point| k.distance(p, p);
+        let ((x0, y0, _), (x1, y1, _)) = (self.coords(first), self.coords(last));
+        let columns = (x1 - x0) as usize / BLOCK + 1;
+        let mut blocks: Vec<Option<Option<bool>>> =
+            vec![None; columns * ((y1 - y0) as usize / BLOCK + 1)];
+        let mut near = |c: CellIdx| {
+            let (x, y, _) = self.coords(c);
+            let (bx, by) = ((x - x0) as usize / BLOCK, (y - y0) as usize / BLOCK);
+            let whole = *blocks[by * columns + bx].get_or_insert_with(|| {
+                let from = (x0 + (bx * BLOCK) as u32, y0 + (by * BLOCK) as u32);
+                let to = (
+                    (from.0 + BLOCK as u32 - 1).min(x1),
+                    (from.1 + BLOCK as u32 - 1).min(y1),
+                );
+                let (middle, reach) = self.block(from, to);
+                let d = distance(middle);
+                (((d - dist as f64).abs()) > reach).then_some(d < dist as f64)
+            });
+            whole.unwrap_or_else(|| distance(self.center_of(c).0) < dist as f64)
+        };
+        cells.into_iter().filter(|&c| near(c)).collect()
+    }
+
+    /// The middle of a block of cells and how far its cells are from that, with a bit for
+    /// rounding.
+    fn block(&self, from: (u32, u32), to: (u32, u32)) -> (Point, f64) {
+        let a = self.center_of(self.idx(from.0, from.1, 0)).0;
+        let b = self.center_of(self.idx(to.0, to.1, 0)).0;
+        let middle = Point::new((a.x + b.x) / 2, (a.y + b.y) / 2);
+        let reach = ((b.x - a.x) as f64).hypot((b.y - a.y) as f64) / 2.0 + 2.0;
+        (middle, reach)
     }
 
     /// Centre-to-obstacle distance a track's cells must keep so that the **whole** track
@@ -321,29 +355,47 @@ impl RoutingGrid {
                 })
             })
             .collect();
-        let mut out = Vec::with_capacity((self.nx * self.ny) as usize);
-        for y in 0..self.ny {
-            for x in 0..self.nx {
-                let (c, _) = self.center_of(self.idx(x, y, 0));
-                if !board.contains_point(c) {
-                    out.push(0.0);
-                    continue;
+        let distance = |c: Point, &((ax, ay), (bx, by)): &((f64, f64), (f64, f64))| {
+            let (px, py) = (c.x as f64, c.y as f64);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 == 0.0 {
+                0.0
+            } else {
+                (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+            };
+            (px - ax - t * dx).hypot(py - ay - t * dy)
+        };
+        let mut out = vec![0.0; (self.nx * self.ny) as usize];
+        let centre = |x, y| self.center_of(self.idx(x, y, 0)).0;
+        // A block of cells at a time: only the edges that can be the nearest of one of them count.
+        for (y0, x0) in (0..self.ny)
+            .step_by(BLOCK)
+            .flat_map(|y| (0..self.nx).step_by(BLOCK).map(move |x| (y, x)))
+        {
+            let (x1, y1) = (
+                (x0 + BLOCK as u32).min(self.nx),
+                (y0 + BLOCK as u32).min(self.ny),
+            );
+            let (middle, reach) = self.block((x0, y0), (x1 - 1, y1 - 1));
+            let from_middle: Vec<f64> = edges.iter().map(|e| distance(middle, e)).collect();
+            let nearest = from_middle.iter().copied().fold(f64::INFINITY, f64::min);
+            // No edge goes through the block: it is on the board or it is not.
+            let whole = (nearest > reach).then(|| board.contains_point(middle));
+            if whole == Some(false) {
+                continue;
+            }
+            let near: Vec<_> = (edges.iter().zip(&from_middle))
+                .filter(|&(_, &d)| d <= nearest + 2.0 * reach)
+                .map(|(e, _)| e)
+                .collect();
+            for (y, x) in (y0..y1).flat_map(|y| (x0..x1).map(move |x| (y, x))) {
+                let c = centre(x, y);
+                if whole.unwrap_or_else(|| board.contains_point(c)) {
+                    out[(y * self.nx + x) as usize] = (near.iter())
+                        .map(|e| distance(c, e))
+                        .fold(f64::INFINITY, f64::min);
                 }
-                let (px, py) = (c.x as f64, c.y as f64);
-                let d = edges
-                    .iter()
-                    .map(|&((ax, ay), (bx, by))| {
-                        let (dx, dy) = (bx - ax, by - ay);
-                        let len2 = dx * dx + dy * dy;
-                        let t = if len2 == 0.0 {
-                            0.0
-                        } else {
-                            (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
-                        };
-                        (px - ax - t * dx).hypot(py - ay - t * dy)
-                    })
-                    .fold(f64::INFINITY, f64::min);
-                out.push(d);
             }
         }
         out
@@ -477,6 +529,50 @@ impl RoutingGrid {
 mod tests {
     use super::*;
     use sigil_core::{Net, mm};
+
+    /// Blocks of cells are a shortcut: they give what a look at every cell gives.
+    #[test]
+    fn distances_by_blocks_are_exact() {
+        let side = mm(30.0);
+        let mut b =
+            Board::with_signal_layers(Rect::new(Point::new(0, 0), Point::new(side, side)), 1);
+        let ring = |r: f64, n: usize| -> Vec<Point> {
+            (0..n)
+                .map(|i| (i as f64 / n as f64 * std::f64::consts::TAU).sin_cos())
+                .map(|(s, c)| Point::new(mm(15.0 + r * c), mm(15.0 + r * s)))
+                .collect()
+        };
+        b.boundary = ring(14.0, 90);
+        b.boundary.insert(1, Point::new(mm(20.0), mm(16.0)));
+        let area = Keepout {
+            outline: ring(9.0, 40),
+            holes: vec![ring(6.0, 7)],
+            grow: mm(0.3),
+            layers: Vec::new(),
+            tracks: true,
+            vias: true,
+            cutout: false,
+            hole: None,
+        };
+        let g = RoutingGrid::from_board(&b, mm(0.1)).unwrap();
+        let cells: Vec<(CellIdx, Point)> =
+            (0..g.nx * g.ny).map(|c| (c, g.center_of(c).0)).collect();
+        let near = |&&(_, p): &&(CellIdx, Point)| area.distance(p, p) < mm(0.4) as f64;
+        let expected: Vec<CellIdx> = cells.iter().filter(near).map(|c| c.0).collect();
+        assert!(!expected.is_empty());
+        assert_eq!(g.cells_near_keepout(&area, mm(0.4), 0), expected);
+
+        let edges = |p: Point| {
+            let n = b.boundary.len();
+            (0..n)
+                .map(|i| point_segment_distance(p, b.boundary[i], b.boundary[(i + 1) % n]))
+                .fold(f64::INFINITY, f64::min)
+        };
+        for (&(_, p), d) in cells.iter().zip(g.edge_distances(&b)) {
+            let expected = if b.contains_point(p) { edges(p) } else { 0.0 };
+            assert!((d - expected).abs() < 0.01, "{p:?}: {d} {expected}");
+        }
+    }
 
     /// Two pads of different nets 0.22 mm apart (TO-92 style): the cells between them are
     /// in both clearance rings and must be usable by neither net.

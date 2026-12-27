@@ -171,7 +171,23 @@ impl Fill {
         for k in &board.keepouts {
             if let Some(b) = k.bbox().filter(|_| k.tracks && k.on_layer(layer)) {
                 let d = reach(k.clearance(&board.rules).max(own));
-                fill.clear(&mut open, b, d, |q| k.distance(q, q));
+                if k.outline.len() < 3 {
+                    fill.clear(&mut open, b, d, |q| k.distance(q, q));
+                    continue;
+                }
+                // As `Keepout::distance`, but an edge is only looked at from near it: a cut-out
+                // can go around the whole board.
+                let mut inside = vec![false; open.len()];
+                fill.add_inside(&mut inside, std::iter::once(&k.outline));
+                for hole in &k.holes {
+                    let mut in_hole = vec![false; open.len()];
+                    fill.add_inside(&mut in_hole, std::iter::once(hole));
+                    inside.iter_mut().zip(in_hole).for_each(|(i, h)| *i &= !h);
+                }
+                open.iter_mut().zip(inside).for_each(|(o, i)| *o &= !i);
+                for ring in std::iter::once(&k.outline).chain(&k.holes) {
+                    fill.clear_ring(&mut open, ring, d + k.grow as f64);
+                }
             }
         }
         let rank = |i: usize| (board.planes[i].area(), i);
