@@ -1006,3 +1006,7 @@ Order matters: each step unblocks the next.
   and panels on the edge. Learned: our own benchmark prepared the DSN better than a user would; measure what the user runs. Distances to long outlines are found by
   blocks of cells now: same results on 56 corpus boards, z80 and m68k. Tried by hand in KiCad 10 on macOS: install from file, route, undo. Not tried: Windows, Linux,
   KiCad 8 and 9, the "Stop and keep" button with the mouse (its way through `--remote` is), the plugin job of the release workflow.
+- 2026-12-27 — Why the dense boards got worse with 0.2.0 (ADR-0012, addition): not the new way to read boards, which gives nearly the same board as a DSN, but a negotiation
+  that wavers until the time is up, by chance in one run and not in the other. It ends now when many conflicts hardly become fewer. KiCad, 120 s: ULX3S 174 → 97 open,
+  Glasgow 65 → 43; LibreSolar 1, Watchy 2, Corne 0, HackRF 0 as before or better. Learned: a comparison of two single runs of a dense board says nothing, look at the log first. Still far from
+  complete: the README keeps the numbers of 0.2.0 until the next release.

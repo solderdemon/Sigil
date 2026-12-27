@@ -4,6 +4,10 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+### Changed
+- Boards that are too dense for all their nets: the negotiation ends when many conflicts hardly become fewer, instead of using up the time limit, so that there is time left to
+  save connections (ADR-0012). In 120 s ULX3S has 97 connections open instead of 174, Glasgow 43 instead of 65. Boards with fewer than 30 nets in conflict are not affected.
+
 ## [0.2.0] - 2026-12-27
 
 A button in KiCad. Results on sixteen boards: README.

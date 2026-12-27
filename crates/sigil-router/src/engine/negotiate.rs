@@ -34,8 +34,8 @@ impl<S: WavefrontSolver> Router<S> {
         let mut conflicted: Vec<bool> = vec![true; nets.len()];
         // Pairs `(a, b)`, `a < b`, that conflicted with each other in the last iteration.
         let mut pairs: HashSet<(usize, usize)> = HashSet::new();
-        // Fewest conflicts so far, and when.
-        let (mut low, mut low_at) = (usize::MAX, 0);
+        // Fewest conflicts so far, after each iteration.
+        let mut lows: Vec<usize> = Vec::new();
         for iter in 0..self.options.max_iterations {
             out.iterations += 1;
             let todo: Vec<usize> = (0..nets.len())
@@ -120,10 +120,9 @@ impl<S: WavefrontSolver> Router<S> {
                     return Ok(());
                 }
             }
-            if n_conf < low {
-                (low, low_at) = (n_conf, iter);
-            }
-            if self.stopped || n_conf == 0 || iter - low_at >= self.options.stall_iterations {
+            lows.push(lows.last().map_or(n_conf, |&l: &usize| l.min(n_conf)));
+            let stalled = stalled(&lows, self.options.stall_iterations as usize);
+            if self.stopped || n_conf == 0 || stalled {
                 break;
             }
             for &c in &found.hot {
@@ -195,6 +194,28 @@ impl<S: WavefrontSolver> Router<S> {
         }
         Ok(())
     }
+}
+
+/// With at least this many nets in conflict they do not all come apart by chance any more ...
+const MANY: usize = 30;
+/// ... so after this many iterations ...
+const MANY_ITERATIONS: usize = 25;
+/// ... there have to be fewer of them by this part.
+const MANY_GAIN: f64 = 0.1;
+
+/// Is it no use to go on? `lows`: the fewest nets in conflict so far, after each iteration.
+///
+/// A few conflicts may vanish at once after a long time, so there any new low counts within `patience`
+/// iterations. On a board that is too dense for all its nets the count just wavers, and a new low by
+/// chance now and then would keep it going until the time is up, with none left to salvage.
+fn stalled(lows: &[usize], patience: usize) -> bool {
+    let Some((&low, before)) = lows.split_last() else {
+        return false;
+    };
+    let ago = |n: usize| before.len().checked_sub(n).map(|i| lows[i]);
+    ago(patience).is_some_and(|then| low >= then)
+        || low >= MANY
+            && ago(MANY_ITERATIONS).is_some_and(|then| low as f64 > then as f64 * (1.0 - MANY_GAIN))
 }
 
 /// Who is in conflict after an iteration.
@@ -304,4 +325,23 @@ fn batches(
         }
     }
     out.into_iter().map(|(ks, _)| ks).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stalled;
+
+    #[test]
+    fn many_conflicts_have_to_become_fewer() {
+        // One less now and then.
+        let creeping = |from: usize| -> Vec<usize> { (0..60).map(|i| from - i / 10).collect() };
+        let ends = |lows: &[usize]| (1..=lows.len()).find(|&n| stalled(&lows[..n], 40));
+        assert_eq!(ends(&creeping(220)), Some(26));
+        assert_eq!(ends(&creeping(20)), None);
+        // A steady way down.
+        let falling: Vec<usize> = (0..60).map(|i| 220 - 3 * i).collect();
+        assert_eq!(ends(&falling), None);
+        // Nothing at all.
+        assert_eq!(ends(&[5; 60]), Some(41));
+    }
 }

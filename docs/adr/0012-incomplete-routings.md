@@ -58,3 +58,19 @@ affected.
 - Cost: up to four negotiations on boards that cannot be solved (FHT-8086: about 4× the time before the clean-up).
 - Tried and dropped: the same second try with a low `present` for pads that are cut off from a plane
   (`settle_planes`). It helped neither of the two seeds that end that way.
+
+## Addition, 2026-12-27: many conflicts have to become fewer
+
+"No new low for 40 iterations" never ends on a board that is too dense. The count wavers (ULX3S: 215 to 230 of 287 nets) and a new low by one now and then starts the
+40 iterations again. With a time limit all of it went into that, and nothing was left for the salvage. Whether it did was luck: the same board had 111 open connections in 0.1
+and 174 in 0.2 with the same rules.
+
+With 30 or more nets in conflict, the lowest count now has to fall by a tenth within 25 iterations. With fewer, the old rule holds: Issue022 goes from 12 conflicts to 0
+in its last ten iterations, and with the new rule for all counts it lost that (0 → 3 open).
+
+| 120 s, 4 threads, our DRC | seed 0 | seed 1 |
+|---|--:|--:|
+| ULX3S, open | 179 → 101 | 118 → 112 |
+| Glasgow, open | 51 → 45 | 41 → 42 |
+
+Corpus with 20 s: dev 820 → 794 open (5 boards better, none worse), holdout 889 → 873 (one better, one worse).
