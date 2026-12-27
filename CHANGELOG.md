@@ -4,6 +4,25 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
+A button in KiCad. Results on sixteen boards: README.
+
+### Added
+- KiCad plugin (`plugins/kicad`, packed by `scripts/build_kicad_plugin.py`; ADR-0025): a button in the PCB editor that routes the open connections of the board.
+- Copper drawn in a `.kicad_pcb` that is no pad (antennas, jumpers, lines and texts on copper layers, extra shapes of custom pads) is an obstacle. It comes as
+  a pad without a name in the board JSON. With `--kicad-board`, a board from a DSN gets it as well.
+- `.kicad_pcb`: Bézier curves on `Edge.Cuts`, several boards in one file, windows and arcs in the outlines of zones and rule areas, the copper ring around
+  holes that are not plated.
+- `sigil route --remote`: progress and result as lines of JSON on stdout; a line on stdin, or its end, stops the route.
+- `--kicad-board` also takes the clearance to the board edge, that of the pours and their thermal gap.
+
+### Changed
+- A rule area with a window in it blocked the window, too: such boards were not routed at all from a `.kicad_pcb`.
+- Arcs and circles from a `.kicad_pcb` are followed to within half a micrometre where that takes no more than 128 segments.
+- Boards with long cut-outs start and finish much faster (Corne: 55 s less outside the search), with the same results.
+- `--time-limit`: no second route with narrower tracks when the time is up already.
+
 ## [0.1.0] - 2026-12-25
 
 First version. Results against Freerouting 2.6.0 on sixteen boards: README.

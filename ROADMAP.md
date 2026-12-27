@@ -262,7 +262,8 @@ Order matters: each step unblocks the next.
       ([ADR-0019](docs/adr/0019-progress-and-early-stop.md))
 - [ ] WASM: publish npm package (CI)
 - [ ] WASM: run in a Web Worker
-- [ ] CLI: KiCad plugin / batch mode
+- [x] KiCad plugin (ADR-0025): button, progress, stop, undo; `sigil route --remote`
+- [ ] KiCad plugin: selected nets only, the IPC API instead of SWIG, the official repository; test on Windows, Linux, KiCad 8 and 9
 - [x] CI: GitHub Actions (fmt, clippy, tests, wasm check)
 - [ ] CI: desktop build
 
@@ -999,3 +1000,9 @@ Order matters: each step unblocks the next.
   the GPU passes. `gpu_grid_paths_with_deltas_and_slot_reuse_equal_cpu` ends there with an access violation, with one test thread as well; the other
   parity tests pass. Whether that is the software adapter of the runner or our use of DX12 is open: it takes a Windows machine with a GPU.
   Until then the Windows binary is built without the GPU.
+- 2026-12-27 — KiCad plugin (ADR-0025): it routes a copy of the `.kicad_pcb`, so the importer now carries all the weight. Sixteen boards that way against KiCad:
+  11 complete, 8 of them without an error (DSN with `--kicad-board`: 11 and 7), no more shorts through drawn copper; worse on the two dense ones (Glasgow 56 → 65,
+  ULX3S 111 → 174 open, not looked into; one run each, cut by the limit). The importer read Glasgow and Corne so wrongly that nothing was routed: windows in rule areas; curves
+  and panels on the edge. Learned: our own benchmark prepared the DSN better than a user would; measure what the user runs. Distances to long outlines are found by
+  blocks of cells now: same results on 56 corpus boards, z80 and m68k. Tried by hand in KiCad 10 on macOS: install from file, route, undo. Not tried: Windows, Linux,
+  KiCad 8 and 9, the "Stop and keep" button with the mouse (its way through `--remote` is), the plugin job of the release workflow.
