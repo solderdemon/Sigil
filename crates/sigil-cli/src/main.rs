@@ -1,11 +1,14 @@
 //! `sigil` — scriptable entry point. Everything the desktop app can do should be doable here.
 
+mod remote;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, HashMap},
     ops::ControlFlow,
     path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -25,6 +28,8 @@ use sigil_router::{
     optimize::{self, Attempt},
     parallel,
 };
+
+use remote::Remote;
 
 #[derive(Parser)]
 #[command(name = "sigil", version, about = "GPU-accelerated PCB autorouter")]
@@ -134,11 +139,16 @@ impl RuleArgs {
             }
             tracing::info!(found, pads = board.pads.len(), "rules of pads read");
             let (ours, theirs) = (&mut board.rules, &kicad.rules);
+            if !kicad.planes.is_empty() {
+                ours.plane_clearance = theirs.plane_clearance;
+                ours.thermal_gap = theirs.thermal_gap;
+            }
             // Without a `.kicad_pro` next to it the board does not know them.
             if path.with_extension("kicad_pro").exists() {
                 ours.hole_clearance = theirs.hole_clearance;
                 ours.hole_to_hole = theirs.hole_to_hole;
                 ours.min_track_width = theirs.min_track_width.or(ours.min_track_width);
+                ours.edge_clearance = theirs.edge_clearance;
             }
         }
         let rules = &mut board.rules;
@@ -309,6 +319,24 @@ struct RouteArgs {
     /// The result then depends on the speed of the computer.
     #[arg(long, value_name = "SECONDS", value_parser = seconds)]
     time_limit: Option<Duration>,
+    /// For programs that run `sigil`: progress and the new copper as JSON on stdout, one object per
+    /// line. A line on stdin, or its end, stops the route like `--time-limit` does.
+    #[arg(long)]
+    remote: bool,
+}
+
+/// What ends a route early.
+#[derive(Clone, Default)]
+struct Limit {
+    deadline: Option<Instant>,
+    remote: Option<Arc<Remote>>,
+}
+
+impl Limit {
+    fn reached(&self) -> bool {
+        self.deadline.is_some_and(|end| Instant::now() >= end)
+            || self.remote.as_ref().is_some_and(|r| r.stopped())
+    }
 }
 
 fn seconds(s: &str) -> Result<Duration, String> {
@@ -399,7 +427,7 @@ fn main() -> Result<()> {
             );
             eprintln!("{}", drc_summary(&report));
             if res.stopped {
-                eprintln!("stopped by --time-limit");
+                eprintln!("stopped early");
             }
             if !res.failed.is_empty() {
                 let names: Vec<&str> = res
@@ -433,6 +461,9 @@ fn main() -> Result<()> {
             };
             std::fs::write(&out, text).with_context(|| format!("writing {}", out.display()))?;
             eprintln!("wrote {}", out.display());
+            if args.remote {
+                remote::print_result(&board, &res, &report);
+            }
         }
         Cmd::Info { input, ses } => {
             let mut b = load(&input)?;
@@ -877,12 +908,12 @@ fn route(
     backend: Backend,
     options: RouteOptions,
     threads: usize,
-    deadline: Option<Instant>,
+    limit: Limit,
 ) -> Result<(RouteResult, StageTimes)> {
     fn run<S: WavefrontSolver>(
         router: Router<S>,
         board: &Board,
-        deadline: Option<Instant>,
+        limit: Limit,
     ) -> Result<(RouteResult, StageTimes)> {
         let times = Rc::new(RefCell::new(StageTimes::default()));
         let begin = Instant::now();
@@ -899,10 +930,13 @@ fn route(
                 } else {
                     t.stages[StageTimes::index(p.stage)] += spent;
                 }
-                if deadline.is_none_or(|end| now < end) {
-                    ControlFlow::Continue(())
-                } else {
+                if let Some(remote) = &limit.remote {
+                    remote.progress(p);
+                }
+                if limit.reached() {
                     ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
                 }
             })
         });
@@ -916,19 +950,19 @@ fn route(
         Backend::Auto | Backend::Cpu => {
             let router = Router::new(CpuSolver::default(), options)
                 .with_executor(std::sync::Arc::new(Threads(threads)));
-            run(router, board, deadline)
+            run(router, board, limit)
         }
         Backend::Sweep => {
             let solver = SweepSolver {
                 batched: true,
                 ..Default::default()
             };
-            run(Router::new(solver, options), board, deadline)
+            run(Router::new(solver, options), board, limit)
         }
         #[cfg(feature = "gpu")]
         Backend::Gpu => {
             let gpu = pollster::block_on(sigil_gpu::GpuSolver::new())?;
-            run(Router::new(gpu, options), board, deadline)
+            run(Router::new(gpu, options), board, limit)
         }
         #[cfg(not(feature = "gpu"))]
         Backend::Gpu => bail!("built without the `gpu` feature"),
@@ -965,6 +999,10 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
         Some(limit) => Instant::now().checked_add(limit),
         None => None,
     };
+    let limit = Limit {
+        deadline,
+        remote: args.remote.then(Remote::listen),
+    };
     let n = args.attempts.max(1);
     let backend = match args.backend {
         // The CPU is faster today: z80 2.2 s vs 34 s on the GPU, m68k 9.6 s vs 203 s
@@ -984,12 +1022,12 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
         cpu,
     );
     let run = |i: usize| -> Result<Option<(Attempt, f64, Value)>> {
-        if i > 0 && deadline.is_some_and(|end| Instant::now() >= end) {
+        if i > 0 && limit.reached() {
             return Ok(None);
         }
         let options = variants[i].clone();
         let t = Instant::now();
-        let (res, stage_times) = route(&board, backend, options.clone(), threads, deadline)?;
+        let (res, stage_times) = route(&board, backend, options.clone(), threads, limit.clone())?;
         let route_s = t.elapsed().as_secs_f64();
         let t = Instant::now();
         let a = Attempt::new(board.clone(), options, res);
@@ -1175,7 +1213,14 @@ mod tests {
 )
 "#;
         let mut board = sigil_io::load(Format::KicadPcb, src).unwrap();
-        let (res, _) = route(&board, Backend::Cpu, RouteOptions::default(), 2, None).unwrap();
+        let (res, _) = route(
+            &board,
+            Backend::Cpu,
+            RouteOptions::default(),
+            2,
+            Limit::default(),
+        )
+        .unwrap();
         assert_eq!(res.failed.len(), 0);
         res.apply(&mut board);
         let report = drc::check(&board);

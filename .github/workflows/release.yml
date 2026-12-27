@@ -1,4 +1,4 @@
-# Command-line binaries. A tag `v*` puts them into a draft release, to be checked and published by hand;
+# Command-line binaries and the KiCad plugin. A tag `v*` puts them into a draft release, to be checked and published by hand;
 # started by hand it only builds and tests them.
 name: Release
 on:
@@ -64,9 +64,35 @@ jobs:
             sigil-*.zip
           if-no-files-found: error
 
+  plugin:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: binaries
+          merge-multiple: true
+      - name: Pack the KiCad plugin with the binaries for all systems
+        run: |
+          cd binaries
+          for file in *.tar.gz; do tar xzf "$file"; done
+          for file in *.zip; do unzip -q "$file"; done
+          cd ..
+          python3 scripts/build_kicad_plugin.py -o sigil-kicad-plugin.zip \
+            macos-arm64=binaries/sigil-macos-arm64/sigil \
+            macos-x86_64=binaries/sigil-macos-x86_64/sigil \
+            windows-x86_64=binaries/sigil-windows-x86_64/sigil.exe \
+            linux-x86_64=binaries/sigil-linux-x86_64/sigil
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sigil-kicad-plugin
+          path: sigil-kicad-plugin.zip
+          if-no-files-found: error
+
   draft:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, plugin]
     runs-on: ubuntu-latest
     permissions:
       contents: write

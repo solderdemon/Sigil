@@ -1,0 +1,24 @@
+{
+  "$schema": "https://go.kicad.org/pcm/schemas/v1",
+  "name": "Sigil autorouter",
+  "description": "Routes the open connections of a board, in KiCad.",
+  "description_full": "Sigil adds a button to the PCB editor that routes the open connections of the board: with the clearances, net classes and holes of the project, around what is routed already. It runs on this computer; nothing is uploaded and nothing else has to be installed.\n\nThe result can be undone like any other step. Run the design rules checker before you order a board.",
+  "identifier": "com.github.solderdemon.sigil",
+  "type": "plugin",
+  "author": {
+    "name": "SolderDemon",
+    "contact": { "web": "https://github.com/solderdemon/Sigil" }
+  },
+  "license": "MIT",
+  "resources": { "homepage": "https://github.com/solderdemon/Sigil" },
+  "tags": ["autorouter", "routing"],
+  "versions": [
+    {
+      "version": "VERSION",
+      "status": "testing",
+      "kicad_version": "8.0",
+      "runtime": "swig",
+      "platforms": ["macos", "windows", "linux"]
+    }
+  ]
+}
