@@ -4,9 +4,18 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-27
+
+### Added
+- The licences of all libraries inside the binaries come with each download and with the KiCad plugin (`THIRD-PARTY-LICENSES.txt`, collected by
+  `scripts/third_party_licenses.py`).
+- The reference boards in `examples/boards/solderdemon` have the text of their licence (CERN-OHL v1.2) and say whose work they are based on.
+
 ### Changed
 - Boards that are too dense for all their nets: the negotiation ends when many conflicts hardly become fewer, instead of using up the time limit, so that there is time left to
   save connections (ADR-0012). In 120 s ULX3S has 97 connections open instead of 174, Glasgow 43 instead of 65. Boards with fewer than 30 nets in conflict are not affected.
+- The results on the sixteen boards in the README are measured again. pico-ice came out worse, 253 vias instead of 152 and 5 pads with too few thermal spokes: it is complete at the
+  first try now, and the second one, which was better, is only made for incomplete boards. With two other seeds nothing changes there.
 
 ## [0.2.0] - 2026-12-27
 

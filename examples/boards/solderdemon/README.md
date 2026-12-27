@@ -1,6 +1,11 @@
 # SolderDemon reference boards
 
-Real boards from the SolderDemon hardware projects (open hardware: MIT / CERN-OHL v1.2).
+Real boards from the SolderDemon hardware projects, open hardware under the [CERN Open Hardware Licence v1.2](LICENCE.hardware.txt), not under the licence of Sigil:
+
+- `m68k-030-cpu`: © 2026 SolderDemon. The logic and the schematic of the CPU part come from rosco_m68k Classic 030, © 2019 Ross Bamford, The Really Old-School
+  Company Limited and contributors ([rosco-m68k/rosco_m68k](https://github.com/rosco-m68k/rosco_m68k)). SolderDemon changed the design and laid out a new board in 2026.
+- `z80`: © 2026 SolderDemon. The DUART, the UART header and the SD wiring derive from rosco_6502 by Ross Bamford and contributors.
+
 They are Sigil's benchmark set: the target is to route them completely, with clean DRC,
 many times faster than Freerouting.
 

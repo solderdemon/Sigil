@@ -41,28 +41,28 @@ Sixteen open-hardware boards by other people, stripped of their tracks and route
 limit 120 s, Apple M5. Sigil ran as the plugin does, with all but one of the cores; Freerouting got a DSN from KiCad and up to 4 threads. KiCad 10 counts the open
 connections and the errors on the finished board; errors that the board has without any tracks are left out.
 
-- Completely connected: **11 of 16**, Freerouting 1 of 16. Complete and without any KiCad error: 8, Freerouting 0.
+- Completely connected: **11 of 16**, Freerouting 1 of 16. Complete and without any KiCad error: 7, Freerouting 0.
 - Fewer open connections on 15 boards, more on one (LibreSolar: 1 against 0).
-- Median time 62 s, Freerouting 120 s (it reached the limit on 15 boards).
+- Median time 54 s, Freerouting 120 s (it reached the limit on 15 boards).
 
 | Board | To connect | Open | KiCad errors | Vias | Vias by hand | Time |
 |---|--:|--:|--:|--:|--:|--:|
 | Klipper Expander (Voron) | 86 | 0 / 6 | 0 / 3 | 14 / 30 | 92 | <1 s / 120 s |
 | Lily58 Pro | 317 | 0 / 8 | 57 / 298 | 56 / 181 | 149 | 4 s / 120 s |
-| pico-ice | 244 | 0 / 23 | 0 / 21 | 152 / 188 | 189 | 87 s / 120 s |
+| pico-ice | 244 | 0 / 23 | 5 / 21 | 253 / 188 | 189 | 69 s / 120 s |
 | LibreSolar MPPT 2420 HC | 267 | 1 / 0 | 0 / 19 | 92 / 110 | 282 | 121 s / 60 s |
-| Watchy | 192 | 3 / 8 | 3 / 28 | 109 / 99 | 108 | 120 s / 120 s |
-| Ultimate Hacking Keyboard, left | 425 | 2 / 55 | 0 / 19 | 167 / 123 | 181 | 92 s / 120 s |
-| Glasgow revC3 | 745 | 65 / 128 | 0 / 11 | 403 / 324 | 416 | 122 s / 120 s |
-| ULX3S | 713 | 174 / 273 | 33 / 47 | 664 / 169 | 554 | 121 s / 120 s |
+| Watchy | 192 | 2 / 8 | 3 / 28 | 113 / 99 | 108 | 120 s / 120 s |
+| Ultimate Hacking Keyboard, left | 425 | 2 / 55 | 0 / 19 | 167 / 123 | 181 | 76 s / 120 s |
+| Glasgow revC3 | 745 | 43 / 128 | 0 / 11 | 397 / 324 | 416 | 121 s / 120 s |
+| ULX3S | 713 | 97 / 273 | 30 / 47 | 882 / 169 | 554 | 122 s / 120 s |
 | RP2040 Stamp | 94 | 0 / 5 | 0 / 11 | 60 / 64 | 81 | 3 s / 120 s |
 | ESP32-GATEWAY | 209 | 0 / 25 | 0 / 49 | 92 / 188 | 287 | 4 s / 120 s |
 | Ferris Compact | 223 | 0 / 9 | 0 / 30 | 50 / 48 | 44 | 21 s / 120 s |
-| Bitaxe Ultra | 233 | 0 / 4 | 0 / 5 | 127 / 179 | 201 | 37 s / 120 s |
-| VESC BLDC4 | 215 | 0 / 20 | 1 / 20 | 127 / 133 | 187 | 19 s / 120 s |
-| Corne Cherry | 453 | 0 / 76 | 0 / 170 | 287 / 287 | 452 | 133 s / 120 s |
-| ESP32-EVB | 344 | 0 / 58 | 0 / 67 | 163 / 296 | 307 | 19 s / 120 s |
-| HackRF One | 954 | 0 / 12 | 2 / 216 | 503 / 621 | 498 | 122 s / 120 s |
+| Bitaxe Ultra | 233 | 0 / 4 | 0 / 5 | 127 / 179 | 201 | 38 s / 120 s |
+| VESC BLDC4 | 215 | 0 / 20 | 1 / 20 | 127 / 133 | 187 | 20 s / 120 s |
+| Corne Cherry | 453 | 0 / 76 | 0 / 170 | 306 / 287 | 452 | 133 s / 120 s |
+| ESP32-EVB | 344 | 0 / 58 | 0 / 67 | 163 / 296 | 307 | 20 s / 120 s |
+| HackRF One | 954 | 0 / 12 | 2 / 216 | 504 / 621 | 498 | 122 s / 120 s |
 
 How to read this:
 
@@ -72,7 +72,7 @@ How to read this:
 - Vias of incomplete boards do not compare. No board was completed by both, so there is no verdict on length here.
 - **Dense boards are not solved**: on Glasgow and ULX3S neither router comes close to finishing in two minutes.
 - Errors that remain for Sigil: vias as the board's own class defines them (Lily58, 56), an antenna that is one piece of copper with ground (Watchy), openings in the
-  solder mask that belong to no pad (ULX3S, HackRF) and pads with too few thermal spokes.
+  solder mask that belong to no pad (ULX3S, HackRF) and pads with too few thermal spokes (pico-ice, 5).
 
 On our own [Z80 mainboard](examples/boards/solderdemon/README.md) (95 nets) Sigil needs 10 s, 130 vias and 9 196 mm; the 4-layer `m68k-030-cpu`
 takes 56 s. Both are complete and clean.
@@ -197,4 +197,5 @@ Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT license](L
 at your option. Unless you state otherwise, any contribution you submit is dual-licensed
 the same way, without additional terms.
 
-Reference boards in `examples/boards/solderdemon` are open hardware (MIT / CERN-OHL v1.2).
+The reference boards in `examples/boards/solderdemon` are open hardware under the CERN-OHL v1.2, in part based on work by Ross Bamford and contributors:
+see [there](examples/boards/solderdemon/README.md). The licences of the libraries inside the binaries come with each download (`THIRD-PARTY-LICENSES.txt`).

@@ -1009,4 +1009,8 @@ Order matters: each step unblocks the next.
 - 2026-12-27 — Why the dense boards got worse with 0.2.0 (ADR-0012, addition): not the new way to read boards, which gives nearly the same board as a DSN, but a negotiation
   that wavers until the time is up, by chance in one run and not in the other. It ends now when many conflicts hardly become fewer. KiCad, 120 s: ULX3S 174 → 97 open,
   Glasgow 65 → 43; LibreSolar 1, Watchy 2, Corne 0, HackRF 0 as before or better. Learned: a comparison of two single runs of a dense board says nothing, look at the log first. Still far from
-  complete: the README keeps the numbers of 0.2.0 until the next release.
+  complete.
+- 2026-12-27 — Version 0.2.1, and the repository made ready to be public: nothing secret or personal in any object of the history, licences of all linked crates in the downloads
+  (`scripts/third_party_licenses.py`), licence and origin of the reference boards, a template for problems. All sixteen boards of the README again: 11 complete as before.
+  TODO: pico-ice, seed 0, has 253 vias instead of 152. The first route keeps the zones' layers free of tracks, the second one ("again with the zones' layers for tracks") is made
+  only if the first is incomplete, and it was better in all three seeds. When a first route needed much salvage, make both and compare errors and vias, not only open connections.

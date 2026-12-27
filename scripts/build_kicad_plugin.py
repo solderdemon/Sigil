@@ -20,6 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binaries", nargs="+", metavar="SYSTEM=PATH")
     parser.add_argument("-o", "--output", type=Path, default=Path("sigil-kicad-plugin.zip"))
+    parser.add_argument("--licenses", type=Path, help="file of third_party_licenses.py; needed to pass the package on")
     args = parser.parse_args()
 
     version = re.search(r'^version = "([\d.]+)"', (ROOT / "Cargo.toml").read_text(), re.M).group(1)
@@ -39,6 +40,8 @@ def main():
             z.write(path, f"plugins/bin/{name}/{file}")
         for path in ("LICENSE-MIT", "LICENSE-APACHE"):
             z.write(ROOT / path, f"plugins/{path}")
+        if args.licenses:
+            z.write(args.licenses, "plugins/THIRD-PARTY-LICENSES.txt")
     print(f"{args.output}: Sigil {version} for {', '.join(binaries)}, {args.output.stat().st_size / 1e6:.1f} MB")
 
 

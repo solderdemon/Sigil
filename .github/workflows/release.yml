@@ -55,6 +55,7 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then exe=.exe; else exe=; fi
           cp "target/${{ matrix.target }}/release/sigil$exe" "$dir/"
           cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "$dir/"
+          python3 scripts/third_party_licenses.py -o "$dir/THIRD-PARTY-LICENSES.txt"
           if [ "$RUNNER_OS" = Windows ]; then 7z a "$dir.zip" "$dir"; else tar czf "$dir.tar.gz" "$dir"; fi
       - uses: actions/upload-artifact@v4
         with:
@@ -80,6 +81,7 @@ jobs:
           for file in *.zip; do unzip -q "$file"; done
           cd ..
           python3 scripts/build_kicad_plugin.py -o sigil-kicad-plugin.zip \
+            --licenses binaries/sigil-linux-x86_64/THIRD-PARTY-LICENSES.txt \
             macos-arm64=binaries/sigil-macos-arm64/sigil \
             macos-x86_64=binaries/sigil-macos-x86_64/sigil \
             windows-x86_64=binaries/sigil-windows-x86_64/sigil.exe \
