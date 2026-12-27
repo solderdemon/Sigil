@@ -35,6 +35,12 @@ progress, can stop at any time and keep what is done, and one **Undo** takes it 
 Tested with KiCad 10 on macOS. The package also has binaries for Windows and Linux and should work from KiCad 8 on, but nobody has tried that yet:
 please [tell us](https://github.com/solderdemon/Sigil/issues).
 
+What the plugin does not do yet:
+
+- It does not read custom rules (`.kicad_dru`). The design rules checker does, so it shows where they are broken.
+- It routes differential pairs like any two nets: lay them by hand first. No length matching, no blind or buried vias.
+- It routes the whole board, not a selection.
+
 ## Results
 
 Sixteen open-hardware boards by other people, stripped of their tracks and routed again. **Sigil / Freerouting 2.6.0**, one run each,
