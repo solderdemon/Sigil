@@ -14,7 +14,7 @@ use std::collections::HashMap;
 
 use sigil_core::{
     Board, DesignRules, Keepout, Layer, LayerId, LayerKind, Net, NetId, Nm, Pad, PadShape, Plane,
-    Point, Rect, Track, Via, ViaSize, mm,
+    Point, Rect, Track, Via, ViaSize, mm, point_in_polygon,
 };
 
 use crate::{
@@ -24,10 +24,15 @@ use crate::{
 
 /// Tolerance for chaining `Edge.Cuts` line/arc endpoints (10 µm).
 const CHAIN_TOL: Nm = 10_000;
-/// Segments used to approximate circles on `Edge.Cuts`.
+/// Least number of segments that stand for a circle.
 const CIRCLE_SEGS: usize = 32;
-/// Segments used to approximate an arc on `Edge.Cuts`.
+/// Least number of segments that stand for an arc or a curve.
 const ARC_SEGS: usize = 16;
+/// Most segments that stand for an arc or a circle.
+const MAX_SEGS: usize = 128;
+/// How far these may be from the arc, where that takes no more than [`MAX_SEGS`]: KiCad's DRC knows
+/// the arc itself.
+const ARC_ERROR: f64 = 500.0;
 
 fn bad(msg: impl Into<String>) -> IoError {
     IoError::Parse {
@@ -419,6 +424,20 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
         }
     }
 
+    // Copper that is drawn on the board.
+    let to_board = |p: (f64, f64)| Point::new(mm(p.0), mm(p.1));
+    for (node, shapes) in drawn_shapes(&root, "gr_", to_board) {
+        let net = nets.resolve(node.child("net"), None, &mut board);
+        let layers = shape_layers(node, &layer_map);
+        push_copper(shapes, &layers, net, &mut board);
+    }
+    for text in root.children("gr_text") {
+        let layers = shape_layers(text, &layer_map);
+        if let Some(outline) = text_box(text).filter(|_| !layers.is_empty()) {
+            push_copper(vec![(outline, 0)], &layers, None, &mut board);
+        }
+    }
+
     // 6. Zones → keep-outs, pour windows and copper planes.
     for zone in root.children("zone") {
         parse_zone(
@@ -462,33 +481,37 @@ pub fn from_str(src: &str) -> Result<Board, IoError> {
         "gr_circle",
         "gr_line",
         "gr_arc",
+        "gr_curve",
         |p| Point::new(mm(p.0), mm(p.1)),
         &mut edge_cuts,
     );
-    let loops = edge_cuts.into_loops();
-    if !loops.is_empty() {
-        let mut ranked: Vec<(f64, Vec<Point>)> = loops
-            .into_iter()
-            .filter(|p| p.len() >= 3)
-            .map(|p| (polygon_area(&p), p))
-            .collect();
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-        if let Some((_, outer)) = ranked.first() {
-            board.outline = points_bbox(outer).expect("polygon has >= 3 points");
-            board.boundary = outer.clone();
-            for (_, hole) in ranked.into_iter().skip(1) {
-                board.keepouts.push(Keepout {
-                    outline: hole,
-                    holes: Vec::new(),
-                    grow: 0,
-                    layers: Vec::new(),
-                    tracks: true,
-                    vias: true,
-                    cutout: true,
-                    hole: None,
-                });
-            }
+    let mut loops = edge_cuts.into_loops();
+    loops.retain(|p| p.len() >= 3);
+    loops.sort_by(|a, b| polygon_area(b).total_cmp(&polygon_area(a)));
+    // A loop within a board is cut out of it. One beside it is another board of a panel.
+    let mut pieces: Vec<Vec<Point>> = Vec::new();
+    for (i, edge) in loops.iter().enumerate() {
+        let depth = loops[..i].iter().filter(|o| mostly_inside(edge, o)).count();
+        if depth % 2 == 0 {
+            pieces.push(edge.clone());
+            continue;
         }
+        board.keepouts.push(Keepout {
+            outline: edge.clone(),
+            holes: Vec::new(),
+            grow: 0,
+            layers: Vec::new(),
+            tracks: true,
+            vias: true,
+            cutout: true,
+            hole: None,
+        });
+    }
+    if let Some(around) = points_bbox(&pieces.concat()) {
+        let mut pieces = pieces.into_iter();
+        board.outline = around;
+        board.boundary = pieces.next().unwrap_or_default();
+        board.extra_boundaries = pieces.collect();
     }
 
     // Fallback outline from pads if `Edge.Cuts` was absent.
@@ -654,6 +677,21 @@ fn parse_footprint(
                     cutout: false,
                     hole: Some(own_clearance(pad, fp).unwrap_or(0).max(0)),
                 });
+                // Some have copper around the hole, though it is not plated.
+                let size = pad.child("size").and_then(pt_xy).unwrap_or((w, h));
+                if size.0 > w + 0.001 || size.1 > h + 0.001 {
+                    let shape = pad_shape(shape_str, size, 0.25, pa, (0.0, 0.0));
+                    let layers = pad.child("layers").map(|l| layer_map.resolve_list(l));
+                    board.pads.push(Pad {
+                        name: None,
+                        at,
+                        shape,
+                        layers: layers.unwrap_or_default(),
+                        net: None,
+                        drill: None,
+                        clearance: pad_room(pad, fp, mask_margin),
+                    });
+                }
             }
             continue;
         }
@@ -689,6 +727,7 @@ fn parse_footprint(
             None
         };
 
+        let of = board.pads.len();
         board.pads.push(Pad {
             name,
             at,
@@ -702,6 +741,22 @@ fn parse_footprint(
             },
             clearance: pad_room(pad, fp, mask_margin),
         });
+
+        // The rest of a custom pad; its size is that of the anchor.
+        if let Some(primitives) = pad.child("primitives") {
+            let place = |p: (f64, f64)| {
+                let (x, y) = rotate_kicad((p.0 + offset.0, p.1 + offset.1), pa);
+                Point::new(at.x + mm(x), at.y + mm(y))
+            };
+            for (_, shapes) in drawn_shapes(primitives, "gr_", place) {
+                push_copper(shapes, &board.pads[of].layers.clone(), net, board);
+            }
+        }
+    }
+
+    // Drawn copper, as in antennas and closed jumpers, has no net, whatever pads it touches.
+    for (node, shapes) in drawn_shapes(fp, "fp_", to_board) {
+        push_copper(shapes, &shape_layers(node, layer_map), None, board);
     }
 
     for zone in fp.children("zone") {
@@ -724,6 +779,7 @@ fn parse_footprint(
         "fp_circle",
         "fp_line",
         "fp_arc",
+        "fp_curve",
         to_board,
         edge_cuts,
     );
@@ -860,9 +916,14 @@ fn parse_zone(
     zone_thermal_gaps: &mut Option<Nm>,
     board: &mut Board,
 ) {
-    let Some(outline) = zone.child("polygon").and_then(|p| parse_pts(p, map_pt)) else {
+    // The first polygon is the outline, the others are cut out of it.
+    let mut polygons = zone
+        .children("polygon")
+        .filter_map(|p| parse_pts(p, map_pt));
+    let Some(outline) = polygons.next() else {
         return;
     };
+    let holes: Vec<_> = polygons.filter(|h| h.len() > 2).collect();
     if outline.len() < 3 {
         return;
     }
@@ -885,7 +946,7 @@ fn parse_zone(
         if tracks || vias {
             board.keepouts.push(Keepout {
                 outline: outline.clone(),
-                holes: Vec::new(),
+                holes: holes.clone(),
                 grow: 0,
                 layers: layers.clone(),
                 tracks,
@@ -929,23 +990,177 @@ fn parse_zone(
             net,
             layer,
             outline: outline.clone(),
-            holes: Vec::new(),
+            holes: holes.clone(),
         });
     }
 }
 
-fn parse_pts(container: &Sexpr, map_pt: impl Fn((f64, f64)) -> Point) -> Option<Vec<Point>> {
+fn parse_pts(container: &Sexpr, map_pt: impl Fn((f64, f64)) -> Point + Copy) -> Option<Vec<Point>> {
     let pts = container.child("pts")?;
     let mut out = Vec::new();
-    for xy in pts.children("xy") {
-        if let Some(p) = pt_xy(xy) {
-            out.push(map_pt(p));
+    for node in pts.args() {
+        let point = |name| node.child(name).and_then(pt_xy).map(map_pt);
+        match node.head() {
+            Some("xy") => out.extend(pt_xy(node).map(map_pt)),
+            Some("arc") => {
+                if let (Some(a), Some(m), Some(b)) = (point("start"), point("mid"), point("end")) {
+                    out.extend(arc_points(a, m, b, ARC_SEGS));
+                }
+            }
+            _ => {}
         }
     }
+    out.dedup();
     if out.len() > 1 && out.first() == out.last() {
         out.pop();
     }
     Some(out)
+}
+
+/// The copper layers that a drawing is on.
+fn shape_layers(node: &Sexpr, layer_map: &LayerMap) -> Vec<LayerId> {
+    let layers = node.child("layer").or_else(|| node.child("layers"));
+    layers
+        .map(|l| layer_map.resolve_list(l))
+        .unwrap_or_default()
+}
+
+/// An outline and what it is grown by.
+type Drawn = (Vec<Point>, Nm);
+
+/// The drawings `<prefix>line`, `…rect`, `…poly`, `…circle`, `…arc` and `…curve` in `container`, each as
+/// outlines with what they are grown by: a polygon if it is filled, one capsule per line if not.
+fn drawn_shapes<'a>(
+    container: &'a Sexpr,
+    prefix: &str,
+    map_pt: impl Fn((f64, f64)) -> Point + Copy,
+) -> Vec<(&'a Sexpr, Vec<Drawn>)> {
+    let mut out = Vec::new();
+    for node in container.args() {
+        let Some(kind) = node.head().and_then(|h| h.strip_prefix(prefix)) else {
+            continue;
+        };
+        let raw = |name: &str| node.child(name).and_then(pt_xy);
+        let point = |name: &str| raw(name).map(map_pt);
+        let (outline, closed) = match kind {
+            "line" => match (point("start"), point("end")) {
+                (Some(a), Some(b)) => (vec![a, b], false),
+                _ => continue,
+            },
+            "arc" => match (point("start"), point("mid"), point("end")) {
+                (Some(a), Some(m), Some(b)) => (arc_points(a, m, b, ARC_SEGS), false),
+                _ => continue,
+            },
+            "curve" => match parse_pts(node, map_pt) {
+                Some(points) => (curve_points(&points, ARC_SEGS), false),
+                None => continue,
+            },
+            "rect" => match (raw("start"), raw("end")) {
+                (Some(a), Some(b)) => {
+                    let corners = [a, (b.0, a.1), b, (a.0, b.1)];
+                    (corners.map(map_pt).to_vec(), true)
+                }
+                _ => continue,
+            },
+            "poly" => match parse_pts(node, map_pt) {
+                Some(points) => (points, true),
+                None => continue,
+            },
+            "circle" => match (point("center"), point("end")) {
+                (Some(c), Some(e)) => {
+                    let r = ((e.x - c.x) as f64).hypot((e.y - c.y) as f64).round() as Nm;
+                    (circle_polygon(c, r.max(1), CIRCLE_SEGS), true)
+                }
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if outline.is_empty() {
+            continue;
+        }
+        let stroke = node.child("stroke").and_then(|s| length(s, "width"));
+        let grow = stroke.or_else(|| length(node, "width")).unwrap_or(0).max(0) / 2;
+        // Old files do not say; there a polygon is filled and the rest is not.
+        let filled = match node.child("fill") {
+            Some(f) => {
+                let of = f.child("type").unwrap_or(f);
+                !matches!(of.atom(0), Some("none" | "no"))
+            }
+            None => kind == "poly",
+        };
+        let shapes = if closed && filled && outline.len() > 2 {
+            vec![(outline, grow)]
+        } else {
+            let ends = outline.len() - usize::from(!closed);
+            let next = |i: usize| outline[(i + 1) % outline.len()];
+            (0..ends)
+                .map(|i| (vec![outline[i], next(i)], grow))
+                .collect()
+        };
+        out.push((node, shapes));
+    }
+    out
+}
+
+/// The box around a text, about as big as KiCad's own font makes it.
+fn text_box(text: &Sexpr) -> Option<Vec<Point>> {
+    let at = text.child("at")?;
+    let (x, y) = pt_xy(at)?;
+    let effects = text.child("effects")?;
+    let (h, w) = effects.child("font")?.child("size").and_then(pt_xy)?;
+    let lines: Vec<&str> = text.atom(0)?.split('\n').collect();
+    let longest = lines.iter().map(|l| l.chars().count()).max()?;
+    let (width, height) = (
+        w * longest as f64,
+        h * (1.2 + 1.62 * (lines.len() - 1) as f64),
+    );
+    let justify: Vec<&str> = (effects.child("justify"))
+        .map(|j| j.atoms().collect())
+        .unwrap_or_default();
+    let is = |j| justify.contains(&j);
+    // Mirrored text runs to the left.
+    let ahead = if is("mirror") { -1.0 } else { 1.0 };
+    let cx = match (is("left"), is("right")) {
+        (true, _) => ahead * width / 2.0,
+        (_, true) => -ahead * width / 2.0,
+        _ => 0.0,
+    };
+    let cy = match (is("top"), is("bottom")) {
+        (true, _) => height / 2.0,
+        (_, true) => -height / 2.0,
+        _ => 0.0,
+    };
+    let (dx, dy) = (width / 2.0, height / 2.0);
+    let corners = [(-dx, -dy), (dx, -dy), (dx, dy), (-dx, dy)];
+    let turn = num(at, 2).unwrap_or(0.0);
+    let place = |(a, b): (f64, f64)| {
+        let (a, b) = rotate_kicad((cx + a, cy + b), turn);
+        Point::new(mm(x + a), mm(y + b))
+    };
+    Some(corners.map(place).to_vec())
+}
+
+/// Copper that is no pad in the file is one here, without a name: it is as much in the way of other nets.
+fn push_copper(shapes: Vec<Drawn>, layers: &[LayerId], net: Option<NetId>, board: &mut Board) {
+    if layers.is_empty() {
+        return;
+    }
+    for (outline, grow) in shapes {
+        let at = outline[0];
+        let relative = |p: Point| Point::new(p.x - at.x, p.y - at.y);
+        board.pads.push(Pad {
+            name: None,
+            at,
+            shape: PadShape::Polygon {
+                points: outline.into_iter().map(relative).collect(),
+                grow,
+            },
+            layers: layers.to_vec(),
+            net,
+            drill: None,
+            clearance: None,
+        });
+    }
 }
 
 fn is_edge_cuts(node: &Sexpr) -> bool {
@@ -961,6 +1176,7 @@ fn collect_edge_cuts(
     circle_tag: &str,
     line_tag: &str,
     arc_tag: &str,
+    curve_tag: &str,
     map_pt: impl Fn((f64, f64)) -> Point + Copy,
     out: &mut EdgeCuts,
 ) {
@@ -1017,14 +1233,52 @@ fn collect_edge_cuts(
             out.segments.push(arc_points(a, m, b, ARC_SEGS));
         }
     }
+
+    for curve in container.children(curve_tag).filter(|n| is_edge_cuts(n)) {
+        if let Some(points) = parse_pts(curve, map_pt).map(|c| curve_points(&c, ARC_SEGS)) {
+            out.segments.push(points);
+        }
+    }
+}
+
+/// Are most corners of `inner` within `outer`?
+fn mostly_inside(inner: &[Point], outer: &[Point]) -> bool {
+    let within = inner.iter().filter(|&&p| point_in_polygon(p, outer));
+    2 * within.count() > inner.len()
+}
+
+/// Sample a cubic Bézier curve given by its four control points into a polyline.
+fn curve_points(control: &[Point], steps: usize) -> Vec<Point> {
+    let &[a, b, c, d] = control else {
+        return control.to_vec();
+    };
+    let at = |t: f64, of: fn(Point) -> Nm| {
+        let u = 1.0 - t;
+        let (near, far) = (u * u * u * of(a) as f64, t * t * t * of(d) as f64);
+        let between = 3.0 * u * t * (u * of(b) as f64 + t * of(c) as f64);
+        (near + between + far).round() as Nm
+    };
+    let mut points: Vec<Point> = (0..=steps)
+        .map(|i| i as f64 / steps as f64)
+        .map(|t| Point::new(at(t, |p| p.x), at(t, |p| p.y)))
+        .collect();
+    points.dedup();
+    points
 }
 
 fn rects_overlap(a: Rect, b: Rect) -> bool {
     a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y
 }
 
-fn circle_polygon(center: Point, radius: Nm, n: usize) -> Vec<Point> {
+/// Segments for `angle` (radians) of a circle: at least `least`, more for a big radius.
+fn segments_for(radius: f64, angle: f64, least: usize) -> usize {
+    let step = 2.0 * (1.0 - ARC_ERROR / radius.max(ARC_ERROR)).acos();
+    ((angle.abs() / step).ceil() as usize).clamp(least, MAX_SEGS)
+}
+
+fn circle_polygon(center: Point, radius: Nm, least: usize) -> Vec<Point> {
     let r = radius as f64;
+    let n = segments_for(r, std::f64::consts::TAU, least);
     (0..n)
         .map(|i| {
             let a = std::f64::consts::TAU * (i as f64) / (n as f64);
@@ -1037,7 +1291,7 @@ fn circle_polygon(center: Point, radius: Nm, n: usize) -> Vec<Point> {
 }
 
 /// Sample a circular arc passing through `start`, `mid`, `end` into a polyline.
-fn arc_points(start: Point, mid: Point, end: Point, steps: usize) -> Vec<Point> {
+fn arc_points(start: Point, mid: Point, end: Point, least: usize) -> Vec<Point> {
     let (ax, ay) = (start.x as f64, start.y as f64);
     let (bx, by) = (mid.x as f64, mid.y as f64);
     let (cx, cy) = (end.x as f64, end.y as f64);
@@ -1066,6 +1320,7 @@ fn arc_points(start: Point, mid: Point, end: Point, steps: usize) -> Vec<Point> 
         ccw_1 - std::f64::consts::TAU
     };
 
+    let steps = segments_for(r, sweep, least);
     let mut pts = Vec::with_capacity(steps + 1);
     pts.push(start);
     for i in 1..steps {
@@ -1283,6 +1538,8 @@ fn matches(pattern: &[u8], name: &[u8]) -> bool {
 /// about them: their clearance and their drill. Pads are found by where they are. Returns how
 /// many were found.
 ///
+/// Copper that is drawn on the board or in footprints is added: a DSN does not have it.
+///
 /// Holes without copper get their real size: KiCad writes them to a DSN as keep-outs that already
 /// contain the hole clearance, and a router would add its own to that.
 pub fn add_pad_rules(board: &mut Board, kicad: &Board) -> usize {
@@ -1293,6 +1550,15 @@ pub fn add_pad_rules(board: &mut Board, kicad: &Board) -> usize {
         at.entry(cell(p.at)).or_default().push(p);
     }
     let mut found = 0;
+    // Drawn copper is not in a DSN at all.
+    let netless = board.pads.iter().filter(|p| p.net.is_none());
+    let ours: std::collections::HashSet<_> = netless.map(|p| cell(p.at)).collect();
+    let known = |p: &Pad| {
+        let (x, y) = cell(p.at);
+        (y - 1..=y + 1).any(|y| (x - 1..=x + 1).any(|x| ours.contains(&(x, y))))
+    };
+    let drawn = |p: &&Pad| p.name.is_none() && p.net.is_none() && p.drill.is_none() && !known(p);
+    let drawn: Vec<Pad> = kicad.pads.iter().filter(drawn).cloned().collect();
     for pad in &mut board.pads {
         let (x, y) = cell(pad.at);
         let near = (y - 1..=y + 1)
@@ -1337,6 +1603,7 @@ pub fn add_pad_rules(board: &mut Board, kicad: &Board) -> usize {
             (k.outline, k.grow, k.hole) = (hole.outline.clone(), hole.grow, hole.hole);
         }
     }
+    board.pads.extend(drawn);
     found
 }
 
@@ -1877,6 +2144,107 @@ mod tests {
         // This one asks for more itself.
         assert_eq!(room(&b.keepouts[1], 19.0, 21.5), mm(0.2));
         assert_eq!(room(&b.keepouts[1], 20.0, 20.0), mm(0.2));
+    }
+
+    #[test]
+    fn drawn_copper_is_in_the_way() {
+        let src = r#"(kicad_pcb
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+            (gr_line (start 1 1) (end 5 1) (stroke (width 0.2) (type solid)) (layer "B.Cu"))
+            (gr_text "70um" (at 30 30 90) (layer "F.Cu") (effects (font (size 1 1) (thickness 0.2))))
+            (gr_text "not copper" (at 30 35) (layer "F.SilkS") (effects (font (size 1 1))))
+            (footprint "antenna" (at 10 10 90) (property "Reference" "AE1")
+                (fp_poly (pts (xy 0 0) (xy 5 0) (xy 5 1) (xy 0 1) (xy 0 0)) (stroke (width 0) (type solid)) (fill yes) (layer "F.Cu"))
+                (fp_rect (start 0 -4) (end 2 -2) (stroke (width 0.1) (type solid)) (fill no) (layer "F.Cu"))
+                (fp_line (start 0 0) (end 9 9) (stroke (width 0.1) (type solid)) (layer "F.SilkS"))
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (net "RF"))
+                (pad "2" smd custom (at 0 8) (size 0.5 0.5) (layers "F.Cu") (net "GND")
+                    (primitives (gr_poly (pts (xy 0 0) (xy 3 0) (xy 3 1)) (width 0.1) (fill yes)))))
+        )"#;
+        let b = from_str(src).unwrap();
+        let (named, drawn): (Vec<_>, Vec<_>) = b.pads.iter().partition(|p| p.name.is_some());
+        assert_eq!(named.len(), 2);
+        let near = |x, y, layer, net: Option<NetId>| {
+            let p = Point::new(mm(x), mm(y));
+            let on = drawn
+                .iter()
+                .filter(|d| d.layers == [LayerId(layer)] && d.net == net);
+            on.map(|d| d.shape.distance(d.at, p))
+                .fold(f64::INFINITY, f64::min) as Nm
+        };
+        // Turned by 90 degrees, the antenna goes up from its pad. A frame is empty inside.
+        assert_eq!(near(10.5, 7.0, 0, None), 0);
+        assert_eq!(near(12.0, 7.0, 0, None), mm(1.0));
+        assert_eq!(near(7.0, 9.0, 0, None), mm(0.95));
+        assert_eq!(near(3.0, 2.0, 1, None), mm(0.9));
+        assert_eq!(near(30.0, 28.5, 0, None), 0);
+        assert_eq!(near(30.0, 35.0, 0, None), mm(3.0));
+        // The rest of a custom pad has its net.
+        assert_eq!(near(20.0, 10.1, 0, named[1].net), 0);
+
+        let mut dsn = b.clone();
+        dsn.pads.retain(|p| p.name.is_some());
+        assert_eq!(add_pad_rules(&mut dsn, &b), 2);
+        assert_eq!(
+            dsn.pads.len(),
+            b.pads
+                .iter()
+                .filter(|p| p.name.is_some() || p.net.is_none())
+                .count()
+        );
+        add_pad_rules(&mut dsn, &b);
+        assert_eq!(dsn.pads.len(), b.pads.len() - 1);
+    }
+
+    /// Two boards in one file: one with a round side and a hole in it, one with a curved side.
+    #[test]
+    fn panels_and_curves_on_the_edge() {
+        let src = r#"(kicad_pcb
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user))
+            (gr_line (start 0 0) (end 20 0) (layer "Edge.Cuts"))
+            (gr_line (start 20 0) (end 20 20) (layer "Edge.Cuts"))
+            (gr_line (start 20 20) (end 0 20) (layer "Edge.Cuts"))
+            (gr_line (start 0 20) (end 0 0) (layer "Edge.Cuts"))
+            (gr_circle (center 10 10) (end 12 10) (layer "Edge.Cuts"))
+            (gr_line (start 30 0) (end 40 0) (layer "Edge.Cuts"))
+            (gr_line (start 40 0) (end 40 10) (layer "Edge.Cuts"))
+            (gr_line (start 40 10) (end 30 10) (layer "Edge.Cuts"))
+            (gr_curve (pts (xy 30 10) (xy 26 10) (xy 26 0) (xy 30 0)) (layer "Edge.Cuts"))
+        )"#;
+        let b = from_str(src).unwrap();
+        assert_eq!(
+            b.outline,
+            Rect::new(Point::new(0, 0), Point::new(mm(40.0), mm(20.0)))
+        );
+        assert_eq!((b.boundary.len(), b.extra_boundaries.len()), (4, 1));
+        assert_eq!(b.keepouts.iter().filter(|k| k.cutout).count(), 1);
+        let left = b.extra_boundaries[0].iter().map(|p| p.x).min();
+        assert_eq!(left, Some(mm(27.0)), "the middle of the curve");
+    }
+
+    /// A rule area around the board with a window in it, with a round corner; a hole in a ring of copper.
+    #[test]
+    fn areas_with_windows_and_rings_without_a_net() {
+        let src = r#"(kicad_pcb
+            (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+            (gr_rect (start 0 0) (end 40 40) (layer "Edge.Cuts"))
+            (zone (layers "F.Cu") (keepout (tracks not_allowed) (vias not_allowed) (copperpour allowed))
+                (polygon (pts (arc (start 0 10) (mid 2.929 2.929) (end 10 0)) (xy 40 0) (xy 40 40) (xy 0 40)))
+                (polygon (pts (xy 5 5) (xy 35 5) (xy 35 35) (xy 5 35))))
+            (footprint "holder" (at 20 20)
+                (pad "" np_thru_hole circle (at 0 0) (size 3 3) (drill 2) (layers "*.Cu"))
+                (pad "" np_thru_hole circle (at 9 0) (size 2 2) (drill 2) (layers "*.Cu")))
+        )"#;
+        let b = from_str(src).unwrap();
+        let area = &b.keepouts[2];
+        let room = |x, y| area.distance(Point::new(mm(x), mm(y)), Point::new(mm(x), mm(y)));
+        assert_eq!(room(20.0, 20.0), mm(15.0) as f64);
+        assert_eq!(room(2.0, 20.0), 0.0);
+        assert!(room(1.0, 1.0) > 0.0, "outside the round corner");
+        assert_eq!(b.pads.len(), 1);
+        assert_eq!(b.pads[0].shape, PadShape::Circle { d: mm(3.0) });
+        assert_eq!((b.pads[0].layers.len(), b.pads[0].net), (2, None));
     }
 
     #[test]

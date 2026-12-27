@@ -14,6 +14,8 @@ impl<'a> RouterView<'a> {
     ///   clearance are less than that, the via is wider here by what is missing.
     /// - A pad may ask for more room than the placement leaves it, as a relay contact does next to
     ///   another one: no track could reach the neighbour. It keeps what there is up to there.
+    /// - Drawn copper has no net. If it covers a pad so that no track could get there without
+    ///   touching it, as an antenna does with its feed, it is of the pad's net.
     pub(crate) fn new(board: &'a Board) -> Self {
         let mut view = Cow::Borrowed(board);
         if board.rules.hole_clearance > 0 {
@@ -48,6 +50,12 @@ impl<'a> RouterView<'a> {
                 view.to_mut().pads[i].clearance = Some(room);
             }
         }
+        for (i, pad) in board.pads.iter().enumerate() {
+            let drawn = pad.net.is_none() && pad.name.is_none() && pad.drill.is_none();
+            if let Some(net) = drawn.then(|| net_below(board, pad)).flatten() {
+                view.to_mut().pads[i].net = Some(net);
+            }
+        }
         Self { board: view }
     }
 
@@ -63,6 +71,44 @@ impl<'a> RouterView<'a> {
             }
         }
     }
+}
+
+/// The net of the pads that touch `drawn` and that it leaves no free side, if it is one.
+fn net_below(board: &Board, drawn: &Pad) -> Option<NetId> {
+    let asked = board.pad_clearance(drawn);
+    let near = drawn.shape.bbox(drawn.at);
+    let mut touching = (board.pads.iter())
+        .filter(|o| o.net.is_some() && o.layers.iter().any(|l| drawn.layers.contains(l)))
+        .filter(|o| {
+            let b = o.shape.bbox(o.at);
+            b.min.x <= near.max.x
+                && near.min.x <= b.max.x
+                && b.min.y <= near.max.y
+                && near.min.y <= b.max.y
+        })
+        .filter(|o| pad_gap(drawn, o) <= 0.0)
+        .peekable();
+    let net = touching.peek()?.net;
+    let (mut one, mut shut) = (true, false);
+    for o in touching {
+        one &= o.net == net;
+        shut |= !has_free_side(board, drawn, o, asked.max(board.pad_clearance(o)));
+    }
+    net.filter(|_| one && shut)
+}
+
+/// Could a track leave `o` in the middle of one of its sides and stay `asked` away from `pad`?
+fn has_free_side(board: &Board, pad: &Pad, o: &Pad, asked: Nm) -> bool {
+    let (b, c) = (o.shape.bbox(o.at), o.at);
+    let half = board.rules.track_width / 2;
+    let sides = [
+        Point::new(b.min.x, c.y),
+        Point::new(b.max.x, c.y),
+        Point::new(c.x, b.min.y),
+        Point::new(c.x, b.max.y),
+    ];
+    let free = |&p: &Point| pad.shape.distance(pad.at, p) >= (asked + half) as f64;
+    sides.iter().any(free)
 }
 
 /// `asked`, or the distance from `pad` to the nearest pad of another net that no track could leave
@@ -81,18 +127,7 @@ fn room_around(board: &Board, pad: &Pad, asked: Nm) -> Nm {
                 && b.min.y < near.max.y
                 && near.min.y < b.max.y
         })
-        .filter(|o| {
-            let (b, c) = (o.shape.bbox(o.at), o.at);
-            let half = board.rules.track_width / 2;
-            let sides = [
-                Point::new(b.min.x, c.y),
-                Point::new(b.max.x, c.y),
-                Point::new(c.x, b.min.y),
-                Point::new(c.x, b.max.y),
-            ];
-            let free = |&p: &Point| pad.shape.distance(pad.at, p) >= (asked + half) as f64;
-            !sides.iter().any(free)
-        })
+        .filter(|o| !has_free_side(board, pad, o, asked))
         .map(|o| pad_gap(pad, o).max(0.0) as Nm)
         .fold(asked, Nm::min)
 }

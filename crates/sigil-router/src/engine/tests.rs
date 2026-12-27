@@ -1793,3 +1793,35 @@ fn narrower_tracks_where_room_is_missing() {
     assert!(widths.contains(&mm(0.4)) && widths.contains(&wide));
     assert!(widths.iter().all(|&w| w >= mm(0.4)));
 }
+
+/// Copper without a net is kept clear of, also by the net of a pad it touches. Only where it leaves no
+/// way to that pad, as an antenna on its feed, tracks may touch it.
+#[test]
+fn drawn_copper_is_kept_clear_of() {
+    let drawn = |x: f64, y: f64, w: f64, h: f64| Pad {
+        net: None,
+        shape: PadShape::Rect { w: mm(w), h: mm(h) },
+        ..pad(x, y, 1, 0)
+    };
+    let mut b = board(2);
+    b.nets = (1..=2)
+        .map(|n| Net::new(NetId(n), format!("N{n}")))
+        .collect();
+    b.pads = vec![
+        pad(4.0, 10.0, 1, 0),
+        pad(16.0, 10.0, 1, 0),
+        pad(10.0, 3.0, 2, 0),
+        pad(10.0, 17.0, 2, 0),
+        drawn(10.0, 10.0, 6.0, 1.0),
+        // Beside the pad, which can be left on the other sides.
+        drawn(4.0, 11.0, 0.5, 2.0),
+    ];
+    let res = route(&b, RouteOptions::default());
+    assert!(res.failed.is_empty());
+    assert_drc_clean(&b, &res);
+
+    b.pads[5] = drawn(4.0, 10.0, 3.0, 3.0);
+    let res = route(&b, RouteOptions::default());
+    assert!(res.failed.is_empty(), "the feed is reached");
+    assert!(b.pads[5].net.is_none());
+}
