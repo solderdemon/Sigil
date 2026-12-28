@@ -83,6 +83,7 @@ against (via count, total length, DRC).
 | 2026-12-22 | 0.1 a via costs 100 in the clean-up | **95/95** | **0 / 0 / 0 err / 0 warn** | 130 | **9 196 mm** | not measured alone | — | ADR-0013, update; mean over 3 seeds 120 → 138 vias, 9 519 → 9 169 mm. m68k 155 vias, 26 082 mm; mean over 2 seeds 90 → 153 vias, 26 763 → 26 015 mm |
 | 2026-12-25 | 0.1 release, 4 threads | **95/95** | **0 / 0 / 0 err / 0 warn** | 130 | **9 196 mm** | 9.6 s | — | ADR-0023, ADR-0024; same routes as before. m68k 155 vias, 26 082 mm, 56.4 s |
 | 2026-12-28 | after 0.2.1: faster GPU sweeps, `--push-passes 0` | **95/95** | **0 / 0 / 0 err / 0 warn** | 222 | **9 170 mm** | 1.7 s | **11.1 s** | was 15.5 s on the GPU; same copper as the CPU. More vias than above because the pushing passes are off. m68k: 252 vias, 25 786 mm, CPU 6.9 s, GPU 40.6 s |
+| 2026-12-28 | second route where zones are cut up anyway, 5 threads | **95/95** | **0 / 0 / 0 err / 0 warn** | 130 | **9 196 mm** | 9.5 s | — | ADR-0017; no such zones here, same routes as before. m68k 155 vias, 26 082 mm, 56.5 s |
 
 m68k-030-cpu (4 layers), CPU: PathFinder 139/139 nets, 478 vias, 26 567 mm, 341 s (DRC not
 measured); DRC-clean version **139/139, 0 violations, 0 unconnected**, 405 vias, 26 618 mm,

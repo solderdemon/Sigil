@@ -105,6 +105,10 @@ const SLIDE_PASSES: u32 = 6;
 /// Tries of a post-pass, each without the nets that had faults in the ones before.
 const POST_TRIES: u32 = 4;
 
+/// With this part of the track length on the layers of the zones, these are not whole any more, and
+/// a route with cheap tracks there may be the better one (ADR-0017).
+const ZONES_CUT_UP: f64 = 0.1;
+
 /// Fixed-point scale of the cost of one free cell.
 const SCALE: f32 = 10.0;
 
@@ -424,28 +428,44 @@ impl<S: WavefrontSolver> Router<S> {
     /// Route all nets one by one.
     async fn route_nets(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         let with_zones = self.route_once(board).await?;
-        if self.stopped || zone_layers(board, &self.options).is_empty() {
+        let zones = zone_layers(board, &self.options);
+        if self.stopped || zones.is_empty() {
             return Ok(with_zones);
         }
-        let open = |r: &RouteResult| unconnected(board, &r.tracks, &r.vias);
-        let left = open(&with_zones);
-        if left == 0 {
-            return Ok(with_zones);
-        }
+        let first = faults(board, &with_zones);
+        let left = first[0];
+        let in_zones = share_on(&with_zones.tracks, &zones);
         // A complete board is worth more than whole zones.
-        info!(
-            left,
-            "not complete: again with the zones' layers for tracks"
-        );
+        if left > 0 {
+            info!(
+                left,
+                "not complete: again with the zones' layers for tracks"
+            );
+        } else if cut_up_for_nothing(first, in_zones) {
+            info!(in_zones, "zones cut up: again with their layers for tracks");
+        } else {
+            return Ok(with_zones);
+        }
         let cost = std::mem::replace(&mut self.options.zone_track_cost, 0.0);
         let without = self.route_once(board).await;
         self.options.zone_track_cost = cost;
         let without = without?;
-        Ok(if open(&without) < left {
-            without
+        let other = faults(board, &without);
+        let better = if left > 0 {
+            other[0] < left
         } else {
-            with_zones
-        })
+            // Faults first, then vias.
+            (other, without.vias.len()) < (first, with_zones.vias.len())
+        };
+        info!(
+            ?first,
+            vias = with_zones.vias.len(),
+            ?other,
+            other_vias = without.vias.len(),
+            better,
+            "routed both ways"
+        );
+        Ok(if better { without } else { with_zones })
     }
 
     /// Route on a grid as fine as the board needs.
@@ -690,6 +710,23 @@ fn zone_layers(board: &Board, options: &RouteOptions) -> Vec<LayerId> {
     }
 }
 
+/// Did a complete route with these [`faults`] keep off the zones without keeping them whole? Then the
+/// way around them may have cost faults and vias for nothing. A route without faults stays: fewer vias
+/// alone are not worth more cuts in the zones.
+fn cut_up_for_nothing(faults: [usize; 3], in_zones: f64) -> bool {
+    faults != [0; 3] && in_zones >= ZONES_CUT_UP
+}
+
+/// The part of the length of `tracks` that is on `layers`.
+fn share_on(tracks: &[Track], layers: &[LayerId]) -> f64 {
+    let on: Vec<Track> = (tracks.iter())
+        .filter(|t| layers.contains(&t.layer))
+        .cloned()
+        .collect();
+    let length = |t: &[Track]| sigil_core::board::tracks_length(t) as f64;
+    length(&on) / length(tracks).max(1.0)
+}
+
 /// Back to the nets as they were `before`.
 fn restore(
     grid: &mut RoutingGrid,
@@ -908,6 +945,15 @@ fn judge(board: &Board, tracks: &[Track], vias: &[Via]) -> ([usize; 3], DrcRepor
     b.vias.extend_from_slice(vias);
     let r = sigil_core::drc::check(&b);
     ([r.unconnected, r.violations.len(), r.errors()], r)
+}
+
+/// What is wrong with a route, the worst first: open connections, violations, and errors. KiCad
+/// takes a pad with too few thermal spokes as an error, too.
+fn faults(board: &Board, r: &RouteResult) -> [usize; 3] {
+    let ([open, violations, errors], report) = judge(board, &r.tracks, &r.vias);
+    let starved = |i: &&Issue| i.kind == IssueKind::StarvedThermal;
+    let starved = report.issues.iter().filter(starved).count();
+    [open, violations, errors + starved]
 }
 
 /// `board` with a default track that is up to a fifth narrower, as far as its minimum allows it

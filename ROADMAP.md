@@ -1024,3 +1024,8 @@ Order matters: each step unblocks the next.
   (18.2 s); dispatches trimmed to the cap's box (11.0 → 11.5 s).
   Learned: z80 gives about two searches per GPU batch, far too few to fill the GPU, and a sweep touches many more cells than A*. More tuning of this kernel will not close a gap of 6×; that
   would take another algorithm (a frontier of active tiles, Δ-stepping), with no certain gain.
+- 2026-12-28 — pico-ice (the TODO of 2026-12-27; ADR-0017, addition): a complete first route with faults that has 10 % or more of its tracks in the zones is compared with one that may
+  use them freely. Seed 0, KiCad: 253 → **152 vias, 5 → 0 errors**, 69 → 80 s; seeds 1 and 2 took the second route before, too, as the first was incomplete. The sign is the share of
+  track in the zones (pico-ice 30 %, other complete first routes 0–4 %, but 51 % of the few new tracks of the coldfire DSN), not the salvage as the TODO had it. Of 14 boards with such zones only pico-ice changes (six of
+  them ran into the limit of 200–300 s, where there is no second route), so this is a safety net, not a general gain; coldfire showed that a route without faults has to stay. Still open: why repairing one plane after the clean-up sets off
+  conflicts among 80 nets on pico-ice, 20 s for nothing.

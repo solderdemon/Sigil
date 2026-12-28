@@ -6,6 +6,8 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ### Changed
 - `sigil route -b gpu` is about 28 % faster on z80, with the same copper. The CPU is still faster and stays the default.
+- Boards with zones on inner signal layers: a complete route that has faults and cuts up the zones all the same is made again with tracks allowed there,
+  and the better one counts (ADR-0017). pico-ice: 152 vias instead of 253, no KiCad errors instead of 5, in 80 s instead of 69 s.
 
 ## [0.2.1] - 2026-12-27
 

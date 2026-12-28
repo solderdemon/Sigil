@@ -978,6 +978,32 @@ fn tracks_cross_full_zones_where_they_must() {
     assert_drc_clean(&b, &res);
 }
 
+/// When a complete route is made again with cheap tracks in the zones (ADR-0017).
+#[test]
+fn zones_cut_up_for_nothing() {
+    let track = |x: f64, layer| Track {
+        start: Point::new(0, 0),
+        end: Point::new(mm(x), 0),
+        width: mm(0.2),
+        layer: LayerId(layer),
+        net: NetId(1),
+    };
+    let zones = [LayerId(1), LayerId(2)];
+    let tracks = [track(5.0, 0), track(2.0, 1), track(1.0, 2), track(2.0, 3)];
+    assert_eq!(super::share_on(&tracks, &zones), 0.3);
+    assert_eq!(super::share_on(&[], &zones), 0.0);
+
+    assert!(super::cut_up_for_nothing([0, 0, 24], 0.3));
+    assert!(
+        !super::cut_up_for_nothing([0, 0, 24], 0.04),
+        "zones are whole"
+    );
+    assert!(
+        !super::cut_up_for_nothing([0, 0, 0], 0.5),
+        "nothing to repair"
+    );
+}
+
 /// A net that its zone joins completely is repaired with tracks when another net cuts the
 /// zone.
 #[test]
