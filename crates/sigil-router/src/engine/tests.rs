@@ -1851,3 +1851,134 @@ fn drawn_copper_is_kept_clear_of() {
     assert!(res.failed.is_empty(), "the feed is reached");
     assert!(b.pads[5].net.is_none());
 }
+
+fn route_only(b: &Board, only: &[usize]) -> RouteResult {
+    let options = RouteOptions {
+        only: Some(only.to_vec()),
+        ..Default::default()
+    };
+    let res = route(b, options);
+    let mut routed = b.clone();
+    res.apply(&mut routed);
+    let r = drc::check(&routed);
+    assert!(r.violations.is_empty(), "{r:#?}");
+    res
+}
+
+fn nets_of(res: &RouteResult) -> Vec<u32> {
+    let vias = res.vias.iter().map(|v| v.net.0);
+    let mut nets: Vec<u32> = res.tracks.iter().map(|t| t.net.0).chain(vias).collect();
+    nets.sort_unstable();
+    nets.dedup();
+    nets
+}
+
+fn selected(connections: usize, open: usize) -> Option<crate::Selected> {
+    Some(crate::Selected {
+        connections,
+        open,
+        cut: 0,
+    })
+}
+
+/// Only the lines of the net that end at a selected pad are routed: to the neighbours in a row of pads.
+#[test]
+fn only_the_connections_of_selected_pads_are_routed() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "A"), Net::new(NetId(2), "B")];
+    b.pads = [2.0, 6.0, 11.0, 17.0].map(|x| pad(x, 10.0, 1, 0)).to_vec();
+    b.pads.extend([pad(8.0, 4.0, 2, 0), pad(8.0, 16.0, 2, 0)]);
+    let left = |res: &RouteResult| {
+        let mut b = b.clone();
+        res.apply(&mut b);
+        drc::check(&b).unconnected
+    };
+    assert_eq!(left(&RouteResult::default()), 4);
+    for (only, connections) in [
+        (vec![0], 1),
+        (vec![1], 2),
+        (vec![0, 1], 2),
+        (vec![3], 1),
+        (vec![0, 3], 2),
+        (vec![0, 1, 2, 3], 3),
+    ] {
+        let res = route_only(&b, &only);
+        assert_eq!(res.selected, selected(connections, 0), "{only:?}");
+        assert_eq!((left(&res), nets_of(&res)), (4 - connections, vec![1]));
+        assert_eq!((res.routed.clone(), res.failed.len()), (vec![NetId(1)], 0));
+    }
+    // What is joined already is not open, and copper that is there is used and not crossed.
+    b.tracks = vec![track((2.0, 10.0), (6.0, 10.0), 0, 1)];
+    let res = route_only(&b, &[0]);
+    assert_eq!(res.selected, selected(0, 0), "the line is at the other end");
+    assert_eq!(route_only(&b, &[1]).selected, selected(1, 0));
+    b.tracks.push(track((6.0, 10.0), (17.0, 10.0), 0, 1));
+    let res = route_only(&b, &[0, 1]);
+    assert_eq!((res.selected, res.tracks.len()), (selected(0, 0), 0));
+    let res = route_only(&b, &[4]);
+    assert_eq!((res.selected, nets_of(&res)), (selected(1, 0), vec![2]));
+}
+
+/// A selected pad is connected to the plane, the other pads of that net are left alone.
+#[test]
+fn a_selected_pad_gets_its_way_into_the_plane() {
+    for kind in [sigil_core::LayerKind::Plane, sigil_core::LayerKind::Signal] {
+        let mut b = board_with_planes();
+        b.layers
+            .iter_mut()
+            .skip(1)
+            .take(2)
+            .for_each(|l| l.kind = kind);
+        let res = route_only(&b, &[0]);
+        assert_eq!((res.selected, nets_of(&res)), (selected(1, 0), vec![1]));
+        assert_eq!(res.vias.len(), 1);
+        let a = b.pads.iter().position(|p| p.net == Some(NetId(3)));
+        let of_a = route_only(&b, &[a.unwrap()]);
+        assert_eq!((of_a.selected, nets_of(&of_a)), (selected(1, 0), vec![3]));
+        // Then it is done, and the other pads of the net are not its business.
+        res.apply(&mut b);
+        assert_eq!(route_only(&b, &[0]).selected, selected(0, 0));
+    }
+}
+
+/// Pads that a pour on a signal layer joins are not open. The router, which does not rely on pours, must
+/// not join them with tracks when something else is selected.
+#[test]
+fn pours_join_pads_that_are_not_selected() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "GND"), Net::new(NetId(2), "A")];
+    b.planes = vec![plane(1, 0)];
+    b.pads = vec![
+        pad(3.0, 3.0, 1, 0),
+        pad(17.0, 3.0, 1, 0),
+        pad(17.0, 17.0, 1, 0),
+        pad(3.0, 10.0, 2, 0),
+        pad(12.0, 10.0, 2, 0),
+    ];
+    let res = route_only(&b, &[3]);
+    assert_eq!((res.selected, nets_of(&res)), (selected(1, 0), vec![2]));
+    assert_eq!(route_only(&b, &[0, 1]).selected, selected(0, 0));
+}
+
+/// A track that is wanted cuts a pour in two. What the pour joined is routed again at a selected pad.
+#[test]
+fn what_a_selection_cuts_out_of_pours_is_routed() {
+    let mut b = board(2);
+    b.nets = vec![Net::new(NetId(1), "GND"), Net::new(NetId(2), "A")];
+    b.planes = vec![plane(1, 0)];
+    b.pads = vec![
+        pad(3.0, 10.0, 1, 0),
+        pad(17.0, 10.0, 1, 0),
+        pad(10.0, 1.0, 2, 0),
+        pad(10.0, 19.0, 2, 0),
+    ];
+    let res = route_only(&b, &[2]);
+    assert_eq!((res.selected, nets_of(&res)), (selected(1, 0), vec![2]));
+    let res = route_only(&b, &[0, 2]);
+    let both = crate::Selected {
+        connections: 2,
+        open: 0,
+        cut: 1,
+    };
+    assert_eq!((res.selected, nets_of(&res)), (Some(both), vec![1, 2]));
+}

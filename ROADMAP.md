@@ -240,7 +240,8 @@ Order matters: each step unblocks the next.
 - [x] `.kicad_pcb` import (reuse the S-expr parser): footprints, pads, zones, keep-outs, net classes
 - [x] Write routed `segment` / `via` back into `.kicad_pcb` (no DSN/SES round-trip needed)
 - [x] Respect pre-routed copper and complete partly routed nets (ADR-0008)
-- [ ] Routing of selected nets; rip-up of existing copper that is not locked
+- [x] Routing of a selection (ADR-0026)
+- [ ] Rip-up of existing copper that is not locked
 - [ ] Blind/buried vias, micro-vias
 
 ## Phase 3 — Quality
@@ -263,7 +264,7 @@ Order matters: each step unblocks the next.
 - [ ] WASM: publish npm package (CI)
 - [ ] WASM: run in a Web Worker
 - [x] KiCad plugin (ADR-0025): button, progress, stop, undo; `sigil route --remote`
-- [ ] KiCad plugin: selected nets only, the IPC API instead of SWIG, the official repository; test on Windows, Linux, KiCad 8 and 9
+- [ ] KiCad plugin: the IPC API instead of SWIG, the official repository; test on Windows, Linux, KiCad 8 and 9
 - [x] CI: GitHub Actions (fmt, clippy, tests, wasm check)
 - [ ] CI: desktop build
 
@@ -1029,3 +1030,8 @@ Order matters: each step unblocks the next.
   track in the zones (pico-ice 30 %, other complete first routes 0–4 %, but 51 % of the few new tracks of the coldfire DSN), not the salvage as the TODO had it. Of 14 boards with such zones only pico-ice changes (six of
   them ran into the limit of 200–300 s, where there is no second route), so this is a safety net, not a general gain; coldfire showed that a route without faults has to stay. Still open: why repairing one plane after the clean-up sets off
   conflicts among 80 nets on pico-ice, 20 s for nothing.
+- 2026-12-28 — Routing a selection (ADR-0026, `engine::select`, `--net`, `--pads`, the plugin). The router gets a board with the pieces of the nets as nets of their own, so it needed no
+  exceptions. Learned: only a run through KiCad showed that a pad on a plane must not stand for the whole plane (43 connections for one capacitor), and that inner planes need the net of
+  their own piece (36 tracks for one connection). Then tried in KiCad's PCB editor (10, macOS): choice, route, stop by Cancel, one
+  Undo and Redo for all of it. That found what scripts had not: "all 57 connections are routed" with four of them cut out of pours by the same tracks. These are routed again now, and KiCad
+  counts what is cut elsewhere. Not done: Windows, Linux, KiCad 8 and 9; what is routed first stands in the way of the rest (pico-ice 0 → 30 open), as existing copper never moves.

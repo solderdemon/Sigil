@@ -1320,14 +1320,14 @@ fn track_item(board: &Board, t: &Track) -> Item<'static> {
     }
 }
 
-struct Dsu(Vec<usize>);
+pub struct Dsu(Vec<usize>);
 
 impl Dsu {
-    fn new(n: usize) -> Self {
+    pub fn new(n: usize) -> Self {
         Self((0..n).collect())
     }
 
-    fn find(&mut self, mut x: usize) -> usize {
+    pub fn find(&mut self, mut x: usize) -> usize {
         while self.0[x] != x {
             self.0[x] = self.0[self.0[x]];
             x = self.0[x];
@@ -1335,7 +1335,7 @@ impl Dsu {
         x
     }
 
-    fn union(&mut self, a: usize, b: usize) {
+    pub fn union(&mut self, a: usize, b: usize) {
         let (a, b) = (self.find(a), self.find(b));
         if a != b {
             self.0[a.max(b)] = a.min(b);

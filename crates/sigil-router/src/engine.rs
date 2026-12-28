@@ -52,6 +52,7 @@
 //! * `nets` — what has to be connected, in which order;
 //! * `negotiate` — the PathFinder loop, on `congestion` (costs and pad bans), with nets
 //!   searched one by one (`search`), in lockstep (`lockstep`) or on threads (`workers`);
+//! * `select` — routing only the connections of a selection;
 //! * `salvage` — what stays when the negotiation did not solve every conflict;
 //! * `cleanup` — fewer vias and shorter paths after convergence;
 //! * `escape` — exact copper out of pads too tightly spaced for the grid;
@@ -68,6 +69,7 @@ mod options;
 mod pitch;
 mod salvage;
 mod search;
+mod select;
 mod shove;
 #[cfg(test)]
 mod tests;
@@ -89,7 +91,7 @@ use crate::{Progress, RouteError, RoutingGrid, Stage, Watch, WavefrontSolver, pa
 
 pub use geometry::backtrace;
 pub use negotiate::BATCH_MARGIN;
-pub use options::{RouteOptions, RouteResult};
+pub use options::{RouteOptions, RouteResult, Selected};
 
 use congestion::{Congestion, PadBans};
 use geometry::emit_geometry;
@@ -108,6 +110,9 @@ const POST_TRIES: u32 = 4;
 /// With this part of the track length on the layers of the zones, these are not whole any more, and
 /// a route with cheap tracks there may be the better one (ADR-0017).
 const ZONES_CUT_UP: f64 = 0.1;
+
+/// How often the connections at selected pads are routed that the tracks for them cut out of pours.
+const SELECTION_ROUNDS: usize = 3;
 
 /// Fixed-point scale of the cost of one free cell.
 const SCALE: f32 = 10.0;
@@ -175,6 +180,43 @@ impl<S: WavefrontSolver> Router<S> {
     }
 
     pub async fn route(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
+        let Some(only) = &self.options.only else {
+            return self.route_board(board).await;
+        };
+        let only = only.clone();
+        let mut now = board.clone();
+        let mut selection = select::Selection::new(&now, &only, &self.options);
+        let mut out = RouteResult::default();
+        let mut done = Selected {
+            connections: selection.connections,
+            ..Default::default()
+        };
+        for _ in 0..SELECTION_ROUNDS {
+            if selection.connections == 0 {
+                break;
+            }
+            let mut found = self.route_board(&selection.board).await?;
+            let open = selection.finish(&mut found);
+            found.apply(&mut now);
+            out.append(found);
+            // The new tracks cut pours, also those that joined the selected pads.
+            selection = select::Selection::new(&now, &only, &self.options);
+            let cut = selection.connections.saturating_sub(open);
+            done.connections += cut;
+            done.cut += cut;
+            if cut == 0 || out.stopped {
+                break;
+            }
+            info!(cut, "pours cut at the selected pads: again for these");
+        }
+        done.open = selection.connections;
+        out.failed = selection.open_nets();
+        out.routed.retain(|n| !out.failed.contains(n));
+        out.selected = Some(done);
+        Ok(out)
+    }
+
+    async fn route_board(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         let out = self.route_view(board).await?;
         // Whether it is room that is missing.
         let short = out.conflicts > 0 && !self.stopped;
@@ -429,7 +471,8 @@ impl<S: WavefrontSolver> Router<S> {
     async fn route_nets(&mut self, board: &Board) -> Result<RouteResult, RouteError> {
         let with_zones = self.route_once(board).await?;
         let zones = zone_layers(board, &self.options);
-        if self.stopped || zones.is_empty() {
+        // Without the zones as planes, their nets would be routed too, selected or not.
+        if self.stopped || zones.is_empty() || self.options.only.is_some() {
             return Ok(with_zones);
         }
         let first = faults(board, &with_zones);

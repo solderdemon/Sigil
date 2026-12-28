@@ -41,6 +41,44 @@ def open_connections(board):
     return connectivity.GetUnconnectedCount(False)
 
 
+def selected_pads(board):
+    """The pads of what is selected: pads, footprints, groups, and tracks and vias with the pads they lead to."""
+    pads, copper = {}, []
+
+    def add(item):
+        if isinstance(item, pcbnew.FOOTPRINT):
+            for pad in item.Pads():
+                add(pad)
+        elif isinstance(item, pcbnew.PAD):
+            if item.GetNetCode() > 0 and item.IsOnCopperLayer():
+                pads[item.m_Uuid.AsString()] = item
+        elif isinstance(item, pcbnew.PCB_TRACK):  # Arcs and vias are tracks, too.
+            copper.append(item)
+        elif isinstance(item, pcbnew.PCB_GROUP):
+            for member in item.GetItems():
+                add(member.Cast())
+
+    for footprint in board.GetFootprints():
+        for item in [footprint] if footprint.IsSelected() else footprint.Pads():
+            if item.IsSelected():
+                add(item)
+    for item in [*board.GetTracks(), *board.Groups()]:
+        if item.IsSelected():
+            add(item)
+
+    connectivity = board.GetConnectivity()
+    seen = set()
+    while copper:
+        track = copper.pop()
+        key = track.m_Uuid.AsString()
+        if key not in seen:
+            seen.add(key)
+            copper.extend(connectivity.GetConnectedTracks(track))
+            for pad in connectivity.GetConnectedPads(track):
+                add(pad)
+    return list(pads.values())
+
+
 def check_outline(board):
     """Without a closed outline nothing can say where the board ends."""
     try:
@@ -57,7 +95,9 @@ def check_outline(board):
 class Job:
     """One route. `poll` is to be called now and then, until `finished`."""
 
-    def __init__(self, board, seconds):
+    def __init__(self, board, seconds, pads=None):
+        """`pads`: route only the open connections that end there."""
+        self.selection = pads is not None
         self.progress = None
         self.result = None
         self.error = None
@@ -66,6 +106,8 @@ class Job:
         self._dir = Path(tempfile.mkdtemp(prefix="sigil-"))
         try:
             command = [str(binary()), "route", *self._export(board), "--remote"]
+            if pads is not None:
+                command += ["--pads", str(self._write_pads(pads))]
             command += ["--time-limit", str(seconds), "--threads", str(max(1, (os.cpu_count() or 2) - 1))]
             self._log = open(self._dir / "sigil.log", "w+", encoding="utf-8", errors="replace")
             self._process = subprocess.Popen(
@@ -94,6 +136,19 @@ class Job:
         if board.GetFileName() and project.is_file():
             shutil.copy(project, copy.with_suffix(".kicad_pro"))
         return [str(copy), "-o", str(self._dir / "routed.kicad_pcb")]
+
+    def _write_pads(self, pads):
+        path = self._dir / "pads.json"
+        listed = [
+            {
+                "name": f"{pad.GetParentFootprint().GetReference()}-{pad.GetNumber()}",
+                "net": pad.GetNetname(),
+                "at": [pad.GetPosition().x, pad.GetPosition().y],
+            }
+            for pad in pads
+        ]
+        path.write_text(json.dumps(listed), encoding="utf-8")
+        return path
 
     def _read(self):
         for line in self._process.stdout:
@@ -150,6 +205,12 @@ class Job:
         shutil.rmtree(self._dir, ignore_errors=True)
 
 
+def fill_zones(board):
+    zones = board.Zones()
+    if len(zones):
+        pcbnew.ZONE_FILLER(board).Fill(zones)
+
+
 def apply(board, result):
     """Add the copper of `result` to `board` and fill its zones. Returns how many tracks and vias it is."""
     nets, layers = {}, {}
@@ -190,7 +251,6 @@ def apply(board, result):
     # Only when all of them are there: all or nothing.
     for item in items:
         board.Add(item)
-    zones = board.Zones()
-    if items and len(zones):
-        pcbnew.ZONE_FILLER(board).Fill(zones)
+    if items:
+        fill_zones(board)
     return len(result["tracks"]), len(result["vias"])

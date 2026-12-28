@@ -88,6 +88,11 @@ pub fn print_result(board: &Board, res: &RouteResult, report: &DrcReport) {
         "unconnected": report.unconnected,
         "violations": report.violations.len(),
         "stopped": res.stopped,
+        // Only of a selection: its connections, how many of them are open, and how many of them were
+        // made by pours that the new tracks cut.
+        "selected": res.selected.map(|s| {
+            json!({ "connections": s.connections, "open": s.open, "cut": s.cut })
+        }),
     }}));
 }
 

@@ -32,6 +32,8 @@ The copper pours are hidden here.</sub></p>
 Sigil takes the clearances, net classes and holes from your project and leaves the tracks alone that are there already: lay the critical ones by hand first. You see the
 progress, can stop at any time and keep what is done, and one **Undo** takes it all back. Then run the design rules checker, as with any router.
 
+To route only a part of the board, select footprints, pads or tracks before you press the button: Sigil then offers to route only the connections that end there. Do that for what has to come first; the rest of a dense board is better routed in one go.
+
 Tested with KiCad 10 on macOS. The package also has binaries for Windows and Linux and should work from KiCad 8 on, but nobody has tried that yet:
 please [tell us](https://github.com/solderdemon/Sigil/issues).
 
@@ -39,7 +41,7 @@ What the plugin does not do yet:
 
 - It does not read custom rules (`.kicad_dru`). The design rules checker does, so it shows where they are broken.
 - It routes differential pairs like any two nets: lay them by hand first. No length matching, no blind or buried vias.
-- It routes the whole board, not a selection.
+- It does not move tracks that are there. After a selection it may not find a way for all of the rest, which it would have found for the whole board at once.
 
 ## Results
 

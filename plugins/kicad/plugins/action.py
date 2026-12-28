@@ -24,15 +24,21 @@ def plural(n, word):
 class Window(wx.Dialog):
     """Before, during and after a route. Ends with wx.ID_OK if there is a result to apply."""
 
-    def __init__(self, parent, board, to_route):
+    def __init__(self, parent, board, to_route, pads):
         super().__init__(parent, title=TITLE, style=wx.DEFAULT_DIALOG_STYLE)
         self.board = board
         self.to_route = to_route
+        self.pads = pads
         self.job = None
 
-        self.headline = wx.StaticText(self, label=f"{plural(to_route, 'connection')} to route")
+        self.headline = wx.StaticText(self, label=plural(to_route, "open connection"))
         self.headline.SetFont(self.headline.GetFont().Bold().Scaled(1.2))
         self.details = wx.StaticText(self, label="Tracks and vias that are on the board stay as they are.")
+        self.everything = wx.RadioButton(self, label="The whole board", style=wx.RB_GROUP)
+        self.selection = wx.RadioButton(self, label=f"Only what ends at the {plural(len(pads), 'selected pad')}")
+        self.selection.SetValue(bool(pads))
+        self.everything.Show(bool(pads))
+        self.selection.Show(bool(pads))
         self.bar = wx.Gauge(self, range=max(1, to_route), size=self.FromDIP(wx.Size(380, -1)))
         self.bar.Hide()
         self.limit_label = wx.StaticText(self, label="Stop after")
@@ -51,7 +57,7 @@ class Window(wx.Dialog):
         buttons.Add(self.go)
 
         column = wx.BoxSizer(wx.VERTICAL)
-        for item in (self.headline, self.details, self.bar, limit):
+        for item in (self.headline, self.details, self.everything, self.selection, self.bar, limit):
             column.Add(item, 0, wx.EXPAND | wx.BOTTOM, self.FromDIP(12))
         column.SetMinSize(self.FromDIP(wx.Size(420, -1)))
         column.Add(buttons, 0, wx.EXPAND)
@@ -78,11 +84,14 @@ class Window(wx.Dialog):
             return
         try:
             with wx.BusyCursor():
-                self.job = router.Job(self.board, self.limit.GetValue() * 60)
+                pads = self.pads if self.selection.GetValue() else None
+                self.job = router.Job(self.board, self.limit.GetValue() * 60, pads)
         except router.RouterError as e:
             self.fail(str(e))
             return
-        for item in (self.limit_label, self.limit, self.limit_unit):
+        if pads:
+            self.to_route = 0  # Sigil counts them.
+        for item in (self.everything, self.selection, self.limit_label, self.limit, self.limit_unit):
             item.Hide()
         self.bar.Show()
         self.say("Routing…", "Reading the board")
@@ -101,6 +110,9 @@ class Window(wx.Dialog):
             return
         p = self.job.progress
         if p:
+            if self.job.selection and p["open"] > self.to_route:
+                self.to_route = p["open"]
+                self.bar.SetRange(self.to_route)
             left = min(p["open"], self.to_route)
             self.bar.SetValue(self.to_route - left)
             self.say(STAGES.get(p["stage"], "Routing…"), f"{plural(left, 'connection')} open, {plural(p['vias'], 'via')}")
@@ -120,7 +132,7 @@ class SigilPlugin(pcbnew.ActionPlugin):
     def defaults(self):
         self.name = "Route with Sigil"
         self.category = "Routing"
-        self.description = "Route all open connections of the board"
+        self.description = "Route the open connections of the board, or of what is selected"
         self.show_toolbar_button = True
         self.icon_file_name = str(HERE / "icon.png")
         self.dark_icon_file_name = str(HERE / "icon_dark.png")
@@ -134,20 +146,34 @@ class SigilPlugin(pcbnew.ActionPlugin):
                 wx.MessageBox("Every connection of this board is routed.", TITLE, wx.OK | wx.ICON_INFORMATION, parent)
                 return
             router.check_outline(board)
-            window = Window(parent, board, to_route)
+            window = Window(parent, board, to_route, router.selected_pads(board))
             try:
                 if window.ShowModal() != wx.ID_OK:
                     return
                 result = window.job.result
             finally:
                 window.Destroy()
+            selected = result.get("selected")
+            if selected and not selected["connections"]:
+                text = "Nothing is open at the selected pads. The board was not changed."
+                wx.MessageBox(text, TITLE, wx.OK | wx.ICON_INFORMATION, parent)
+                return
             with wx.BusyCursor():
+                if selected:
+                    # Up to date zones may join more than before. That must not hide what is cut.
+                    router.fill_zones(board)
+                    to_route = router.open_connections(board)
                 tracks, vias = router.apply(board, result)
                 left = router.open_connections(board)
             pcbnew.Refresh()
         except router.RouterError as e:
             wx.MessageBox(str(e), TITLE, wx.OK | wx.ICON_ERROR, parent)
             return
+        cut = 0
+        if selected:
+            # What else is open now was joined by zones before.
+            cut = left - to_route + selected["connections"] - selected["cut"] - selected["open"]
+            to_route, left = selected["connections"], selected["open"]
         if left:
             text = f"{to_route - left} of {plural(to_route, 'connection')} routed, {left} still open."
             if result["stopped"]:
@@ -155,5 +181,7 @@ class SigilPlugin(pcbnew.ActionPlugin):
         else:
             text = f"{'The connection is' if to_route == 1 else f'All {to_route} connections are'} routed."
         text += f"\n\n{plural(tracks, 'track')} and {plural(vias, 'via')} were added. Undo takes them back."
+        if cut > 0:
+            text += f"\n\nTracks cut through zones: {plural(cut, 'other connection')} that they made {'is' if cut == 1 else 'are'} open now. A route of the whole board can close them where there is room."
         text += "\nRun the design rules checker before you order the board."
         wx.MessageBox(text, TITLE, wx.OK | wx.ICON_INFORMATION, parent)

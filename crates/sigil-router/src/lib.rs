@@ -31,7 +31,7 @@ pub mod widen;
 pub mod window;
 
 pub use cpu::CpuSolver;
-pub use engine::{RouteOptions, RouteResult, Router};
+pub use engine::{RouteOptions, RouteResult, Router, Selected};
 pub use error::RouteError;
 pub use grid::{CellIdx, RoutingGrid};
 pub use progress::{Progress, Stage, Watch};

@@ -125,6 +125,9 @@ pub struct RouteOptions {
     /// the pads around it. `None` = the default width: the board may not allow less, and a
     /// DSN does not say.
     pub neck_width: Option<Nm>,
+    /// Route only the open connections that end at these pads (indices into [`Board::pads`]; ADR-0026).
+    /// `None` = all of the board.
+    pub only: Option<Vec<usize>>,
 }
 
 impl Default for RouteOptions {
@@ -166,8 +169,20 @@ impl Default for RouteOptions {
             cleanup_length: true,
             push_passes: 30,
             neck_width: None,
+            only: None,
         }
     }
+}
+
+/// What became of a selection ([`RouteOptions::only`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Selected {
+    /// Connections that were open at the selected pads, or that the new tracks cut out of pours there.
+    pub connections: usize,
+    /// Those that are open now.
+    pub open: usize,
+    /// Those of `connections` that the new tracks cut.
+    pub cut: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -202,6 +217,8 @@ pub struct RouteResult {
     /// The [`crate::Watch`] ended the route early: nets may be open that a full run connects,
     /// and the clean-up is not finished.
     pub stopped: bool,
+    /// Set if only a selection was routed.
+    pub selected: Option<Selected>,
     /// Counters of the sweep prototype, when it was the solver.
     pub sweep: Option<crate::SweepStats>,
 }
@@ -211,5 +228,26 @@ impl RouteResult {
     pub fn apply(&self, board: &mut Board) {
         board.tracks.extend(self.tracks.iter().cloned());
         board.vias.extend(self.vias.iter().cloned());
+    }
+
+    /// Add what a later route found with the copper of this one in place.
+    pub(super) fn append(&mut self, later: Self) {
+        self.tracks.extend(later.tracks);
+        self.vias.extend(later.vias);
+        self.routed.extend(later.routed);
+        self.routed.sort_unstable();
+        self.routed.dedup();
+        self.failed = later.failed;
+        self.expansions += later.expansions;
+        self.batches += later.batches;
+        self.window_fallbacks += later.window_fallbacks;
+        self.pf_searches += later.pf_searches;
+        self.pf_window_cells += later.pf_window_cells;
+        self.grid_cells = self.grid_cells.max(later.grid_cells);
+        self.iterations += later.iterations;
+        self.conflicts = later.conflicts;
+        self.parallel_nets += later.parallel_nets;
+        self.stopped = later.stopped;
+        self.sweep = later.sweep.or(self.sweep.take());
     }
 }

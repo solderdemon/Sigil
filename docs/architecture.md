@@ -85,6 +85,9 @@ out and the rest of their net is routed ([ADR-0012](adr/0012-incomplete-routings
 still missing may push other nets aside (`shove`, below). Then the whole negotiation runs again from
 there, up to `renegotiations` times, while that connects more.
 
+With a selection (`RouteOptions::only`), `select` first makes every piece of a net that is not to be joined
+a net of its own, and turns the result back afterwards (ADR-0026).
+
 Via clean-up (after that): `present` is raised to the cap so foreign footprints are
 effectively walls; each net with vias (most first) is rerouted with `cleanup_via_cost` and
 kept only if it has fewer vias and is conflict-free in both directions (its line/vias

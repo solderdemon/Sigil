@@ -319,10 +319,41 @@ struct RouteArgs {
     /// The result then depends on the speed of the computer.
     #[arg(long, value_name = "SECONDS", value_parser = seconds)]
     time_limit: Option<Duration>,
+    /// Route only this net (again for more of them). Everything else on the board stays as it is, open
+    /// connections included.
+    #[arg(long = "net", value_name = "NAME")]
+    nets: Vec<String>,
+    /// Route only the open connections that end at these pads, besides those of `--net`: a JSON file
+    /// with a list of `{"name": "U1-14", "net": "SDA", "at": [x, y]}`, in nm.
+    #[arg(long, value_name = "FILE")]
+    pads: Option<PathBuf>,
     /// For programs that run `sigil`: progress and the new copper as JSON on stdout, one object per
     /// line. A line on stdin, or its end, stops the route like `--time-limit` does.
     #[arg(long)]
     remote: bool,
+}
+
+/// A pad in the file of `--pads`.
+#[derive(serde::Deserialize)]
+struct SelectedPad {
+    name: String,
+    net: String,
+    at: [i64; 2],
+}
+
+impl SelectedPad {
+    /// Names are not unique, so the place decides; it may be rounded.
+    fn find(&self, board: &Board) -> Option<usize> {
+        let net = board.nets.iter().find(|n| n.name == self.net)?.id;
+        let off = |i: usize| {
+            let at = board.pads[i].at;
+            (at.x - self.at[0]).abs().max((at.y - self.at[1]).abs())
+        };
+        let named = |i: usize| board.pads[i].name.as_deref() == Some(self.name.as_str());
+        (0..board.pads.len())
+            .filter(|&i| board.pads[i].net == Some(net) && off(i) <= 1_000)
+            .min_by_key(|&i| (!named(i), off(i)))
+    }
 }
 
 /// What ends a route early.
@@ -380,7 +411,38 @@ impl RouteArgs {
             present_growth: self.present_growth,
             present_max: self.present_max,
             history_factor: self.history_factor,
+            only: None,
         }
+    }
+
+    /// The pads of `--net` and `--pads`; `None` if there is no selection.
+    fn only(&self, board: &Board) -> Result<Option<Vec<usize>>> {
+        if self.nets.is_empty() && self.pads.is_none() {
+            return Ok(None);
+        }
+        let mut only = Vec::new();
+        for name in &self.nets {
+            let Some(net) = board.nets.iter().find(|n| n.name == *name) else {
+                bail!("the board has no net {name}");
+            };
+            let of_net = |&i: &usize| board.pads[i].net == Some(net.id);
+            only.extend((0..board.pads.len()).filter(of_net));
+        }
+        if let Some(path) = &self.pads {
+            let src = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let pads: Vec<SelectedPad> = serde_json::from_str(&src)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            for pad in &pads {
+                let Some(i) = pad.find(board) else {
+                    bail!("the board has no pad {} of net {}", pad.name, pad.net);
+                };
+                only.push(i);
+            }
+        }
+        only.sort_unstable();
+        only.dedup();
+        Ok(Some(only))
     }
 }
 
@@ -1011,7 +1073,11 @@ fn route_best(mut board: Board, args: &RouteArgs) -> Result<Routed> {
         b => b,
     };
     let cpu = matches!(backend, Backend::Cpu);
-    let variants = optimize::variants(&args.options(), n, cpu);
+    let options = RouteOptions {
+        only: args.only(&board)?,
+        ..args.options()
+    };
+    let variants = optimize::variants(&options, n, cpu);
     let cores = std::thread::available_parallelism().map_or(1, |p| p.get());
     let (jobs, threads) = plan_concurrency(
         cores,
