@@ -50,7 +50,7 @@ sigil route examples/boards/solderdemon/z80.dsn
 # a DSN, with the rules that it leaves out taken from the KiCad board
 sigil route board.dsn --kicad-board board.kicad_pcb
 
-# only two nets (new after 0.2.1)
+# only two nets
 sigil route board.kicad_pcb --net SDA --net SCL
 
 # ten tries with other net orders, the best one counts

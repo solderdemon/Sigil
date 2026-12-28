@@ -3233,7 +3233,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sigil-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3250,14 +3250,14 @@ dependencies = [
 
 [[package]]
 name = "sigil-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "sigil-desktop"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "pollster",
  "serde",
@@ -3274,7 +3274,7 @@ dependencies = [
 
 [[package]]
 name = "sigil-gpu"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "futures-channel",
@@ -3288,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "sigil-io"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "sigil-router"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "pollster",
@@ -3310,7 +3310,7 @@ dependencies = [
 
 [[package]]
 name = "sigil-wasm"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",

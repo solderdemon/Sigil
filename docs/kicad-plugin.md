@@ -41,9 +41,6 @@ If connections stay open, more time can help, and so can more room: a narrower t
 
 ## Route a selection
 
-> [!NOTE]
-> New after 0.2.1. Until the next release, [build the plugin yourself](#build-the-package) to use it.
-
 Select footprints, pads, groups or tracks before you press the button. Sigil then offers to route only the connections that end there.
 
 Do this for what has to come first, not chip after chip: what is routed stays where it is, and the rest may not find a way that it would have found

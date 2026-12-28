@@ -4,6 +4,10 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+Routing only what is selected.
+
 ### Added
 - Routing a selection (ADR-0026): with footprints, pads, groups or tracks selected, the KiCad plugin offers to route only the connections that end there. On the command line:
   `--net NAME` and `--pads FILE`; the `result` of `--remote` has `selected` with the number of connections, of those still open, and of those that the new tracks cut out of zones.
@@ -12,6 +16,7 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 - `sigil route -b gpu` is about 28 % faster on z80, with the same copper. The CPU is still faster and stays the default.
 - Boards with zones on inner signal layers: a complete route that has faults and cuts up the zones all the same is made again with tracks allowed there,
   and the better one counts (ADR-0017). pico-ice: 152 vias instead of 253, no KiCad errors instead of 5, in 80 s instead of 69 s.
+- The README is shorter, with guides in `docs/`: the KiCad plugin, the command line, the benchmarks. How to build, test and measure is in `CONTRIBUTING.md`.
 
 ## [0.2.1] - 2026-12-27
 

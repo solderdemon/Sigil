@@ -36,6 +36,7 @@ The copper pours are hidden here.</sub></p>
 
 - **Follows the rules of your project**: clearances, net classes, track widths, vias, holes and the board edge.
 - **Leaves your tracks alone.** Lay the critical ones by hand, and Sigil routes the rest around them.
+- **Routes all of the board, or only what you select**: footprints, pads or tracks.
 - **Keeps planes whole** where it can, and connects their nets with vias.
 - **Is easy to stop and to take back.** You see the progress, can keep what is done at any time, and one Undo removes it all.
 - **Checks its own work** with a design rules checker on the real copper shapes.

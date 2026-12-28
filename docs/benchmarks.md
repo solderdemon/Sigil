@@ -49,6 +49,7 @@ Every pair of numbers is **Sigil / Freerouting**; "Vias by hand" is the original
 - **Dense boards are not solved.** On Glasgow and ULX3S neither router comes close to finishing in two minutes.
 - The errors that remain for Sigil: vias as the board's own class defines them (Lily58, 56), an antenna that is one piece of copper with ground
   (Watchy), openings in the solder mask that belong to no pad (ULX3S, HackRF) and pads with too few thermal spokes (pico-ice, 5).
+- These are the numbers of 0.2.1. In 0.3.0 pico-ice comes out better, with 152 vias and no KiCad errors in 80 s; the sixteen boards were not all measured again.
 - One seed on one board is noise: the same router can come out ten percent better or worse with another order of the nets.
 
 ## The reference boards in this repository
