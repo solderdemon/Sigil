@@ -28,7 +28,7 @@ nets, so they never showed it.
   74 holdout boards: 3 better, none worse. In neither set does the router add a clearance
   violation any more.
 - A pin that is too tight for its net's class is now left unrouted instead of routed with a
-  violation. Neck-down is the real answer (ROADMAP).
+  violation. Neck-down is the real answer (ADR-0012, ADR-0014).
 
 ## Update 2026-12-16: the via of a class
 A class can name its own via (`use_via`; `Net::via`, `Board::via_of`). The SES import of KiCad takes

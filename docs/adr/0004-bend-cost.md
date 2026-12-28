@@ -28,7 +28,7 @@ equal-cost paths become staircases. Freerouting's z80 has 2 144 bends; we had 2 
   keys changed, but the A* stopping rule makes the output independent of it: z80
   default 6.1 s → **3.9 s**, m68k 31.6 s → **19.3 s**, routes identical.
 - **GPU and sweep solvers refuse** a bend cost (`sweep::no_bends`): `WindowProblem` and
-  the WGSL kernels have no direction states. TODO(phase 1).
+  the WGSL kernels have no direction states.
 - Tests: the bend field against an independently written Dijkstra over explicit
   compass directions (orthogonal and 45°), backtraced paths cost exactly their
   distance, A* = full field with bends, straighter paths on noisy costs, DRC-clean

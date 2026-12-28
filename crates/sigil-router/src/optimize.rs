@@ -2,7 +2,7 @@
 //! orders (and, on the CPU, with and without a bend cost) and keep the best result.
 //!
 //! PathFinder's outcome depends on the order nets are routed in: on z80 the via count
-//! moves by ±15 % with tie-breaking alone (ROADMAP log, 2026-12-13). Restarts turn that
+//! moves by ±15 % with tie-breaking alone. Restarts turn that
 //! noise into a search: every attempt is independent, so a front-end can run them in
 //! parallel (the CLI uses threads; this crate has none, to stay wasm-compatible) and pick
 //! the winner with [`best`].

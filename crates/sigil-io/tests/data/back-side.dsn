@@ -1,4 +1,4 @@
-(pcb "/private/tmp/claude-501/s/439796635815/scratchpad/back/back-side.dsn"
+(pcb "back-side.dsn"
   (parser
     (string_quote ")
     (space_in_quoted_tokens on)

@@ -5,12 +5,12 @@ Keep it short and current: if you change a convention, update this file in the s
 
 ## What we are building
 
-Sigil is a PCB autorouter in Rust whose hot loop runs on the GPU (wgpu compute). Targets:
-CLI (`sigil-cli`), desktop (Tauri 2, `apps/desktop`), and a WASM **library** (`sigil-wasm`)
+Sigil is a PCB autorouter in Rust, on the CPU and optionally on the GPU (wgpu compute). Targets:
+KiCad plugin (`plugins/kicad`, runs the CLI), CLI (`sigil-cli`), desktop (Tauri 2, `apps/desktop`), and a WASM **library** (`sigil-wasm`)
 that a *separate* web repository consumes as an npm package. No web UI lives here.
 
-Where we are and what is next: [ROADMAP.md](ROADMAP.md). Why things are the way they are:
-[docs/adr/](docs/adr/). How the pieces fit: [docs/architecture.md](docs/architecture.md).
+Why things are the way they are: [docs/adr/](docs/adr/README.md). How the pieces fit:
+[docs/architecture.md](docs/architecture.md). The rules for people: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Crate boundaries (enforced by Cargo deps — do not add back-edges)
 
@@ -35,7 +35,7 @@ sigil-router  ←  sigil-gpu
    `CpuSolver` (`crates/sigil-gpu/tests/matches_cpu.rs`). Change the cost model in
    `sigil_router::solver::step_cost` and the WGSL shader **together** (grid arrays:
    `cost`, `owner`, `via_penalty`, `dir_extra`, `diag_extra`). A GPU solver that cannot
-   do part of the model must refuse the request (as with 45° steps today), never
+   do part of the model must refuse the request (as with a bend cost today), never
    approximate it. The parity test has already caught a CPU-side bug once.
 3. **Solver API is async** (`WavefrontSolver::solve`) because WebGPU cannot block.
    Native code uses `pollster::block_on`. Do not add blocking calls to `sigil-gpu`.
@@ -47,7 +47,7 @@ sigil-router  ←  sigil-gpu
 6. Errors: `thiserror` in libraries, `anyhow` only in binaries.
 7. Logging: `tracing`, never `println!` in libraries.
 8. **Benchmark on the real boards** in `examples/boards/solderdemon/` after any router
-   change (`sigil bench <dsn>`) and add a row to the progress table in its README.
+   change (`sigil bench <dsn>`) and update the numbers in its README if they move.
    The built-in DRC (`sigil_core::drc`) is the judge: a router change that leaves DRC
    violations or unconnected connections on z80 is a regression, whatever the router says.
    Our DRC only sees what the DSN carries: after larger changes let KiCad judge, too
@@ -80,9 +80,10 @@ with a GPU, make sure it actually ran (`cargo test -p sigil-gpu -- --nocapture`)
 
 ## Leaving context for the next agent
 
-- Tick/add items in **ROADMAP.md** (it is the task list) and add a dated line to its
-  *Log* section: what you did, what is half-done, what you learned.
+- What users notice goes into **CHANGELOG.md** under *Unreleased*.
+- If there is a `notes/` directory (the maintainer's working notes, not in git), add a dated line
+  to the log in `notes/ROADMAP.md`: what you did, what is half-done, what you learned.
 - Record a decision with lasting consequences as a new ADR in `docs/adr/` (copy the format
   of 0001). Small decisions go in the commit message.
-- Leave `TODO(phase N): …` comments for known gaps, matching the ROADMAP phase.
+- Leave `TODO: …` comments for known gaps.
 - Docs and code comments are in English.

@@ -1,0 +1,16 @@
+name: How it went on my system
+description: You tried Sigil on Windows, Linux or an older KiCad. Good news counts, too
+body:
+  - type: input
+    id: system
+    attributes:
+      label: Operating system and KiCad version
+      placeholder: Windows 11, KiCad 9.0.4
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Does it start, and how did the board come out?
+    validations:
+      required: true

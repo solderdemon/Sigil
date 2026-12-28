@@ -257,7 +257,7 @@ struct RouteArgs {
     /// growing a tree one connection at a time (ADR-0002).
     #[arg(long)]
     connections: bool,
-    /// 45° moves (8-neighbourhood in the plane). CPU backends only for now.
+    /// 45° moves (8-neighbourhood in the plane).
     #[arg(long)]
     diagonal: bool,
     /// Extra cost of a 45° step, in free cells.

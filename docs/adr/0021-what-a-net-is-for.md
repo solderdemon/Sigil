@@ -5,7 +5,7 @@ Date: 2026-12-22 · Status: accepted as a prototype, off by default (`--intent`)
 ## Context
 
 A netlist says what is connected, not why. Freerouting and Sigil treat `+3V3`, a clock and an LED alike, apart from their net
-class. The user wants Sigil to differ by understanding the circuit, perhaps with a language model. A language model should not draw tracks:
+class. Sigil could do better by understanding the circuit, perhaps with a language model. A language model should not draw tracks:
 that takes exact geometry, which the router has. It could say what a net is for.
 
 ## Decision

@@ -1,7 +1,6 @@
 # ADR-0003: 45° steps on the routing grid
 
-Date: 2026-12-13 · Status: accepted (opt-in, `RouteOptions::diagonal` / `--diagonal`;
-CPU solvers only)
+Date: 2026-12-13 · Status: accepted (opt-in, `RouteOptions::diagonal` / `--diagonal`)
 
 ## Context
 Freerouting's z80 result has ~30 % of its track length on 45° segments; ours had none.
@@ -33,7 +32,8 @@ lattice points being exact.
   admissible and consistent.
 - **GPU**: `wavefront.wgsl` and `sweep.wgsl` do not implement 45° steps yet (the sweep
   kernel needs two more line directions per round), so `GpuSolver` returns an error for
-  diagonal requests instead of a field that differs from the CPU. TODO(phase 1).
+  diagonal requests instead of a field that differs from the CPU.
+  (Update: both kernels do 45° steps since version 0.1, cell for cell like the CPU.)
 
 ## Consequences
 - Validated by the built-in DRC: every z80 and m68k run with 45° steps (any diagonal

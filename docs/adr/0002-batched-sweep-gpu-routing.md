@@ -1,6 +1,6 @@
 # ADR-0002: Batched, windowed sweep search for the GPU path
 
-Date: 2026-12-12 · Status: proposed (CPU prototype in `sigil_router::sweep`, no WGSL yet)
+Date: 2026-12-12 · Status: accepted (`sigil_router::sweep` on the CPU, `sigil-gpu/src/shaders/sweep.wgsl` on the GPU)
 
 ## Context
 The GPU solver (`sigil-gpu`) is a full-grid Bellman-Ford: one dispatch relaxes every cell
@@ -67,7 +67,7 @@ Later, on the GPU: persistent device buffers with delta uploads; backtrace on th
 - Windows and batches change routing results compared with sequential full-grid A*. The
   parity rule (GPU = CPU, exactly) still applies, but to the *same* request: the window
   must become part of `WaveRequest` and the batch semantics part of the engine, so the
-  CPU reference implements exactly what the GPU does. TODO(phase 1).
+  CPU reference implements exactly what the GPU does.
 - 45° moves (planned) add two diagonal sweep directions per round.
 - Sweeps along a row are sequential on CPU; the CPU fallback keeps A* for speed.
 

@@ -1,4 +1,4 @@
-// Minimal board viewer. Plain JS, no build step — a real UI framework is a ROADMAP item.
+// Minimal board viewer. Plain JS, no build step.
 const invoke = window.__TAURI__?.core?.invoke;
 const $ = (id) => document.getElementById(id);
 const LAYER_COLORS = ["#e5484d", "#f5a524", "#3e9bff", "#30a46c", "#a463f2", "#e0e0e0"];

@@ -111,7 +111,7 @@ impl WavefrontSolver for SweepSolver {
 }
 
 /// The error of a solver without direction states asked for a bend cost (ADR-0004).
-// TODO(phase 1): bends in the sweep solvers (direction states per cell, or a post-pass).
+// TODO: bends in the sweep solvers (direction states per cell, or a post-pass).
 pub fn no_bends() -> RouteError {
     RouteError::Backend(
         "bend cost (--bend-cost) needs the CPU A* backend (-b cpu); sweep and GPU solvers \

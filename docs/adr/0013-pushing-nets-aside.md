@@ -63,7 +63,7 @@ handheld 278 → 205 vias, z80 176 → 124. 26 dev boards, 2 seeds: 6645 → 594
 
 A higher via cost from the start gives fewer vias still (handheld 205 → 198 at 120), but now and then
 leaves a connection open on other boards, so the default stays at 30 and `--attempts` tries up to 4×.
-Without a preferred direction in the clean-up: no difference. The price is time, see the ROADMAP log:
+Without a preferred direction in the clean-up: no difference. The price is about three times the time:
 quality was put first on purpose.
 
 ## Update 2026-12-18: the clean-up and the planes
@@ -106,8 +106,8 @@ moves that gain nothing. Not simply the end: on Mars-64 the fourth round gains n
 - z80 and m68k gain in every round: nothing changes, 17 and 50 s.
 
 ## Update 2026-12-22: a via costs 100 in the clean-up
-`cleanup_via_cost` was 200 cells. That gave far fewer vias than Freerouting, but longer tracks (median +12 %). The user chose the balance
-of 100: about the same length, and on most boards still fewer vias. Not on solderdemon_6502-handheld: 153 → 195
+`cleanup_via_cost` was 200 cells. That gave far fewer vias than Freerouting, but longer tracks (median +12 %). The balance chosen is
+100: about the same length, and on most boards still fewer vias. Not on solderdemon_6502-handheld: 153 → 195
 in KiCad (0 open, 0 errors), where Freerouting has 156. `--cleanup-via-cost 200` gives the old one.
 
 | 200 → 100 | Vias | Length |

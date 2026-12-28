@@ -7,8 +7,8 @@
 //!
 //! Pad shapes are reduced to a centred circle, or a symmetric bounding box with a corner
 //! radius when the shape is (within 2% of area) an axis-aligned rounded rectangle or oval;
-//! anything else becomes the plain bounding box — conservative for obstacles.
-//! TODO(phase 1): exact polygons once the grid rasteriser supports them.
+//! other shapes keep their outline as a polygon if the pin lies in it (ADR-0020), else they
+//! become the plain bounding box — conservative for obstacles.
 
 use std::collections::HashMap;
 

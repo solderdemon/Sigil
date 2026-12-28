@@ -185,7 +185,7 @@ fn route_blocking(
         }
         (done, "gpu")
     } else {
-        // "auto" = CPU: faster than the GPU path today (ROADMAP log, 2026-12-14).
+        // "auto" = CPU: faster than the GPU path today.
         let cores = std::thread::available_parallelism().map_or(1, |p| p.get());
         let jobs = cores.min(n);
         let threads = (cores / jobs).max(1);

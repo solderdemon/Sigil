@@ -2,7 +2,7 @@
 //!
 //! * [`json`] — Sigil's native format: a serde dump of [`sigil_core::Board`]. Works today;
 //!   used by tests, the CLI and the WASM API.
-//! * [`kicad`] — native `.kicad_pcb` importer (S-expressions; write-back planned in Phase 2).
+//! * [`kicad`] — native `.kicad_pcb` import, and write-back of the new tracks and vias.
 //! * [`specctra`] — DSN in / SES out, the autorouter exchange format (KiCad ⇄ Freerouting).
 //!
 //! Pure functions over `&str` / `String` so they work in wasm without a filesystem.

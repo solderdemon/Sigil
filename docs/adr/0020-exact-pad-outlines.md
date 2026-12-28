@@ -21,7 +21,7 @@ Freerouting on two boards. 37 of 199 corpus boards have such pads.
 
 ## Consequences
 
-- Corpus: 17 boards better, none worse; z80 and m68k unchanged. Numbers in the ROADMAP log of 2026-12-22.
+- Corpus: 17 boards better, none worse; z80 and m68k unchanged.
 - The board JSON has a new kind of pad shape, `polygon`, which readers of it have to know.
 - `PadShape` is no longer `Copy`.
 - Thermal spokes go along the axes from the pin also for turned pads; KiCad may place them otherwise. Not checked.

@@ -124,15 +124,21 @@ Via drills against pad holes are checked only where the input gives pad drills (
 
 Not checked yet: typed clearances (`smd_smd`), pad-to-pad (placement, not routing).
 
-## GPU solver (v0)
+## GPU solver
 
-Parallel Bellman-Ford, "pull" form: one invocation per cell computes
-`min(dist[n] + step)` over neighbours and `atomicMin`s itself. 64 dispatches per submit,
-then a 4-byte `changed` flag is read back; repeat until no change. Converges to the same
-fixed point as Dijkstra, so the parity test can demand exact equality.
+`GpuSolver` has two kernels, and both give exactly the distances of the CPU:
 
-Known inefficiencies (Phase 1): full-grid sweeps even when the frontier is tiny; buffers
-re-created per expansion; one net at a time.
+- **Batched sweeps** (`sweep.wgsl`, [ADR-0002](adr/0002-batched-sweep-gpu-routing.md)), which the router uses: the searches of a batch run together, each in
+  its own window. A round relaxes whole rows, columns, diagonals and via stacks with parallel prefix scans, and skips lines in which nothing changed.
+  A bound like that of A* cuts off cells that cannot be on a path to the target. Costs stay in GPU memory, only changes are uploaded, and the path is traced
+  back on the GPU.
+- **Parallel Bellman-Ford** (`wavefront.wgsl`), for single full fields: every cell takes the minimum over its neighbours until nothing changes. The simplest
+  correct form, and the baseline of the parity test.
+
+A bend cost (ADR-0004) needs direction states, which the kernels do not have, so the GPU refuses such requests.
+
+The GPU is slower than the CPU for now: 11 s against 1.7 s on z80, without the passes that push nets aside. A board gives only about two searches per batch, too few
+to fill a GPU, and sweeps touch many more cells than A*. So `auto` is the CPU.
 
 ## Async boundary
 

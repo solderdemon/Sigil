@@ -8,7 +8,7 @@
 //! pour `zone`s (`Plane`), and rule-area keep-outs (`Keepout`). [`write_pcb`] writes
 //! newly routed `segment`s and `via`s back into the original `.kicad_pcb` text.
 //!
-//! TODO(phase 2): drill offsets/slots.
+//! TODO: slots are read as round holes of their larger side.
 
 use std::collections::HashMap;
 
@@ -811,7 +811,7 @@ fn pad_room(pad: &Sexpr, footprint: &Sexpr, mask_margin: Option<Nm>) -> Option<N
 
 /// `(drill D)`, `(drill D (offset …))` or `(drill oval W H)`: the hole's diameter, the larger
 /// side of a slot (conservative for hole spacing).
-/// TODO(phase 2): slot shapes. The pad's position is the hole; [`pad_shape`] knows its offset.
+/// TODO: slot shapes. The pad's position is the hole; [`pad_shape`] knows its offset.
 fn drill_diameter(node: &Sexpr) -> Option<Nm> {
     drill_size(node).map(|(w, h)| mm(w.max(h)))
 }
