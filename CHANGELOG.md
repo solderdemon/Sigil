@@ -4,6 +4,9 @@ Notable changes, especially to the public `sigil-wasm` JS API and the Sigil JSON
 
 ## [Unreleased]
 
+### Changed
+- `sigil route -b gpu` is about 28 % faster on z80, with the same copper. The CPU is still faster and stays the default.
+
 ## [0.2.1] - 2026-12-27
 
 ### Added

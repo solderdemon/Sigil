@@ -7,7 +7,7 @@
 //   relax_rows: one workgroup per (problem, layer, row): x forward, then backward;
 //   relax_cols: one workgroup per (problem, layer, column): y forward, then backward;
 //   relax_diag1 / relax_diag2 (optional): 45° diagonals;
-//   relax_vias: one thread per (problem, x, y): layers up, then down.
+//   relax_vias: one thread per 32 (x, y) stacks of a problem: layers up, then down.
 //
 // Short or interval-trimmed lines (len <= SERIAL_MAX) are walked serially by thread 0
 // with zero barriers; longer lines use workgroup min-plus prefix scans (GAMER).
@@ -21,8 +21,8 @@
 
 const INF: u32 = 0xffffffffu;
 const WG: u32 = 64u;
-const LT: u32 = 64u;
-const PER: u32 = 4u;
+const LT: u32 = 32u;
+const PER: u32 = 8u;
 const TILE: u32 = 256u;
 const SERIAL_MAX: u32 = 48u;
 const MAX_BOXES: u32 = 16u;
@@ -42,7 +42,7 @@ struct Params {
     total_diags: u32,
     stride_diags: u32,
     stride_sources: u32,
-    _pad1: u32,
+    contiguous_init: u32,
     _pad2: u32,
 }
 
@@ -65,7 +65,7 @@ struct Meta {
     target_start: u32,
     target_len: u32,
     cell_start: u32,
-    _pad0: u32,
+    cap: u32,
     _pad1: u32,
 }
 
@@ -162,23 +162,40 @@ fn max_ortho_span(unit: u32, diag_unit: u32, fixed: u32, budget: u32) -> u32 {
 // through it (`kind = 99u` marks all lines, used by `seed`).
 fn mark(m: Meta, kind: u32, l: u32, y: u32, x: u32) {
     if (kind != 0u) {
-        atomicStore(&dirty[row_flag(m.rows_start + l * m.h + y)], 1u);
+        let f = row_flag(m.rows_start + l * m.h + y);
+        if (atomicLoad(&dirty[f]) == 0u) {
+            atomicStore(&dirty[f], 1u);
+        }
     }
     if (kind != 1u) {
-        atomicStore(&dirty[col_flag(m.cols_start + l * m.w + x)], 1u);
+        let f = col_flag(m.cols_start + l * m.w + x);
+        if (atomicLoad(&dirty[f]) == 0u) {
+            atomicStore(&dirty[f], 1u);
+        }
     }
     if (kind != 2u) {
-        atomicStore(&dirty[xy_flag(m.xys_start + y * m.w + x)], 1u);
+        let xy = y * m.w + x;
+        let wf = xy_flag(m.xys_start + (xy >> 5u));
+        let bit = 1u << (xy & 31u);
+        if ((atomicLoad(&dirty[wf]) & bit) == 0u) {
+            atomicOr(&dirty[wf], bit);
+        }
     }
     if (m.diagonal != 0u) {
         let n_diag = m.w + m.h - 1u;
         if (kind != 3u) {
             let d1 = x + (m.h - 1u - y);
-            atomicStore(&dirty[diag1_flag(m.diags_start + l * n_diag + d1)], 1u);
+            let f = diag1_flag(m.diags_start + l * n_diag + d1);
+            if (atomicLoad(&dirty[f]) == 0u) {
+                atomicStore(&dirty[f], 1u);
+            }
         }
         if (kind != 4u) {
             let d2 = x + y;
-            atomicStore(&dirty[diag2_flag(m.diags_start + l * n_diag + d2)], 1u);
+            let f = diag2_flag(m.diags_start + l * n_diag + d2);
+            if (atomicLoad(&dirty[f]) == 0u) {
+                atomicStore(&dirty[f], 1u);
+            }
         }
     }
 }
@@ -314,7 +331,8 @@ fn apply(f: vec2<u32>, x: u32) -> u32 {
     return min(sadd(x, f.x), f.y);
 }
 
-var<workgroup> scan: array<vec2<u32>, LT>;
+var<workgroup> scan_a: array<vec2<u32>, LT>;
+var<workgroup> scan_b: array<vec2<u32>, LT>;
 // base, stride, len, kind of this workgroup's line.
 var<workgroup> line: vec4<u32>;
 var<workgroup> line_hit: atomic<u32>;
@@ -325,6 +343,7 @@ var<workgroup> line_fix: vec4<u32>;
 var<workgroup> line_add: u32;
 var<workgroup> line_best: u32;
 var<workgroup> line_boxes: array<vec4<u32>, MAX_BOXES>;
+var<workgroup> line_fixed_d: array<u32, MAX_BOXES>;
 var<workgroup> line_ways_n: u32;
 var<workgroup> line_ways_start: u32;
 var<workgroup> line_way_extra: array<vec2<u32>, MAX_CACHED_WAYS>;
@@ -372,12 +391,42 @@ fn line_way_via(w: u32, k: u32) -> u32 {
 }
 
 fn h_line(m: Meta, x: u32, y: u32) -> u32 {
+    let kind = line.w;
+    if (m.n_boxes == 1u && m.diag_unit == 0u && kind < 2u) {
+        let bx = line_boxes[0u];
+        var dx: u32;
+        var dy: u32;
+        if (kind == 0u) {
+            dx = (max(bx.x, x) - x) + (x - min(bx.y, x));
+            dy = line_fixed_d[0u];
+        } else {
+            dx = line_fixed_d[0u];
+            dy = (max(bx.z, y) - y) + (y - min(bx.w, y));
+        }
+        var more = INF;
+        let nw = line_ways_n;
+        for (var w = 0u; w < nw; w++) {
+            let ev = line_way_eh_ev(w);
+            more = min(more, dx * ev.x + dy * ev.y + line_way_via(w, 0u));
+        }
+        return sadd((dx + dy) * m.unit, more);
+    }
     var out = INF;
     let nw = line_ways_n;
     for (var k = 0u; k < m.n_boxes; k++) {
         let bx = line_boxes[k];
-        let dx = (max(bx.x, x) - x) + (x - min(bx.y, x));
-        let dy = (max(bx.z, y) - y) + (y - min(bx.w, y));
+        var dx: u32;
+        var dy: u32;
+        if (kind == 0u) {
+            dx = (max(bx.x, x) - x) + (x - min(bx.y, x));
+            dy = line_fixed_d[k];
+        } else if (kind == 1u) {
+            dx = line_fixed_d[k];
+            dy = (max(bx.z, y) - y) + (y - min(bx.w, y));
+        } else {
+            dx = (max(bx.x, x) - x) + (x - min(bx.y, x));
+            dy = (max(bx.z, y) - y) + (y - min(bx.w, y));
+        }
         var more = INF;
         for (var w = 0u; w < nw; w++) {
             let ev = line_way_eh_ev(w);
@@ -507,25 +556,44 @@ fn scan_line(lid: u32, info: vec4<u32>, rev: bool) -> bool {
             }
             f = then(f, vec2<u32>(cs[k], ds[k]));
         }
-        scan[lid] = f;
+        scan_a[lid] = f;
         workgroupBarrier();
-        for (var off = 1u; off < LT; off <<= 1u) {
-            var prev = vec2<u32>(0u, INF);
-            if (lid >= off) {
-                prev = scan[lid - off];
-            }
-            workgroupBarrier();
-            if (lid >= off) {
-                scan[lid] = then(prev, scan[lid]);
-            }
-            workgroupBarrier();
+        // Unrolled ping-pong inclusive scan over LT = 32 lanes (6 barriers per tile total).
+        if (lid >= 1u) {
+            scan_b[lid] = then(scan_a[lid - 1u], scan_a[lid]);
+        } else {
+            scan_b[lid] = scan_a[lid];
         }
+        workgroupBarrier();
+        if (lid >= 2u) {
+            scan_a[lid] = then(scan_b[lid - 2u], scan_b[lid]);
+        } else {
+            scan_a[lid] = scan_b[lid];
+        }
+        workgroupBarrier();
+        if (lid >= 4u) {
+            scan_b[lid] = then(scan_a[lid - 4u], scan_a[lid]);
+        } else {
+            scan_b[lid] = scan_a[lid];
+        }
+        workgroupBarrier();
+        if (lid >= 8u) {
+            scan_a[lid] = then(scan_b[lid - 8u], scan_b[lid]);
+        } else {
+            scan_a[lid] = scan_b[lid];
+        }
+        workgroupBarrier();
+        if (lid >= 16u) {
+            scan_b[lid] = then(scan_a[lid - 16u], scan_a[lid]);
+        } else {
+            scan_b[lid] = scan_a[lid];
+        }
+        workgroupBarrier();
         var before = vec2<u32>(0u, INF);
         if (lid > 0u) {
-            before = scan[lid - 1u];
+            before = scan_b[lid - 1u];
         }
-        let total = scan[LT - 1u];
-        workgroupBarrier();
+        let total = scan_b[LT - 1u];
         var v = apply(before, carry);
         for (var k = 0u; k < PER; k++) {
             let q = start + lid * PER + k;
@@ -584,11 +652,10 @@ fn relax_rows(
         return;
     }
     if (lid == 0u) {
-        if (atomicLoad(&state[1u]) == 0u) {
-            line_go = 0u;
-        } else if (atomicExchange(&dirty[row_flag(t)], 0u) == 0u) {
+        if (atomicLoad(&state[1u]) == 0u || atomicLoad(&dirty[row_flag(t)]) == 0u) {
             line_go = 0u;
         } else {
+            atomicStore(&dirty[row_flag(t)], 0u);
             let prob = problem_of(t, 0u);
             let m = metas[prob];
             let r = t - m.rows_start;
@@ -611,6 +678,7 @@ fn relax_rows(
                     for (var k = 0u; k < m.n_boxes; k++) {
                         let bx = line_boxes[k];
                         let dy = (max(bx.z, y) - y) + (y - min(bx.w, y));
+                        line_fixed_d[k] = dy;
                         var dy_more = INF;
                         for (var w = 0u; w < nw; w++) {
                             dy_more = min(dy_more, dy * line_way_eh_ev(w).y + line_way_via(w, k));
@@ -623,6 +691,11 @@ fn relax_rows(
                             hi = max(hi, khi);
                             ok = true;
                         }
+                    }
+                } else {
+                    for (var k = 0u; k < m.n_boxes; k++) {
+                        let bx = line_boxes[k];
+                        line_fixed_d[k] = (max(bx.z, y) - y) + (y - min(bx.w, y));
                     }
                 }
             }
@@ -650,11 +723,10 @@ fn relax_cols(
         return;
     }
     if (lid == 0u) {
-        if (atomicLoad(&state[1u]) == 0u) {
-            line_go = 0u;
-        } else if (atomicExchange(&dirty[col_flag(t)], 0u) == 0u) {
+        if (atomicLoad(&state[1u]) == 0u || atomicLoad(&dirty[col_flag(t)]) == 0u) {
             line_go = 0u;
         } else {
+            atomicStore(&dirty[col_flag(t)], 0u);
             let prob = problem_of(t, 1u);
             let m = metas[prob];
             let r = t - m.cols_start;
@@ -677,6 +749,7 @@ fn relax_cols(
                     for (var k = 0u; k < m.n_boxes; k++) {
                         let bx = line_boxes[k];
                         let dx = (max(bx.x, x) - x) + (x - min(bx.y, x));
+                        line_fixed_d[k] = dx;
                         var dx_more = INF;
                         for (var w = 0u; w < nw; w++) {
                             dx_more = min(dx_more, dx * line_way_eh_ev(w).x + line_way_via(w, k));
@@ -689,6 +762,11 @@ fn relax_cols(
                             hi = max(hi, khi);
                             ok = true;
                         }
+                    }
+                } else {
+                    for (var k = 0u; k < m.n_boxes; k++) {
+                        let bx = line_boxes[k];
+                        line_fixed_d[k] = (max(bx.x, x) - x) + (x - min(bx.y, x));
                     }
                 }
             }
@@ -717,11 +795,10 @@ fn relax_diag1(
         return;
     }
     if (lid == 0u) {
-        if (atomicLoad(&state[1u]) == 0u) {
-            line_go = 0u;
-        } else if (atomicExchange(&dirty[diag1_flag(t)], 0u) == 0u) {
+        if (atomicLoad(&state[1u]) == 0u || atomicLoad(&dirty[diag1_flag(t)]) == 0u) {
             line_go = 0u;
         } else {
+            atomicStore(&dirty[diag1_flag(t)], 0u);
             let prob = problem_of(t, 3u);
             let m = metas[prob];
             let n_diag = m.w + m.h - 1u;
@@ -768,11 +845,10 @@ fn relax_diag2(
         return;
     }
     if (lid == 0u) {
-        if (atomicLoad(&state[1u]) == 0u) {
-            line_go = 0u;
-        } else if (atomicExchange(&dirty[diag2_flag(t)], 0u) == 0u) {
+        if (atomicLoad(&state[1u]) == 0u || atomicLoad(&dirty[diag2_flag(t)]) == 0u) {
             line_go = 0u;
         } else {
+            atomicStore(&dirty[diag2_flag(t)], 0u);
             let prob = problem_of(t, 4u);
             let m = metas[prob];
             let n_diag = m.w + m.h - 1u;
@@ -814,14 +890,26 @@ fn relax_vias(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (t >= p.total_xys || atomicLoad(&state[1u]) == 0u) {
         return;
     }
-    if (atomicExchange(&dirty[xy_flag(t)], 0u) == 0u) {
+    if (atomicLoad(&dirty[xy_flag(t)]) == 0u) {
+        return;
+    }
+    var mask = atomicExchange(&dirty[xy_flag(t)], 0u);
+    if (mask == 0u) {
         return;
     }
     let prob = problem_of(t, 2u);
     let m = metas[prob];
     let best = select(INF, atomicLoad(&state[2u + prob]), m.n_boxes != 0u);
-    let r = t - m.xys_start;
-    sweep_stack(m, prob, best, m.off + r, r / m.w, r % m.w);
+    let base_xy = (t - m.xys_start) << 5u;
+    let plane = m.w * m.h;
+    while (mask != 0u) {
+        let bit = countTrailingZeros(mask);
+        mask &= mask - 1u;
+        let r = base_xy + bit;
+        if (r < plane) {
+            sweep_stack(m, prob, best, m.off + r, r / m.w, r % m.w);
+        }
+    }
 }
 
 // Before the first round: every distance INF and per-problem `best` bounds INF.
@@ -829,12 +917,16 @@ fn relax_vias(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn init(@builtin(global_invocation_id) gid: vec3<u32>) {
     let t = gid.y * p.stride_cells + gid.x;
     if (t < p.total_cells) {
-        let prob = problem_of(t, 5u);
-        let m = metas[prob];
-        dist[m.off + (t - m.cell_start)] = INF;
+        if (p.contiguous_init != 0u) {
+            dist[t] = INF;
+        } else {
+            let prob = problem_of(t, 5u);
+            let m = metas[prob];
+            dist[m.off + (t - m.cell_start)] = INF;
+        }
     }
     if (t < p.n_problems) {
-        atomicStore(&state[2u + t], INF);
+        atomicStore(&state[2u + t], metas[t].cap);
         atomicStore(&state[2u + p.n_problems + t], INF);
     }
 }
@@ -871,7 +963,7 @@ fn sync_best(@builtin(local_invocation_index) lid: u32) {
         return;
     }
     for (var i = lid; i < p.n_problems; i += WG) {
-        atomicStore(&state[2u + i], atomicLoad(&state[2u + p.n_problems + i]));
+        atomicStore(&state[2u + i], min(atomicLoad(&state[2u + p.n_problems + i]), metas[i].cap));
     }
 }
 
@@ -882,12 +974,19 @@ fn start_block() {
     atomicStore(&state[1u], 1u);
 }
 
-// Between rounds inside one submit: if the previous round lowered zero cells, freeze
-// `active = 0` so remaining rounds in this submit become instant no-ops and `state[0]`
-// stays `0` for `pick_and_trace`.
-@compute @workgroup_size(1)
-fn next_round() {
-    if (atomicLoad(&state[1u]) != 0u) {
+// Between two rounds inside one submit: what `sync_best` does, and if the round lowered no
+// cell, freeze `active = 0`, so that the remaining rounds do nothing and `state[0]` stays 0
+// for `pick_and_trace`.
+@compute @workgroup_size(WG)
+fn end_round(@builtin(local_invocation_index) lid: u32) {
+    if (atomicLoad(&state[1u]) == 0u) {
+        return;
+    }
+    for (var i = lid; i < p.n_problems; i += WG) {
+        atomicStore(&state[2u + i], min(atomicLoad(&state[2u + p.n_problems + i]), metas[i].cap));
+    }
+    workgroupBarrier();
+    if (lid == 0u) {
         let c = atomicExchange(&state[0u], 0u);
         if (c == 0u) {
             atomicStore(&state[1u], 0u);

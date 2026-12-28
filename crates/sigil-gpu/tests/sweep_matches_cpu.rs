@@ -513,3 +513,162 @@ fn gpu_grid_paths_with_deltas_and_slot_reuse_equal_cpu() {
     }
     eprintln!("grid paths GPU stats: {:?}", gpu.batch_stats);
 }
+
+/// In-kernel exact `f`-cap (`Meta.cap`) + selective `cap = INF` retry must match
+/// full-grid `CpuSolver` path for path, including detours exceeding the cap, ties,
+/// multi-pin trees, unreachable targets, and diagonal steps.
+#[test]
+fn gpu_f_cap_matches_cpu_exact() {
+    use sigil_router::{CellDelta, CpuSolver, GridProblem, next_grid_epoch};
+
+    let Ok(mut gpu) = pollster::block_on(GpuSolver::new()) else {
+        eprintln!("no GPU adapter — skipping");
+        return;
+    };
+    let mut rnd = rng(0xCAFE_BEEF);
+
+    for diag in [false, true] {
+        let area = Rect::new(Point::new(0, 0), Point::new(mm(18.0), mm(14.0)));
+        let nl = if diag { 2 } else { 3 };
+        let mut base = RoutingGrid::new(area, mm(0.1), nl).unwrap();
+        for c in base.cost.iter_mut() {
+            *c = match rnd() % 18 {
+                0 => u32::MAX,
+                1 => 200,
+                2..=4 => 10 + rnd() % 30,
+                _ => 10,
+            };
+        }
+        for v in base.via_penalty.iter_mut() {
+            *v = match rnd() % 12 {
+                0 => INF,
+                1 => 150,
+                _ => 0,
+            };
+        }
+        for l in 0..nl as usize {
+            base.dir_extra[2 * l] = if l % 2 == 0 { 0 } else { 5 };
+            base.dir_extra[2 * l + 1] = if l % 2 == 0 { 5 } else { 0 };
+        }
+        base.diagonal = diag;
+        if diag {
+            base.diag_extra.fill(0);
+        }
+        // Long barrier wall to force detours well above `initial_cap` (triggers retries!).
+        for y in 20..120 {
+            for l in 0..nl {
+                let c = base.idx(90, y, l);
+                base.cost[c as usize] = u32::MAX;
+            }
+        }
+        // Boxed-in unreachable corner.
+        for x in 10..20 {
+            for l in 0..nl {
+                let a = base.idx(x, 10, l);
+                let b = base.idx(x, 20, l);
+                base.cost[a as usize] = u32::MAX;
+                base.cost[b as usize] = u32::MAX;
+            }
+        }
+        for y in 10..=20 {
+            for l in 0..nl {
+                let a = base.idx(10, y, l);
+                let b = base.idx(19, y, l);
+                base.cost[a as usize] = u32::MAX;
+                base.cost[b as usize] = u32::MAX;
+            }
+        }
+
+        let epochs = (next_grid_epoch(), next_grid_epoch());
+        let mut probs = Vec::new();
+        for i in 0..64u32 {
+            let (sources, targets) = match i % 4 {
+                0 => (
+                    vec![base.idx(75, 70, 0)],
+                    vec![base.idx(105, 70, 0)], // Forces detour around y=20..120 wall.
+                ),
+                1 => (
+                    vec![base.idx(15, 15, 0)], // Boxed-in unreachable.
+                    vec![base.idx(50, 50, 0)],
+                ),
+                2 => {
+                    let sx = 30 + rnd() % 40;
+                    let sy = 30 + rnd() % 60;
+                    (
+                        vec![
+                            base.idx(sx, sy, rnd() % nl),
+                            base.idx(sx + 5, sy + 3, rnd() % nl),
+                        ],
+                        vec![
+                            base.idx(sx + 15 + rnd() % 15, sy + rnd() % 20, rnd() % nl),
+                            base.idx(sx + rnd() % 15, sy + 15 + rnd() % 15, rnd() % nl),
+                        ],
+                    )
+                }
+                _ => (
+                    vec![base.idx(120 + rnd() % 40, 40 + rnd() % 50, rnd() % nl)],
+                    (0..3)
+                        .map(|_| base.idx(110 + rnd() % 60, 20 + rnd() % 90, rnd() % nl))
+                        .collect(),
+                ),
+            };
+            let deltas = if i % 5 == 0 {
+                vec![CellDelta {
+                    cell: sources[0],
+                    cost: 10,
+                    via_penalty: 0,
+                }]
+            } else {
+                Vec::new()
+            };
+            probs.push(GridProblem {
+                slot: i % 8,
+                reuse_cost: false,
+                full_field: false,
+                added_from: 0,
+                net: i % 4,
+                via_cost: 30 + (i % 3) * 150,
+                min_step: 10,
+                window: None,
+                deltas,
+                sources,
+                targets,
+            });
+        }
+
+        for chunk in probs.chunks(8) {
+            let got = pollster::block_on(gpu.solve_grid_paths(&base, epochs, chunk)).unwrap();
+            for (idx, p) in chunk.iter().enumerate() {
+                let mut mod_grid = base.clone();
+                for d in &p.deltas {
+                    mod_grid.cost[d.cell as usize] = d.cost;
+                    mod_grid.via_penalty[d.cell as usize] = d.via_penalty;
+                }
+                let req = WaveRequest {
+                    net: p.net,
+                    sources: p.sources.clone(),
+                    via_cost: p.via_cost,
+                    targets: p.targets.clone(),
+                    min_step: p.min_step,
+                    window: None,
+                };
+                let cpu = CpuSolver::default().solve_sync(&mod_grid, &req);
+                let best_cpu = p
+                    .targets
+                    .iter()
+                    .copied()
+                    .min_by_key(|&c| (cpu.dist[c as usize], c))
+                    .filter(|&c| cpu.dist[c as usize] != INF)
+                    .map(|c| (c, sigil_router::engine::backtrace(&mod_grid, &req, &cpu, c)));
+                assert_eq!(
+                    got[idx], best_cpu,
+                    "f-cap diag={diag} slot={} idx={idx} mismatch",
+                    p.slot
+                );
+            }
+        }
+    }
+    eprintln!("f-cap GPU stats: {:?}", gpu.batch_stats);
+    assert!(gpu.batch_stats.cap_used > 0, "f-cap never fired");
+    assert!(gpu.batch_stats.cap_retries > 0, "f-cap retry never fired");
+}

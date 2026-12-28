@@ -37,7 +37,8 @@ struct Params {
     total_diags: u32,
     stride_diags: u32,
     stride_sources: u32,
-    _pad: [u32; 2],
+    contiguous_init: u32,
+    _pad2: u32,
 }
 
 #[repr(C)]
@@ -61,7 +62,8 @@ struct Meta {
     target_start: u32,
     target_len: u32,
     cell_start: u32,
-    _pad: [u32; 2],
+    cap: u32,
+    _pad1: u32,
 }
 
 #[repr(C)]
@@ -131,6 +133,9 @@ pub struct BatchStats {
     pub cells: u64,
     /// Times the persistent buffers had to grow.
     pub reallocs: u64,
+    /// Problems routed with an `f`-cap (`Meta.cap < INF`), and retries with `INF`.
+    pub cap_used: u64,
+    pub cap_retries: u64,
 }
 
 /// Element counts a set of buffers holds.
@@ -231,7 +236,7 @@ pub(crate) struct SweepKernel {
     seed: wgpu::ComputePipeline,
     sync_best: wgpu::ComputePipeline,
     start_block: wgpu::ComputePipeline,
-    next_round: wgpu::ComputePipeline,
+    end_round: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,
 
     materialize: wgpu::ComputePipeline,
@@ -322,7 +327,7 @@ impl SweepKernel {
             seed: mk_pipe(&sweep_pl, &sweep_mod, "seed"),
             sync_best: mk_pipe(&sweep_pl, &sweep_mod, "sync_best"),
             start_block: mk_pipe(&sweep_pl, &sweep_mod, "start_block"),
-            next_round: mk_pipe(&sweep_pl, &sweep_mod, "next_round"),
+            end_round: mk_pipe(&sweep_pl, &sweep_mod, "end_round"),
             layout,
 
             materialize: mk_pipe(&prep_pl, &prep_mod, "materialize_windows"),
@@ -548,6 +553,7 @@ impl SweepKernel {
         let mut rel_target_vec: Vec<Option<(u32, u32)>> = Vec::with_capacity(problems.len());
         let (mut off, mut rows, mut cols, mut xys, mut diags) = (0u32, 0u32, 0u32, 0u32, 0u32);
         let (mut any_bounded, mut all_bounded) = (false, true);
+        let mut max_nl = 0u32;
 
         for (prob_idx, p) in problems.iter().enumerate() {
             let extra_start = extras.len() as u32;
@@ -597,12 +603,14 @@ impl SweepKernel {
                 target_start: 0,
                 target_len: 0,
                 cell_start: off,
-                _pad: [0; 2],
+                cap: INF,
+                _pad1: 0,
             });
             off += p.len() as u32;
             rows += p.h * p.nl;
             cols += p.w * p.nl;
-            xys += p.w * p.h;
+            xys += (p.w * p.h).div_ceil(32);
+            max_nl = max_nl.max(p.nl);
             if p.diagonal {
                 diags += (p.w + p.h - 1) * p.nl;
             }
@@ -654,7 +662,8 @@ impl SweepKernel {
             total_diags: diags,
             stride_diags: gd.2,
             stride_sources: gs.2,
-            _pad: [0; 2],
+            contiguous_init: 1,
+            _pad2: 0,
         };
         queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&b.metas, 0, bytemuck::cast_slice(&metas));
@@ -676,7 +685,9 @@ impl SweepKernel {
             passes.push((&self.diag1, gd));
             passes.push((&self.diag2, gd));
         }
-        passes.push((&self.vias, gv));
+        if max_nl > 1 {
+            passes.push((&self.vias, gv));
+        }
 
         let (first_rounds, step_rounds) = if all_bounded {
             (FIRST_ROUNDS_BOUNDED, ROUNDS_PER_SUBMIT_BOUNDED)
@@ -726,20 +737,25 @@ impl SweepKernel {
                         }
                     }
                     for r in 0..block {
-                        if r > 0 {
-                            pass.set_pipeline(&self.next_round);
-                            pass.set_bind_group(0, &b.group, &[]);
-                            pass.dispatch_workgroups(1, 1, 1);
-                        }
-                        for (pipeline, (wx, wy, _)) in &passes {
+                        let last_idx = passes.len() - 1;
+                        for (pi, (pipeline, (wx, wy, _))) in passes.iter().enumerate() {
                             pass.set_pipeline(pipeline);
                             pass.set_bind_group(0, &b.group, &[]);
                             pass.dispatch_workgroups(*wx, *wy, 1);
-                            if any_bounded {
+                            if any_bounded && pi < last_idx {
                                 pass.set_pipeline(&self.sync_best);
                                 pass.set_bind_group(0, &b.group, &[]);
                                 pass.dispatch_workgroups(1, 1, 1);
                             }
+                        }
+                        if r + 1 < block {
+                            pass.set_pipeline(&self.end_round);
+                            pass.set_bind_group(0, &b.group, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
+                        } else if any_bounded {
+                            pass.set_pipeline(&self.sync_best);
+                            pass.set_bind_group(0, &b.group, &[]);
+                            pass.dispatch_workgroups(1, 1, 1);
                         }
                     }
                 }
@@ -775,19 +791,58 @@ impl SweepKernel {
 
     /// Fast GPU path: upload `base` only when `(owner_epoch, grid_epoch)` advances,
     /// materialise `(cost, via_penalty)` in VRAM from sparse `CellDelta`s (skipping slots
-    /// with `reuse_cost`), run interval-trimmed bounded sweeps, and pick + backtrace the
-    /// winning path in VRAM in the same submit.
+    /// with `reuse_cost`), run interval-trimmed bounded sweeps with an in-kernel exact
+    /// `f`-cap (`Meta.cap`), and pick + backtrace the winning path in VRAM in the same
+    /// submit. Problems returning `None` under the cap are retried once with `cap = INF`
+    /// while reusing their already-materialised VRAM slots.
     pub(crate) async fn solve_grid_paths(
+        &mut self,
+        dev: &wgpu::Device,
+        queue: &wgpu::Queue,
+        base: &RoutingGrid,
+        epochs: (u64, u64),
+        problems: &[GridProblem],
+        stats: &mut BatchStats,
+    ) -> Result<Vec<GridPath>, GpuError> {
+        if problems.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (mut results, retry_idx) = self
+            .solve_grid_paths_inner(dev, queue, base, epochs, problems, true, stats)
+            .await?;
+        if !retry_idx.is_empty() {
+            stats.cap_retries += retry_idx.len() as u64;
+            let retry_probs: Vec<GridProblem> = retry_idx
+                .iter()
+                .map(|&i| {
+                    let mut p = problems[i].clone();
+                    p.reuse_cost = true;
+                    p
+                })
+                .collect();
+            let (retry_res, _) = self
+                .solve_grid_paths_inner(dev, queue, base, epochs, &retry_probs, false, stats)
+                .await?;
+            for (i, r) in retry_idx.into_iter().zip(retry_res) {
+                results[i] = r;
+            }
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn solve_grid_paths_inner(
         &mut self,
         dev: &wgpu::Device,
         queue: &wgpu::Queue,
         base: &RoutingGrid,
         (owner_epoch, grid_epoch): (u64, u64),
         problems: &[GridProblem],
+        allow_cap: bool,
         stats: &mut BatchStats,
-    ) -> Result<Vec<GridPath>, GpuError> {
+    ) -> Result<(Vec<GridPath>, Vec<usize>), GpuError> {
         if problems.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let max_buf_cells =
             (dev.limits().max_storage_buffer_binding_size / 4).min(u32::MAX as u64) as u32;
@@ -806,26 +861,29 @@ impl SweepKernel {
             .sum();
         if sum_cells > (max_buf_cells / 2) as u64 && problems.len() > 1 {
             let mid = problems.len() / 2;
-            let mut left = Box::pin(self.solve_grid_paths(
+            let (mut left, mut left_retry) = Box::pin(self.solve_grid_paths_inner(
                 dev,
                 queue,
                 base,
                 (owner_epoch, grid_epoch),
                 &problems[..mid],
+                allow_cap,
                 stats,
             ))
             .await?;
-            let right = Box::pin(self.solve_grid_paths(
+            let (right, right_retry) = Box::pin(self.solve_grid_paths_inner(
                 dev,
                 queue,
                 base,
                 (owner_epoch, grid_epoch),
                 &problems[mid..],
+                allow_cap,
                 stats,
             ))
             .await?;
             left.extend(right);
-            return Ok(left);
+            left_retry.extend(right_retry.into_iter().map(|i| mid + i));
+            return Ok((left, left_retry));
         }
 
         let mut seen_slots = 0u64;
@@ -922,7 +980,7 @@ impl SweepKernel {
             sum_p_cells += p_len;
             rows += h * base.nl;
             cols += w * base.nl;
-            xys += plane;
+            xys += plane.div_ceil(32);
             if base.diagonal {
                 diags += (w + h - 1) * base.nl;
             }
@@ -1191,6 +1249,18 @@ impl SweepKernel {
                 init_cells += gm.p_len;
             }
 
+            let cap = initial_cap(
+                bound.as_ref(),
+                &local_sources,
+                gm.w,
+                gm.h,
+                plane,
+                p.via_cost,
+                allow_cap,
+            );
+            if cap != INF {
+                stats.cap_used += 1;
+            }
             metas.push(Meta {
                 off: gm.off,
                 w: gm.w,
@@ -1210,7 +1280,8 @@ impl SweepKernel {
                 target_start: 0,
                 target_len: 0,
                 cell_start,
-                _pad: [0; 2],
+                cap,
+                _pad1: 0,
             });
             trace_metas.push(TraceMeta {
                 off: gm.off,
@@ -1249,7 +1320,7 @@ impl SweepKernel {
 
             r_cur += gm.h * base.nl;
             c_cur += gm.w * base.nl;
-            xy_cur += plane;
+            xy_cur += plane.div_ceil(32);
             if base.diagonal {
                 d_cur += (gm.w + gm.h - 1) * base.nl;
             }
@@ -1296,6 +1367,7 @@ impl SweepKernel {
             fold(gpu_deltas.len() as u32, WORKGROUP),
         );
 
+        let contiguous_init = u32::from(metas.iter().all(|m| m.off == m.cell_start));
         let params = Params {
             n_problems: problems.len() as u32,
             total_rows: rows,
@@ -1310,7 +1382,8 @@ impl SweepKernel {
             total_diags: diags,
             stride_diags: gd.2,
             stride_sources: gs.2,
-            _pad: [0; 2],
+            contiguous_init,
+            _pad2: 0,
         };
         queue.write_buffer(&b.params, 0, bytemuck::bytes_of(&params));
         queue.write_buffer(&b.metas, 0, bytemuck::cast_slice(&metas));
@@ -1348,7 +1421,9 @@ impl SweepKernel {
             passes.push((&self.diag1, gd));
             passes.push((&self.diag2, gd));
         }
-        passes.push((&self.vias, gv));
+        if base.nl > 1 {
+            passes.push((&self.vias, gv));
+        }
 
         let (first_rounds, step_rounds) = if any_kept_dist && all_kept_dist {
             (4, 4)
@@ -1387,7 +1462,12 @@ impl SweepKernel {
             stats.batches += 1;
             stats.problems += problems.len() as u64;
             stats.cells += mat_cells as u64;
-            return Ok(vec![None; problems.len()]);
+            let retry_idx: Vec<usize> = metas
+                .iter()
+                .enumerate()
+                .filter_map(|(i, m)| (m.cap != INF).then_some(i))
+                .collect();
+            return Ok((vec![None; problems.len()], retry_idx));
         }
 
         let raw_trace: Vec<u32> = loop {
@@ -1444,20 +1524,25 @@ impl SweepKernel {
                     }
                 }
                 for r in 0..block {
-                    if r > 0 {
-                        pass.set_pipeline(&self.next_round);
-                        pass.set_bind_group(0, &b.group, &[]);
-                        pass.dispatch_workgroups(1, 1, 1);
-                    }
-                    for (pipeline, (wx, wy, _)) in &passes {
+                    let last_idx = passes.len() - 1;
+                    for (pi, (pipeline, (wx, wy, _))) in passes.iter().enumerate() {
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, &b.group, &[]);
                         pass.dispatch_workgroups(*wx, *wy, 1);
-                        if any_bounded {
+                        if any_bounded && pi < last_idx {
                             pass.set_pipeline(&self.sync_best);
                             pass.set_bind_group(0, &b.group, &[]);
                             pass.dispatch_workgroups(1, 1, 1);
                         }
+                    }
+                    if r + 1 < block {
+                        pass.set_pipeline(&self.end_round);
+                        pass.set_bind_group(0, &b.group, &[]);
+                        pass.dispatch_workgroups(1, 1, 1);
+                    } else if any_bounded {
+                        pass.set_pipeline(&self.sync_best);
+                        pass.set_bind_group(0, &b.group, &[]);
+                        pass.dispatch_workgroups(1, 1, 1);
                     }
                 }
                 // Fused in the same submit: exits immediately on line 1 if `state[0] != 0`,
@@ -1487,11 +1572,15 @@ impl SweepKernel {
         };
 
         let mut results = Vec::with_capacity(problems.len());
+        let mut retry_idx = Vec::new();
         for (prob_idx, gm) in geoms.iter().enumerate() {
             let base_w = 1 + prob_idx * MAX_TRACE as usize;
             let best_g = raw_trace[base_w];
             let count = raw_trace[base_w + 1];
             if best_g == INF {
+                if metas[prob_idx].cap != INF {
+                    retry_idx.push(prob_idx);
+                }
                 results.push(None);
             } else if count != INF {
                 let slice = &raw_trace[base_w + 2..base_w + 2 + count as usize];
@@ -1520,7 +1609,7 @@ impl SweepKernel {
         stats.problems += problems.len() as u64;
         stats.rounds += rounds as u64;
         stats.cells += mat_cells as u64;
-        Ok(results)
+        Ok((results, retry_idx))
     }
 
     async fn fallback_backtrace(
@@ -1588,6 +1677,40 @@ struct FallbackInfo {
     h: u32,
     p_len: u32,
     via_cost: u32,
+}
+
+/// First limit on `f = g + h` of a search: the estimate from the best source plus a third and
+/// some room for a via. Not a bound on the true cost, so a search that finds nothing below it
+/// has to run again without. `INF` where the limit would hardly exclude anything.
+fn initial_cap(
+    bound: Option<&WindowBound>,
+    local_sources: &[u32],
+    w: u32,
+    h: u32,
+    plane: u32,
+    via_cost: u32,
+    allow_cap: bool,
+) -> u32 {
+    let Some(b) = bound.filter(|_| allow_cap) else {
+        return INF;
+    };
+    if b.unit == 0 {
+        return INF;
+    }
+    let mut h_min = u32::MAX;
+    for &s in local_sources {
+        let (sl, sr) = (s / plane, s % plane);
+        h_min = h_min.min(b.h(sr % w, sr / w, sl));
+    }
+    if h_min == u32::MAX {
+        return INF;
+    }
+    let slack = via_cost.saturating_add(200).clamp(300, 1200);
+    let cap = h_min.saturating_add(h_min / 3).saturating_add(slack);
+    if cap / b.unit >= w.saturating_add(h) {
+        return INF;
+    }
+    cap
 }
 
 fn fold_2d(items: u32, per: u32, max_dim: u32) -> (u32, u32, u32) {

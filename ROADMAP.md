@@ -1014,3 +1014,13 @@ Order matters: each step unblocks the next.
   (`scripts/third_party_licenses.py`), licence and origin of the reference boards, a template for problems. All sixteen boards of the README again: 11 complete as before.
   TODO: pico-ice, seed 0, has 253 vias instead of 152. The first route keeps the zones' layers free of tracks, the second one ("again with the zones' layers for tracks") is made
   only if the first is incomplete, and it was better in all three seeds. When a first route needed much salvage, make both and compare errors and vias, not only open connections.
+- 2026-12-28 — Faster GPU sweeps (`sigil-gpu`, Apple M5 Metal, results still equal to the CPU): one dirty bit per (x, y) stack instead of a word, prefix scans over 32 lanes with fewer
+  barriers, `sync_best` and `next_round` merged into `end_round`, no via pass on boards with one layer, a short way for searches with one target box, and a cap on `f` from the start
+  (`Meta.cap`): a search that finds nothing below the cap runs once more without it, on the costs already in VRAM (`gpu_f_cap_matches_cpu_exact`).
+  `z80.dsn --push-passes 0`, two runs each: GPU **15.3–16.0 → 10.9–11.3 s**, copper byte-identical to the CPU (222 vias, 9 170 mm, DRC clean); window preset 8.5 → 6.9 s. The CPU needs
+  1.7 s (3.0 s with one thread), on m68k 6.9 s against 40.6 s, so `auto` stays on the CPU.
+  Tried and dropped, all exact: several attempts in lockstep on one GPU (`z80 -a 8` 124 → 92 s, but the CPU needs 12.6 s, slots in VRAM were not reused, and with a time limit no attempt
+  finished: `-a 4 --time-limit 25` gave 92/95 nets instead of 95/95); windows chosen by the solver (15.9 → 21.3 s); columns relaxed serially (27.4 s); rows scanned in merged tiles
+  (18.2 s); dispatches trimmed to the cap's box (11.0 → 11.5 s).
+  Learned: z80 gives about two searches per GPU batch, far too few to fill the GPU, and a sweep touches many more cells than A*. More tuning of this kernel will not close a gap of 6×; that
+  would take another algorithm (a frontier of active tiles, Δ-stepping), with no certain gain.
