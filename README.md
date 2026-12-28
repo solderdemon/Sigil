@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/sigil-dark.svg">
-    <img src="assets/brand/sigil.svg" width="112" alt="Sigil logo">
-  </picture>
+  <img src="assets/brand/sigil-tile.svg" width="112" alt="Sigil logo">
 </p>
 
 <h1 align="center">Sigil</h1>
@@ -63,10 +60,7 @@ Sixteen open-hardware boards by other people, stripped of their tracks and route
 | … and without any KiCad error | **7** | 0 |
 | Median time | **54 s** | 120 s (the limit) |
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/results-dark.svg">
-  <img src="assets/results.svg" alt="Connections left open on each of the sixteen boards: Sigil leaves fewer open than Freerouting on fifteen of them">
-</picture>
+![Connections left open on each of the sixteen boards: Sigil leaves fewer open than Freerouting on fifteen of them](assets/results-chart.svg)
 
 Take this with a grain of salt: it is one run each, Sigil was developed on these boards, and Freerouting connects more when it gets more time. All
 numbers, the conditions and what they do not show are in the [benchmarks](docs/benchmarks.md).

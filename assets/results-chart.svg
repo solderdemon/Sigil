@@ -1,5 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 598" role="img" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-20 -20 900 638" role="img" font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">
 <title>Connections left open after two minutes, in percent, Sigil and Freerouting on 16 boards</title>
+<rect x="-19.5" y="-19.5" width="899" height="637" rx="8" fill="#0d1117" stroke="#474747"/>
 <text x="0" y="20" font-size="17" font-weight="600" fill="#efefef">Connections left open after two minutes</text>
 <text x="0" y="41" fill="#9c9c9c">Share of all connections of the board, counted by KiCad. Less is better, 0 is a complete board.</text>
 <rect x="0" y="58" width="11" height="11" rx="3" fill="#338ced"/>

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Draw the chart in the README from the table in docs/benchmarks.md, for light and dark pages.
+"""Draw the chart in the README from the table in docs/benchmarks.md.
 
-    scripts/results_chart.py        # writes assets/results.svg and assets/results-dark.svg
+    scripts/results_chart.py        # writes assets/results-chart.svg
+
+One picture for light and dark pages, on its own background: GitHub does not reliably pick a dark version.
 """
 
 import re
@@ -9,12 +11,10 @@ from html import escape
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-THEMES = {
-    "results.svg": {"ink": "#191919", "quiet": "#666666", "grid": "#e7e7e7", "axis": "#c2c2c2", "colors": ("#257de0", "#f47230")},
-    "results-dark.svg": {"ink": "#efefef", "quiet": "#9c9c9c", "grid": "#262c36", "axis": "#474747", "colors": ("#338ced", "#e76624")},
-}
+THEME = {"page": "#0d1117", "ink": "#efefef", "quiet": "#9c9c9c", "grid": "#262c36", "axis": "#474747", "colors": ("#338ced", "#e76624")}
 WIDTH, LEFT, RIGHT, TOP = 860, 232, 60, 88
 ROW, BAR = 30, 9
+PAD = 20
 
 
 def boards():
@@ -43,9 +43,11 @@ def chart(rows, theme):
     scale = (WIDTH - LEFT - RIGHT) / 40
     bottom = TOP + ROW * len(rows)
     out = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="img" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{-PAD} {-PAD} {WIDTH + 2 * PAD} {height + 2 * PAD}" role="img" '
         'font-family="system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13">',
         "<title>Connections left open after two minutes, in percent, Sigil and Freerouting on 16 boards</title>",
+        f'<rect x="{0.5 - PAD}" y="{0.5 - PAD}" width="{WIDTH + 2 * PAD - 1}" height="{height + 2 * PAD - 1}" rx="8" '
+        f'fill="{theme["page"]}" stroke="{theme["axis"]}"/>',
         f'<text x="0" y="20" font-size="17" font-weight="600" fill="{theme["ink"]}">Connections left open after two minutes</text>',
         f'<text x="0" y="41" fill="{theme["quiet"]}">Share of all connections of the board, counted by KiCad. Less is better, 0 is a complete board.</text>',
     ]
@@ -69,8 +71,7 @@ def chart(rows, theme):
 
 def main():
     rows = sorted(boards(), key=lambda b: -b[1][1])
-    for name, theme in THEMES.items():
-        (ROOT / "assets" / name).write_text(chart(rows, theme), encoding="utf-8")
+    (ROOT / "assets" / "results-chart.svg").write_text(chart(rows, THEME), encoding="utf-8")
 
 
 if __name__ == "__main__":
